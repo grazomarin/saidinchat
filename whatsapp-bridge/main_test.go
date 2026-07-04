@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 // bareUser must strip everything from '@' onward so the history-sync sender
@@ -85,5 +87,59 @@ func TestLatestValidTimestamp(t *testing.T) {
 		if got := latestValidTimestamp(c.in); !got.Equal(c.want) {
 			t.Errorf("%s: latestValidTimestamp(%v) = %v, want %v", c.name, c.in, got, c.want)
 		}
+	}
+}
+
+// buildRetryMessageInfo reconstructs the types.MessageInfo that
+// SendMediaRetryReceipt needs from the stored columns. For a group the stored
+// bare sender must become the participant JID (user@s.whatsapp.net) while Chat
+// stays the @g.us JID; for a 1:1 the peer JID is enough. A group row with no
+// stored sender, or an empty message ID, is an error.
+func TestBuildRetryMessageInfo(t *testing.T) {
+	ts := time.Unix(1_700_000_000, 0)
+
+	// 1:1 chat: Chat is the peer, IsGroup false.
+	info, err := buildRetryMessageInfo("3EB0ABC", "14155550001@s.whatsapp.net", "14155550001", false, ts)
+	if err != nil {
+		t.Fatalf("1:1: unexpected error: %v", err)
+	}
+	if info.ID != "3EB0ABC" || !info.Timestamp.Equal(ts) {
+		t.Errorf("1:1: ID/Timestamp = %q/%v, want 3EB0ABC/%v", info.ID, info.Timestamp, ts)
+	}
+	if info.IsGroup {
+		t.Errorf("1:1: IsGroup = true, want false")
+	}
+	if info.Chat.User != "14155550001" || info.Chat.Server != types.DefaultUserServer {
+		t.Errorf("1:1: Chat = %s, want 14155550001@%s", info.Chat, types.DefaultUserServer)
+	}
+
+	// Group chat: Chat is @g.us, Sender is the participant on the user server.
+	info, err = buildRetryMessageInfo("3EB0DEF", "120363000000000000@g.us", "14155550002", false, ts)
+	if err != nil {
+		t.Fatalf("group: unexpected error: %v", err)
+	}
+	if !info.IsGroup {
+		t.Errorf("group: IsGroup = false, want true")
+	}
+	if info.Chat.Server != types.GroupServer {
+		t.Errorf("group: Chat.Server = %q, want %q", info.Chat.Server, types.GroupServer)
+	}
+	if info.Sender.User != "14155550002" || info.Sender.Server != types.DefaultUserServer {
+		t.Errorf("group: Sender = %s, want 14155550002@%s", info.Sender, types.DefaultUserServer)
+	}
+
+	// Error: group message with no stored sender can't form a participant.
+	if _, err := buildRetryMessageInfo("3EB0GHI", "120363000000000000@g.us", "", false, ts); err == nil {
+		t.Errorf("group with empty sender: expected error, got nil")
+	}
+
+	// Error: empty message ID.
+	if _, err := buildRetryMessageInfo("", "14155550001@s.whatsapp.net", "14155550001", false, ts); err == nil {
+		t.Errorf("empty message ID: expected error, got nil")
+	}
+
+	// Error: malformed chat JID (too many dots in the user part).
+	if _, err := buildRetryMessageInfo("3EB0JKL", "a.b.c@s.whatsapp.net", "x", false, ts); err == nil {
+		t.Errorf("malformed chat JID: expected error, got nil")
 	}
 }

@@ -25,6 +25,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -484,6 +485,44 @@ func latestValidTimestamp(times []time.Time) time.Time {
 	return latest
 }
 
+// buildRetryMessageInfo reconstructs the types.MessageInfo that
+// Client.SendMediaRetryReceipt needs from the columns we persist per message.
+// The receipt keys off ID + Chat + IsFromMe, plus the participant (Sender) when
+// the chat is a group. sender is stored bare (digits only), so for a group we
+// re-attach the default user server to form the participant JID; for a 1:1 the
+// receipt ignores Sender, so we just use the chat peer.
+func buildRetryMessageInfo(messageID, chatJID, senderBareUser string, isFromMe bool, timestamp time.Time) (types.MessageInfo, error) {
+	if messageID == "" {
+		return types.MessageInfo{}, fmt.Errorf("message ID is empty")
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return types.MessageInfo{}, fmt.Errorf("invalid chat JID %q: %w", chatJID, err)
+	}
+	isGroup := chat.Server == types.GroupServer
+	var sender types.JID
+	if isGroup {
+		if senderBareUser == "" {
+			return types.MessageInfo{}, fmt.Errorf("group message %s has no stored sender; cannot build retry participant", messageID)
+		}
+		sender = types.NewJID(senderBareUser, types.DefaultUserServer)
+	} else {
+		// 1:1 chat: SendMediaRetryReceipt doesn't emit a participant, so the
+		// exact Sender is immaterial; the chat peer is the natural choice.
+		sender = chat.ToNonAD()
+	}
+	return types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     chat,
+			Sender:   sender,
+			IsFromMe: isFromMe,
+			IsGroup:  isGroup,
+		},
+		ID:        messageID,
+		Timestamp: timestamp,
+	}, nil
+}
+
 // Handle regular incoming messages with media support
 // eagerDownloadEnabled reports whether media should be fetched at receive time.
 // WhatsApp expires a message's signed CDN URL within hours, so lazy on-demand
@@ -600,11 +639,46 @@ type DownloadMediaResponse struct {
 	Path     string `json:"path,omitempty"`
 }
 
+// MediaRetryRequest represents the request body for the media retry API
+type MediaRetryRequest struct {
+	MessageID string `json:"message_id"`
+	ChatJID   string `json:"chat_jid"`
+}
+
+// MediaRetryResponse represents the response for the media retry API
+type MediaRetryResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+// ResyncHistoryRequest represents the request body for the history resync API.
+// Count is optional; a non-positive value falls back to the default.
+type ResyncHistoryRequest struct {
+	Count int `json:"count,omitempty"`
+}
+
+// ResyncHistoryResponse represents the response for the history resync API
+type ResyncHistoryResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+}
+
 // Store additional media info in the database
 func (store *MessageStore) StoreMediaInfo(id, chatJID, url, directPath string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
 	_, err := store.db.Exec(
 		"UPDATE messages SET url = ?, direct_path = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
 		url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
+	)
+	return err
+}
+
+// UpdateMediaPath refreshes just the url + direct_path for a message after a
+// media retry returns a new signed path. The media key and hashes are intrinsic
+// to the file's encryption and never change on a retry, so they're left alone.
+func (store *MessageStore) UpdateMediaPath(id, chatJID, url, directPath string) error {
+	_, err := store.db.Exec(
+		"UPDATE messages SET url = ?, direct_path = ? WHERE id = ? AND chat_jid = ?",
+		url, directPath, id, chatJID,
 	)
 	return err
 }
@@ -796,6 +870,100 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + parts[1]
 }
 
+// requestMediaRetry asks WhatsApp to re-serve the media for a stored message
+// whose CDN copy has expired (403) or been moved (410). It reconstructs the
+// message identity from the DB row and sends a media-retry receipt keyed by the
+// stored media key. The refreshed media arrives asynchronously as an
+// *events.MediaRetry, handled by handleMediaRetry.
+func requestMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) error {
+	if !client.IsConnected() {
+		return fmt.Errorf("not connected to WhatsApp")
+	}
+
+	// Load the minimum needed to rebuild the message identity + decrypt the key.
+	var sender, mediaType string
+	var isFromMe bool
+	var timestamp time.Time
+	var mediaKey []byte
+	err := messageStore.db.QueryRow(
+		"SELECT sender, is_from_me, timestamp, media_type, media_key FROM messages WHERE id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&sender, &isFromMe, &timestamp, &mediaType, &mediaKey)
+	if err != nil {
+		return fmt.Errorf("failed to load message %s in %s: %w", messageID, chatJID, err)
+	}
+	if mediaType == "" {
+		return fmt.Errorf("message %s is not a media message", messageID)
+	}
+	if len(mediaKey) == 0 {
+		return fmt.Errorf("message %s has no stored media key; cannot request a media retry", messageID)
+	}
+
+	info, err := buildRetryMessageInfo(messageID, chatJID, sender, isFromMe, timestamp)
+	if err != nil {
+		return err
+	}
+
+	if err := client.SendMediaRetryReceipt(context.Background(), &info, mediaKey); err != nil {
+		return fmt.Errorf("failed to send media retry receipt: %w", err)
+	}
+	return nil
+}
+
+// handleMediaRetry processes the phone's response to a media-retry request. It
+// decrypts the notification with the same media key used to request it, swaps
+// the refreshed direct path into the DB row, then re-runs the normal download
+// path (which reads direct_path/media_key/hashes back out and writes the file to
+// store/<chat with : -> _>/<stored filename>).
+func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt *events.MediaRetry, logger waLog.Logger) {
+	chatJID := evt.ChatID.String()
+	messageID := evt.MessageID
+
+	// The media key is intrinsic to the file and is what we requested the retry
+	// with; it's required to decrypt the notification.
+	mediaType, _, _, _, mediaKey, _, _, _, err := messageStore.GetMediaInfo(messageID, chatJID)
+	if err != nil {
+		logger.Warnf("Media retry for unknown message %s in %s: %v", messageID, chatJID, err)
+		return
+	}
+	if len(mediaKey) == 0 {
+		logger.Warnf("Media retry for %s in %s has no stored media key; cannot decrypt notification", messageID, chatJID)
+		return
+	}
+
+	retryData, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
+	if err != nil {
+		logger.Warnf("Failed to decrypt media retry notification for %s: %v", messageID, err)
+		return
+	}
+	if retryData.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+		logger.Warnf("Media retry for %s (%s) was not successful: result=%s", messageID, mediaType, retryData.GetResult())
+		return
+	}
+
+	newDirectPath := retryData.GetDirectPath()
+	if newDirectPath == "" {
+		logger.Warnf("Media retry for %s succeeded but carried no direct path", messageID)
+		return
+	}
+
+	// Persist the refreshed path. The old signed URL is now stale; clear it so
+	// downloadMedia relies on direct_path (which is what it keys off anyway).
+	if err := messageStore.UpdateMediaPath(messageID, chatJID, "", newDirectPath); err != nil {
+		logger.Warnf("Failed to persist refreshed media path for %s: %v", messageID, err)
+		return
+	}
+
+	ok, mt, filename, path, err := downloadMedia(client, messageStore, messageID, chatJID)
+	if err != nil {
+		logger.Warnf("Media retry download failed for %s: %v", messageID, err)
+		return
+	}
+	if ok {
+		logger.Infof("Media retry succeeded: downloaded %s media %s to %s", mt, filename, path)
+	}
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
@@ -895,6 +1063,78 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for requesting a media retry: ask WhatsApp to re-serve media whose
+	// CDN copy expired (403) or is gone (410). Asynchronous — the file lands via
+	// the *events.MediaRetry handler when the phone responds.
+	http.HandleFunc("/api/media-retry", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req MediaRetryRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		if req.MessageID == "" || req.ChatJID == "" {
+			http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if err := requestMediaRetry(client, messageStore, req.MessageID, req.ChatJID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(MediaRetryResponse{
+				Success: false,
+				Message: err.Error(),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(MediaRetryResponse{
+			Success: true,
+			Message: "Media retry requested; the file will be downloaded asynchronously when WhatsApp responds.",
+		})
+	})
+
+	// Handler for requesting an on-demand history re-sync. Non-destructive: the
+	// history-sync handler INSERT-OR-REPLACEs, so re-runs are safe.
+	http.HandleFunc("/api/resync-history", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Body is optional; an absent/empty body just uses the default count.
+		var req ResyncHistoryRequest
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		count := req.Count
+		if count <= 0 {
+			count = 100
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if err := requestHistorySync(client, messageStore, count); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(ResyncHistoryResponse{
+				Success: false,
+				Message: err.Error(),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(ResyncHistoryResponse{
+			Success: true,
+			Message: fmt.Sprintf("History re-sync requested for %d messages; results arrive asynchronously.", count),
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -965,6 +1205,11 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			// Phone responded to a media-retry request: decrypt, refresh the
+			// path, and download the re-served media off the event path.
+			go handleMediaRetry(client, messageStore, v, logger)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -1289,40 +1534,75 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
+// requestHistorySync asks the user's primary device for older message history.
+//
+// In this pinned whatsmeow version BuildHistorySyncRequest builds an ON-DEMAND
+// request that fetches `count` messages immediately BEFORE a given anchor
+// message, and it dereferences that anchor unconditionally — passing nil panics.
+// So we anchor on the OLDEST message already stored, which pages history further
+// back. The response arrives asynchronously as an *events.HistorySync (type
+// ON_DEMAND) and is persisted by handleHistorySync (INSERT-OR-REPLACE, so
+// re-runs are non-destructive).
+//
+// Note the inherent limitation: an on-demand request carries a single ChatJID,
+// so one call only backfills the chat that owns the oldest stored message, and a
+// chat with zero stored messages has no anchor at all and can't be filled this
+// way.
+func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, count int) error {
 	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+		return fmt.Errorf("client is not initialized")
 	}
-
 	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
+		return fmt.Errorf("client is not connected to WhatsApp")
 	}
-
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return fmt.Errorf("client is not logged in; scan the QR code first")
+	}
+	if count <= 0 {
+		count = 100
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
-	}
-
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
-
+	// Anchor on the oldest stored message so we request messages before it.
+	var anchorID, anchorChatJID string
+	var anchorFromMe bool
+	var anchorTimestamp time.Time
+	err := messageStore.db.QueryRow(
+		"SELECT id, chat_jid, is_from_me, timestamp FROM messages ORDER BY timestamp ASC LIMIT 1",
+	).Scan(&anchorID, &anchorChatJID, &anchorFromMe, &anchorTimestamp)
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("no stored messages to anchor an on-demand history sync (need at least one existing message)")
+		}
+		return fmt.Errorf("failed to find an anchor message: %w", err)
 	}
+
+	anchorChat, err := types.ParseJID(anchorChatJID)
+	if err != nil {
+		return fmt.Errorf("invalid anchor chat JID %q: %w", anchorChatJID, err)
+	}
+
+	anchor := types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     anchorChat,
+			IsFromMe: anchorFromMe,
+		},
+		ID:        anchorID,
+		Timestamp: anchorTimestamp,
+	}
+
+	historyMsg := client.BuildHistorySyncRequest(&anchor, count)
+	if historyMsg == nil {
+		return fmt.Errorf("failed to build history sync request")
+	}
+
+	// On-demand history requests are peer-data-operation messages addressed to
+	// the user's own device (per BuildHistorySyncRequest docs), not to a chat.
+	if _, err := client.SendPeerMessage(context.Background(), historyMsg); err != nil {
+		return fmt.Errorf("failed to request history sync: %w", err)
+	}
+
+	fmt.Printf("History sync requested (%d messages before %s in %s). Waiting for server response...\n", count, anchorID, anchorChatJID)
+	return nil
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
