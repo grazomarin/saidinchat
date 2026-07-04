@@ -105,6 +105,23 @@ def get_sender_name(sender_jid: str) -> str:
         if 'conn' in locals():
             conn.close()
 
+def _get_transcription(message_id: str, chat_jid: str) -> Optional[str]:
+    """Return a cached voice-note transcript if one exists, else None (handles the
+    transcription column not existing yet / the note not being transcribed)."""
+    try:
+        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        row = conn.execute(
+            "SELECT transcription FROM messages WHERE id=? AND chat_jid=?",
+            (message_id, chat_jid),
+        ).fetchone()
+        return row[0] if row and row[0] else None
+    except sqlite3.Error:
+        return None  # transcription column may not exist yet
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
 def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
     output = ""
@@ -115,12 +132,17 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
         
     content_prefix = ""
+    display_content = message.content
     if hasattr(message, 'media_type') and message.media_type:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
-    
+        if message.media_type == 'audio':
+            transcript = _get_transcription(message.id, message.chat_jid)
+            if transcript:
+                display_content = f'"{transcript}"'
+
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
-        output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        output += f"From: {sender_name}: {content_prefix}{display_content}\n"
     except Exception as e:
         _log(f"Error formatting message: {e}")
     return output
