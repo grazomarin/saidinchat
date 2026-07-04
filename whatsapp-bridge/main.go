@@ -698,13 +698,11 @@ func extractDirectPathFromURL(url string) string {
 		return url // Return original URL if parsing fails
 	}
 
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	// Keep the full path AND its query (?ccb&oh&oe... — the auth signature).
+	// whatsmeow builds the download URL as host + directPath + "&hash=...", so the
+	// signed query params must be preserved or the media server 403s. Stripping the
+	// query here made every media download fail even though the file is still live.
+	return "/" + parts[1]
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
