@@ -906,7 +906,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, 8090) // local: :8080 is taken by Redlib; keep in sync with whatsapp.py
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
