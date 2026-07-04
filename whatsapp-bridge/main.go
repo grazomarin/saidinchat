@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -409,6 +410,24 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 }
 
 // Handle regular incoming messages with media support
+// eagerDownloadEnabled reports whether media should be fetched at receive time.
+// WhatsApp expires a message's signed CDN URL within hours, so lazy on-demand
+// download 403s; grabbing media on receive (while the URL is fresh) fixes that.
+// Toggle off with WHATSAPP_EAGER_DOWNLOAD=false.
+func eagerDownloadEnabled() bool {
+	return strings.ToLower(os.Getenv("WHATSAPP_EAGER_DOWNLOAD")) != "false"
+}
+
+// maxEagerBytes caps auto-download size (default 100 MB) via WHATSAPP_EAGER_MAX_MB.
+func maxEagerBytes() uint64 {
+	if v := os.Getenv("WHATSAPP_EAGER_MAX_MB"); v != "" {
+		if mb, err := strconv.Atoi(v); err == nil && mb > 0 {
+			return uint64(mb) * 1024 * 1024
+		}
+	}
+	return 100 * 1024 * 1024
+}
+
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
@@ -466,6 +485,19 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+		}
+
+		// Eager-download media now, while the CDN URL is still valid (best-effort,
+		// off the event path). Live messages only — history-sync media is usually
+		// already expired. See eagerDownloadEnabled for the why.
+		if mediaType != "" && eagerDownloadEnabled() && fileLength > 0 && fileLength <= maxEagerBytes() {
+			go func(id, cjid string) {
+				if ok, _, _, path, err := downloadMedia(client, messageStore, id, cjid); err != nil {
+					logger.Warnf("Eager media download failed for %s: %v", id, err)
+				} else if ok {
+					logger.Infof("Eager-downloaded media to %s", path)
+				}
+			}(msg.Info.ID, chatJID)
 		}
 	}
 }
