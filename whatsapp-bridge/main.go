@@ -545,6 +545,11 @@ func maxEagerBytes() uint64 {
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
+	// Skip WhatsApp Status/Stories (status@broadcast): not a real chat, and it
+	// spams sender-key decrypt errors and clutters the DB with story media.
+	if chatJID == "status@broadcast" {
+		return
+	}
 	sender := msg.Info.Sender.User
 
 	// Extract text content
@@ -1392,6 +1397,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 
 		chatJID := *conversation.ID
+		if chatJID == "status@broadcast" {
+			continue // skip Status/Stories, not a real chat
+		}
 
 		// Try to parse the JID
 		jid, err := types.ParseJID(chatJID)
