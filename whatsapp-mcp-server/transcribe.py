@@ -8,6 +8,8 @@ import os
 import sqlite3
 import sys
 
+import requests
+
 from whatsapp import MESSAGES_DB_PATH, download_media
 
 # Chats here are Azerbaijani-dominant. Whisper's auto-detect misfires on short
@@ -15,6 +17,12 @@ from whatsapp import MESSAGES_DB_PATH, download_media
 # a language by default. Override per-call, or globally via the env vars.
 DEFAULT_LANG = os.environ.get("WHATSAPP_TRANSCRIBE_LANG", "az") or None
 MODEL_NAME = os.environ.get("WHATSAPP_WHISPER_MODEL", "large-v3-turbo")
+
+# Preferred backend: FastFlowLM's whisper-v3:turbo on the Ryzen NPU, exposed as an
+# OpenAI-compatible endpoint by `flm-asr start` (faster + frees the CPU). When the
+# flm server isn't reachable we fall back to the in-process CPU faster-whisper model.
+ASR_ENDPOINT = os.environ.get("WHATSAPP_ASR_ENDPOINT", "http://127.0.0.1:52625/v1/audio/transcriptions")
+ASR_BACKEND = os.environ.get("WHATSAPP_ASR_BACKEND", "auto")  # auto | npu | cpu
 
 _model = None
 
@@ -44,12 +52,38 @@ def _ensure_column():
         con.close()
 
 
-def transcribe_file(path, language=DEFAULT_LANG):
-    """Transcribe an audio file to text. Returns (text, detected_language)."""
+def _transcribe_npu(path, language):
+    """Transcribe via the flm NPU server (OpenAI-compatible). Raises on any failure."""
+    data = {"model": "whisper-v3"}
+    if language:
+        data["language"] = language
+    with open(path, "rb") as f:
+        r = requests.post(ASR_ENDPOINT, headers={"Authorization": "Bearer flm"},
+                          files={"file": f}, data=data, timeout=300)
+    r.raise_for_status()
+    j = r.json()
+    return (j.get("text") or "").strip(), (j.get("language") or language or "npu")
+
+
+def _transcribe_cpu(path, language):
     model = _get_model()
     segments, info = model.transcribe(path, beam_size=5, vad_filter=True, language=language)
-    text = " ".join(s.text.strip() for s in segments).strip()
-    return text, info.language
+    return " ".join(s.text.strip() for s in segments).strip(), info.language
+
+
+def transcribe_file(path, language=DEFAULT_LANG):
+    """Transcribe an audio file to text. Returns (text, language).
+    Prefers the NPU (flm) backend; falls back to CPU unless forced otherwise."""
+    if ASR_BACKEND in ("auto", "npu"):
+        try:
+            text, lang = _transcribe_npu(path, language)
+            if text:
+                return text, lang
+        except Exception as e:
+            if ASR_BACKEND == "npu":
+                raise  # explicit NPU request -> surface the failure, don't hide it
+            _log(f"[transcribe] NPU backend unavailable ({e}); using CPU")
+    return _transcribe_cpu(path, language)
 
 
 def transcribe_message(message_id, chat_jid, language=DEFAULT_LANG, force=False):
