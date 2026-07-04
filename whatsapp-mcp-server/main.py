@@ -14,6 +14,10 @@ from whatsapp import (
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media
 )
+from transcribe import (
+    transcribe_message as whatsapp_transcribe_message,
+    transcribe_chat as whatsapp_transcribe_chat,
+)
 
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
@@ -245,6 +249,35 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "success": False,
             "message": "Failed to download media"
         }
+
+@mcp.tool()
+def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> Dict[str, Any]:
+    """Transcribe a single WhatsApp voice note to text (Azerbaijani by default).
+
+    On-demand only — loads the speech model on first use. The result is cached,
+    so repeat calls are instant. Downloads the audio first if needed.
+
+    Args:
+        message_id: The ID of the voice (audio) message
+        chat_jid: The JID of the chat the message is in
+        force: Re-transcribe even if a cached transcript exists (default False)
+    """
+    return whatsapp_transcribe_message(message_id, chat_jid, force=force)
+
+@mcp.tool()
+def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
+    """Transcribe all not-yet-transcribed voice notes in a chat (most recent first).
+
+    Call this when opening a chat that contains voice messages so they become
+    readable text. Runs the speech model once per note and caches each result.
+    Notes whose media link has expired are reported as unavailable (recover them
+    with media-retry).
+
+    Args:
+        chat_jid: The JID of the chat to transcribe voice notes in
+        limit: Max number of pending notes to transcribe this call (default 50)
+    """
+    return whatsapp_transcribe_chat(chat_jid, limit=limit)
 
 if __name__ == "__main__":
     # Initialize and run the server
