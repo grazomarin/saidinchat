@@ -1,11 +1,58 @@
 package main
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow/types"
 )
+
+// messages.transcription is added and written by the MCP server
+// (transcribe.py), not by the bridge.
+func TestStoreMessageKeepsTranscription(t *testing.T) {
+	t.Chdir(t.TempDir())
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+	if _, err := store.db.Exec("ALTER TABLE messages ADD COLUMN transcription TEXT"); err != nil {
+		t.Fatalf("add transcription column: %v", err)
+	}
+
+	ts := time.Unix(1_700_000_000, 0)
+	chat := "14155550001@s.whatsapp.net"
+	if err := store.StoreChat(chat, "c", ts); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	put := func(url string) {
+		t.Helper()
+		if err := store.StoreMessage("ID1", chat, "14155550001", "", ts, false,
+			"audio", "ID1_audio.ogg", url, "/v/p", nil, nil, nil, 10); err != nil {
+			t.Fatalf("StoreMessage: %v", err)
+		}
+	}
+
+	put("https://a")
+	if _, err := store.db.Exec("UPDATE messages SET transcription = 'salam' WHERE id = 'ID1'"); err != nil {
+		t.Fatalf("set transcription: %v", err)
+	}
+	put("https://b")
+
+	var transcription sql.NullString
+	var url string
+	if err := store.db.QueryRow("SELECT transcription, url FROM messages WHERE id = 'ID1'").
+		Scan(&transcription, &url); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if transcription.String != "salam" {
+		t.Errorf("transcription = %q after re-store, want %q", transcription.String, "salam")
+	}
+	if url != "https://b" {
+		t.Errorf("url = %q after re-store, want the refreshed %q", url, "https://b")
+	}
+}
 
 // bareUser must strip everything from '@' onward so the history-sync sender
 // column matches the live path's bare user (msg.Info.Sender.User).
