@@ -140,6 +140,35 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path
+- **read_chat**: Read one chat for a day or a time range, oldest first, with voice notes transcribed inline
+- **transcribe_message**: Transcribe one voice note
+- **transcribe_chat**: Transcribe the voice notes in a chat that still lack a transcript
+
+### Reading a chat with voice notes
+
+`read_chat` also runs from a shell, with no MCP client:
+
+```bash
+uv --directory whatsapp-mcp-server run read_chat.py "Chat name" --day today
+```
+
+The first line reports whether the bridge is connected and when the last message was stored. If the bridge is down, the line says why and what to run.
+
+Voice notes are transcribed by a short-lived worker process, so no speech model stays loaded in the MCP server:
+
+- **GigaAM** (`ai-sage/GigaAM-Multilingual-v2`) runs first. It handles Azerbaijani, Russian and English mixed in one note. It needs about 5 GB of memory while it runs. Install it once with `whatsapp-mcp-server/gigaam/setup.sh`.
+- **Whisper** (`large-v3-turbo` through faster-whisper) takes over when less than 4 GB of memory is free, or when GigaAM is not installed or stops early. Notes it transcribes are redone by GigaAM the next time GigaAM can run.
+
+Environment variables: `WHATSAPP_ASR_BACKEND` (`auto`, `gigaam`, `npu` or `cpu`), `WHATSAPP_GIGAAM_MIN_FREE_GB`, `WHATSAPP_TRANSCRIBE_LANG` (forces one Whisper language) and `WHATSAPP_WHISPER_MODEL`.
+
+### Running the bridge as a service
+
+The bridge exits with a distinct code when a restart cannot help, so a service manager can stop restarting it:
+
+- **3**: not linked to WhatsApp, or logged out. Run the bridge in a terminal and scan the QR code.
+- **4**: WhatsApp rejected the build as outdated. Run `whatsapp-bridge/update.sh`, which bumps whatsmeow, runs the tests and swaps the binary.
+
+With systemd, set `RestartPreventExitStatus=3 4` next to `Restart=always`.
 
 ### Media Handling Features
 
