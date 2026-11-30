@@ -1,0 +1,45 @@
+"""A throwaway copy of the bridge's store, with synthetic rows only."""
+import os
+import sqlite3
+import tempfile
+from unittest import mock
+
+import whatsapp
+
+SCHEMA = """
+CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP);
+CREATE TABLE messages (
+    id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP, is_from_me BOOLEAN,
+    media_type TEXT, filename TEXT, PRIMARY KEY (id, chat_jid));
+"""
+
+
+class Store:
+    def __init__(self, test):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "messages.db")
+        self.con = sqlite3.connect(self.db)
+        self.con.executescript(SCHEMA)
+        patcher = mock.patch.object(whatsapp, "MESSAGES_DB_PATH", self.db)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+        test.addCleanup(self.con.close)
+
+    def chat(self, jid, name):
+        self.con.execute("INSERT INTO chats VALUES (?, ?, '2026-07-01 09:00:00+00:00')", (jid, name))
+        self.con.commit()
+
+    def message(self, id, chat_jid, timestamp="2026-07-01 09:00:00+00:00", content="", from_me=False,
+                media_type=None, audio=False):
+        """audio=True also writes the note's file where the bridge would have saved it."""
+        filename = f"{id}.ogg" if media_type == "audio" else None
+        self.con.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (id, chat_jid, chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
+        self.con.commit()
+        if audio:
+            os.makedirs(os.path.join(self.dir, chat_jid), exist_ok=True)
+            open(os.path.join(self.dir, chat_jid, filename), "wb").close()
+        return os.path.join(self.dir, chat_jid, filename or "")
+
+    def transcript(self, id):
+        return self.con.execute("SELECT transcription, transcription_model FROM messages WHERE id=?", (id,)).fetchone()

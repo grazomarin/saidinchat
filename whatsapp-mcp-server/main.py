@@ -252,10 +252,11 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
 
 @mcp.tool()
 def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> Dict[str, Any]:
-    """Transcribe a single WhatsApp voice note to text (Azerbaijani by default).
+    """Transcribe a single WhatsApp voice note to text.
 
-    On-demand only — loads the speech model on first use. The result is cached,
-    so repeat calls are instant. Downloads the audio first if needed.
+    The language is detected per note; Azerbaijani, Russian and English can mix
+    within one note. The result is cached, so repeat calls are instant. The speech
+    model runs in a short-lived process (about 10 s to load), never in this server.
 
     Args:
         message_id: The ID of the voice (audio) message
@@ -266,12 +267,12 @@ def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> D
 
 @mcp.tool()
 def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
-    """Transcribe all not-yet-transcribed voice notes in a chat (most recent first).
+    """Transcribe the voice notes in a chat that still need it (most recent first).
 
-    Call this when opening a chat that contains voice messages so they become
-    readable text. Runs the speech model once per note and caches each result.
-    Notes whose media link has expired are reported as unavailable (recover them
-    with media-retry).
+    One model run covers the whole batch, and each transcript is saved as it
+    finishes, so calling again resumes an interrupted run. Notes whose audio is
+    no longer available are counted as unavailable. To read a conversation, prefer
+    read_chat, which does this for the range it prints.
 
     Args:
         chat_jid: The JID of the chat to transcribe voice notes in
