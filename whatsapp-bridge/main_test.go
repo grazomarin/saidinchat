@@ -2,10 +2,13 @@ package main
 
 import (
 	"database/sql"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // messages.transcription is added and written by the MCP server
@@ -188,5 +191,40 @@ func TestBuildRetryMessageInfo(t *testing.T) {
 	// Error: malformed chat JID (too many dots in the user part).
 	if _, err := buildRetryMessageInfo("3EB0JKL", "a.b.c@s.whatsapp.net", "x", false, ts); err == nil {
 		t.Errorf("malformed chat JID: expected error, got nil")
+	}
+}
+
+func TestFatalExit(t *testing.T) {
+	cases := []struct {
+		name string
+		evt  interface{}
+		code int
+	}{
+		{"rejected as outdated", &events.ClientOutdated{}, exitOutdated},
+		{"logged out", &events.LoggedOut{}, exitNeedsLink},
+		{"ordinary event", &events.Connected{}, 0},
+	}
+	for _, c := range cases {
+		code, reason := fatalExit(c.evt)
+		if code != c.code {
+			t.Errorf("%s: code = %d, want %d", c.name, code, c.code)
+		}
+		if (code != 0) != (reason != "") {
+			t.Errorf("%s: reason %q does not match code %d", c.name, reason, code)
+		}
+	}
+}
+
+type fakeConn struct{ connected, loggedIn bool }
+
+func (f fakeConn) IsConnected() bool { return f.connected }
+func (f fakeConn) IsLoggedIn() bool  { return f.loggedIn }
+
+func TestStatusHandler(t *testing.T) {
+	rec := httptest.NewRecorder()
+	statusHandler(fakeConn{connected: true, loggedIn: false})(rec, httptest.NewRequest("GET", "/api/status", nil))
+	got := strings.TrimSpace(rec.Body.String())
+	if want := `{"connected":true,"logged_in":false}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
 
@@ -984,8 +985,39 @@ func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt 
 	}
 }
 
+// Exit codes for failures a restart cannot fix. The systemd unit lists them in
+// RestartPreventExitStatus, and read_chat.py in the MCP server maps them to advice.
+const (
+	exitNeedsLink = 3
+	exitOutdated  = 4
+)
+
+func fatalExit(evt interface{}) (int, string) {
+	switch evt.(type) {
+	case *events.ClientOutdated:
+		return exitOutdated, "WhatsApp rejected this build as outdated; run update.sh"
+	case *events.LoggedOut:
+		return exitNeedsLink, "WhatsApp logged this device out; run the bridge in a terminal and scan the QR code"
+	}
+	return 0, ""
+}
+
+type connState interface {
+	IsConnected() bool
+	IsLoggedIn() bool
+}
+
+func statusHandler(c connState) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{"connected": c.IsConnected(), "logged_in": c.IsLoggedIn()})
+	}
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	http.HandleFunc("/api/status", statusHandler(client))
+
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1217,6 +1249,10 @@ func main() {
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
+		if code, reason := fatalExit(evt); code != 0 {
+			logger.Errorf("%s", reason)
+			os.Exit(code)
+		}
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
@@ -1233,14 +1269,16 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
-
-		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
 		}
 	})
 
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
+
+	if client.Store.ID == nil && !isatty.IsTerminal(os.Stdout.Fd()) {
+		logger.Errorf("Not linked to WhatsApp; run the bridge in a terminal and scan the QR code")
+		os.Exit(exitNeedsLink)
+	}
 
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
