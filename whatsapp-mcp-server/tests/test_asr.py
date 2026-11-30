@@ -65,7 +65,24 @@ class TranscribeTest(unittest.TestCase):
         self.assertIn("1 voice note", notes[-1])
 
 
+    def test_npu_whisper_is_skipped_unless_a_language_is_given(self):
+        seen = []
+        with mock.patch.object(asr, "_mem_available_gb", lambda: 2.0), \
+                mock.patch.object(asr, "_npu", lambda paths, language, on_text: seen.append(language)):
+            self.run_with({}, {"a": "W"}, ["a"])
+            asr.BACKEND = "npu"
+            self.run_with({}, {}, ["a"])
+        self.assertEqual(seen, [None])
+
+
 class RunWorkerTest(unittest.TestCase):
+    def test_a_worker_that_cannot_start_is_an_error_not_a_crash(self):
+        error = asr._run_worker(["/nonexistent/python"], ["a"], None, lambda p, t: None)
+        self.assertIn("FileNotFoundError", error)
+        died = asr._run_worker([sys.executable, "-c", "import sys; sys.stdin.close(); sys.exit(2)"],
+                               ["a"] * 50000, None, lambda p, t: None)
+        self.assertIn("exit 2", died)
+
     def test_streams_results_and_reports_a_crash(self):
         script = (
             "import json, sys\n"

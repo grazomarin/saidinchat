@@ -102,9 +102,10 @@ def transcribe_message(message_id, chat_jid, language=None, force=False):
 
 def transcribe_chat(chat_jid, limit=50, language=None):
     """Transcribe the voice notes in a chat that still need it, newest first."""
+    redo = "OR COALESCE(transcription_model, '') != 'gigaam'" if asr.gigaam_blocker() is None else ""
     keys = [(row[0], chat_jid) for row in _query(
         "SELECT id FROM messages WHERE chat_jid=? AND media_type='audio' "
-        "AND (transcription_model IS NULL OR transcription_model != 'gigaam') "
+        f"AND (COALESCE(transcription, '') = '' AND transcription_model IS NULL {redo}) "
         "ORDER BY transcription IS NOT NULL, timestamp DESC LIMIT ?",
         (chat_jid, limit),
     )]

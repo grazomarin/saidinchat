@@ -72,6 +72,17 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.store.transcript("n1"), ("old", "whisper"))
 
+    def test_chat_tool_limit_skips_notes_it_would_not_redo(self):
+        self.store.message("n1", CHAT, media_type="audio", audio=True)
+        self.store.message("n2", CHAT, media_type="audio", audio=True)
+        self.set_transcript("n1", "old", "whisper")
+        self.gigaam_can_run = False
+        self.assertEqual(transcribe.transcribe_chat(CHAT, limit=1)["transcribed"], 1)
+        self.assertEqual(self.store.transcript("n2"), ("salam", "gigaam"))
+        self.gigaam_can_run = True
+        self.set_transcript("n2", "legacy", None)
+        self.assertEqual(transcribe.transcribe_chat(CHAT)["transcribed"], 2)
+
     def test_single_message_tool_result(self):
         self.store.message("n1", CHAT, media_type="audio", audio=True)
         self.store.message("t1", CHAT, content="hi")

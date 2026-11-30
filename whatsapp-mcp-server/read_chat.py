@@ -49,10 +49,13 @@ def bridge_status():
         else:
             state = "running but NOT connected to WhatsApp. Try: systemctl --user restart whatsapp-bridge."
     except (requests.RequestException, ValueError):
-        shown = subprocess.run(
-            ["systemctl", "--user", "show", "whatsapp-bridge", "-p", "ActiveState", "-p", "ExecMainStatus"],
-            capture_output=True, text=True,
-        ).stdout
+        try:
+            shown = subprocess.run(
+                ["systemctl", "--user", "show", "whatsapp-bridge", "-p", "ActiveState", "-p", "ExecMainStatus"],
+                capture_output=True, text=True,
+            ).stdout
+        except OSError:
+            shown = ""
         unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
         active = unit.get("ActiveState", "unknown")
         if active in ("active", "activating"):
@@ -92,7 +95,9 @@ def resolve_chat(query):
     if "@" in query:
         matches = [c for c in chats if c[0] == query] or [(query, query)]
     else:
-        wanted = query.casefold()
+        wanted = query.strip().casefold()
+        if not wanted:
+            raise LookupError("Give a chat name or JID.")
         matches = [c for c in chats if wanted in (c[1] or "").casefold()]
         matches = [c for c in matches if c[1].casefold() == wanted] or matches
     found = {}
@@ -109,12 +114,15 @@ def resolve_chat(query):
 
 def time_range(day="today", since=None, until=None):
     """(start, end, label), bounds in epoch seconds. A day runs between local midnights."""
-    if since or until:
-        start = datetime.fromisoformat(since).timestamp() if since else 0
-        end = datetime.fromisoformat(until).timestamp() if until else datetime.now().timestamp() + 60
-        return int(start), int(end), f"{since or 'start'} to {until or 'now'}"
-    today = date.today()
-    wanted = {"today": today, "yesterday": today - timedelta(days=1)}.get(day) or date.fromisoformat(day)
+    try:
+        if since or until:
+            start = datetime.fromisoformat(since).timestamp() if since else 0
+            end = datetime.fromisoformat(until).timestamp() if until else datetime.now().timestamp() + 60
+            return int(start), int(end), f"{since or 'start'} to {until or 'now'}"
+        today = date.today()
+        wanted = {"today": today, "yesterday": today - timedelta(days=1)}.get(day) or date.fromisoformat(day)
+    except ValueError:
+        raise LookupError("Dates must be today, yesterday, YYYY-MM-DD, or an ISO-8601 time for since/until.")
     start = datetime.combine(wanted, time.min).timestamp()
     end = datetime.combine(wanted + timedelta(days=1), time.min).timestamp()
     return int(start), int(end), wanted.isoformat()

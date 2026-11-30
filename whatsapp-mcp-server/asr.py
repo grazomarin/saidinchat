@@ -54,14 +54,24 @@ def gigaam_blocker():
 def _run_worker(argv, paths, language, on_text, env=None):
     """Run one worker over paths, calling on_text(path, text) per finished note.
     Returns None, or what went wrong when the worker did not exit cleanly."""
+    try:
+        return _collect(argv, paths, language, on_text, env)
+    except OSError as e:
+        return f"{type(e).__name__}: {e}"
+
+
+def _collect(argv, paths, language, on_text, env):
     with tempfile.TemporaryFile() as stderr, subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env
     ) as proc:
         watchdog = threading.Timer(300 + 120 * len(paths), proc.kill)
         watchdog.start()
         try:
-            proc.stdin.write(json.dumps({"paths": paths, "language": language}))
-            proc.stdin.close()
+            try:
+                proc.stdin.write(json.dumps({"paths": paths, "language": language}))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
             for line in proc.stdout:
                 item = json.loads(line)
                 on_text(item["path"], item["text"])
@@ -129,7 +139,8 @@ def transcribe(paths, on_result, language=None, upgrade=()):
                 notes.append(f"GigaAM not used: {blocker}")
             elif error:
                 notes.append(f"GigaAM stopped early: {error}")
-        if BACKEND in ("auto", "npu") and todo:
+        # The NPU server cannot restrict Whisper's language guess, so auto uses it only with a set language.
+        if (BACKEND == "npu" or (BACKEND == "auto" and language)) and todo:
             error = run("whisper-npu", _npu, list(todo))
             if error and BACKEND == "npu":
                 notes.append(f"NPU Whisper stopped early: {error}")

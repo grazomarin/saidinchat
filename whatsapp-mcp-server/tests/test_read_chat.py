@@ -88,6 +88,14 @@ class ReadChatTest(unittest.TestCase):
         self.assertIn("120363000000000001@g.us", str(raised.exception))
         self.assertEqual(read_chat.resolve_chat("test contact")[0], "Test Contact")
 
+    def test_bad_input_is_a_lookup_error(self):
+        for kwargs in ({"day": "last friday"}, {"since": "noon"}):
+            with self.assertRaises(LookupError):
+                read_chat.read_chat("Test Contact", **kwargs)
+        self.store.chat("15550009@s.whatsapp.net", None)
+        with self.assertRaises(LookupError):
+            read_chat.resolve_chat("")
+
     def test_can_skip_transcription(self):
         self.store.message("m1", PHONE, at(10), media_type="audio", audio=True)
         out = read_chat.read_chat("Test Contact", day="2026-07-01", transcribe_voice=False)
@@ -125,6 +133,13 @@ class BridgeStatusTest(unittest.TestCase):
         self.assertIn("Last message stored 2026-07-01", line)
         self.assertIn("scan the QR code", self.status(refused, "ActiveState=failed\nExecMainStatus=3\n"))
         self.assertIn("systemctl --user start", self.status(refused, "ActiveState=inactive\nExecMainStatus=0\n"))
+
+    def test_down_without_systemd_still_answers(self):
+        def refused(*a, **k):
+            raise requests.ConnectionError()
+        with mock.patch.object(requests, "get", refused), \
+                mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()):
+            self.assertIn("DOWN", read_chat.bridge_status())
 
 
 if __name__ == "__main__":
