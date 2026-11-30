@@ -137,8 +137,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
         if message.media_type == 'audio':
             transcript = _get_transcription(message.id, message.chat_jid)
-            if transcript:
-                display_content = f'"{transcript}"'
+            display_content = f'"{transcript}"' if transcript else "(voice note, no transcript)"
 
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"

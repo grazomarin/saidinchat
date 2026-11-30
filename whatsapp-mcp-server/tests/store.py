@@ -33,8 +33,10 @@ class Store:
                 media_type=None, audio=False):
         """audio=True also writes the note's file where the bridge would have saved it."""
         filename = f"{id}.ogg" if media_type == "audio" else None
-        self.con.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                         (id, chat_jid, chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
+        self.con.execute(
+            "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, chat_jid, chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
         self.con.commit()
         if audio:
             os.makedirs(os.path.join(self.dir, chat_jid), exist_ok=True)

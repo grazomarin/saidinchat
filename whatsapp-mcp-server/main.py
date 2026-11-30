@@ -18,6 +18,7 @@ from transcribe import (
     transcribe_message as whatsapp_transcribe_message,
     transcribe_chat as whatsapp_transcribe_chat,
 )
+from read_chat import read_chat as whatsapp_read_chat
 
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
@@ -279,6 +280,37 @@ def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
         limit: Max number of pending notes to transcribe this call (default 50)
     """
     return whatsapp_transcribe_chat(chat_jid, limit=limit)
+
+@mcp.tool()
+def read_chat(
+    chat: str,
+    day: str = "today",
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    transcribe: bool = True,
+) -> str:
+    """Read one chat for a day or a time range, oldest first, with voice notes transcribed inline.
+
+    Use this for requests like "read today's conversation with X". Voice notes in
+    the range that lack a transcript are transcribed first: about 10 s to load the
+    model, then a few seconds per note. Transcripts are saved as they finish, so
+    calling again after a timeout resumes.
+
+    The first line reports whether the bridge is connected and when the last
+    message was stored. If it says DOWN, newer messages are missing and the line
+    says how to fix it.
+
+    Args:
+        chat: Chat name, part of it, or a JID. If several chats match, the reply lists them.
+        day: "today", "yesterday" or YYYY-MM-DD in local time. Ignored when since or until is given.
+        since: ISO-8601 start time (optional)
+        until: ISO-8601 end time (optional)
+        transcribe: False shows cached transcripts only
+    """
+    try:
+        return whatsapp_read_chat(chat, day, since, until, transcribe)
+    except LookupError as error:
+        return str(error)
 
 if __name__ == "__main__":
     # Initialize and run the server
