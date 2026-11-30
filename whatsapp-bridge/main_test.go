@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -212,6 +213,19 @@ func TestFatalExit(t *testing.T) {
 		if (code != 0) != (reason != "") {
 			t.Errorf("%s: reason %q does not match code %d", c.name, reason, code)
 		}
+	}
+}
+
+func TestListenAddrIsLoopback(t *testing.T) {
+	host, port, err := net.SplitHostPort(listenAddr(8090))
+	if err != nil {
+		t.Fatalf("listenAddr(8090): %v", err)
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		t.Errorf("host = %q, want a loopback address", host)
+	}
+	if port != "8090" {
+		t.Errorf("port = %q, want 8090", port)
 	}
 }
 

@@ -1015,6 +1015,11 @@ func statusHandler(c connState) http.HandlerFunc {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
+// The API has no authentication, so it must not be reachable from other hosts.
+func listenAddr(port int) string {
+	return fmt.Sprintf("127.0.0.1:%d", port)
+}
+
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	http.HandleFunc("/api/status", statusHandler(client))
 
@@ -1188,7 +1193,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := listenAddr(port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
