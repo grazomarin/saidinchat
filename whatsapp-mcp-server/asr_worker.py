@@ -1,0 +1,86 @@
+"""Worker started by asr.py: transcribe a batch of files, one JSON line per finished note.
+
+Runs under the MCP server's interpreter for Whisper and under gigaam/.venv for GigaAM.
+
+    asr_worker.py whisper            < {"paths": [...], "language": "az" | null}
+    asr_worker.py gigaam <model_dir> < {"paths": [...]}
+"""
+import json
+import os
+import subprocess
+import sys
+
+WHISPER_MODEL = os.environ.get("WHATSAPP_WHISPER_MODEL", "large-v3-turbo")
+# Whisper's unrestricted guess lands on unrelated languages for clips of a few seconds.
+LANGUAGES = ("az", "ru", "en")
+
+
+def pick_language(probs):
+    probs = dict(probs or [])
+    return max(LANGUAGES, key=lambda code: probs.get(code, 0.0))
+
+
+def whisper(language):
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+
+    def run(path):
+        lang = language
+        if not lang:
+            _, info = model.transcribe(path, beam_size=1, vad_filter=True)
+            lang = pick_language(info.all_language_probs)
+        segments, _ = model.transcribe(path, beam_size=5, vad_filter=True, language=lang)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+    return run
+
+
+def _duration(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return float(out.strip())
+
+
+def _text(value):
+    if isinstance(value, (list, tuple)):
+        return " ".join(_text(v) for v in value).strip()
+    return getattr(value, "text", value if isinstance(value, str) else str(value)).strip()
+
+
+def gigaam(model_dir):
+    import torch
+    from transformers import AutoModel
+
+    model = AutoModel.from_pretrained(
+        model_dir, trust_remote_code=True, language="auto", device="cpu", local_files_only=True
+    ).eval()
+
+    def run(path):
+        with torch.inference_mode():
+            # model.transcribe rejects audio of 30 s or more.
+            call = model.transcribe if _duration(path) < 29.5 else model.transcribe_longform
+            return _text(call(path, language="auto")["e2e"])
+
+    return run
+
+
+def main():
+    out = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)  # asr.py parses stdout, so library prints go to stderr
+    request = json.load(sys.stdin)
+    os.nice(10)
+    run = gigaam(sys.argv[2]) if sys.argv[1] == "gigaam" else whisper(request.get("language"))
+    for path in request["paths"]:
+        try:
+            text = run(path)
+        except Exception as e:
+            print(f"{path}: {e!r}", file=sys.stderr)
+            continue
+        print(json.dumps({"path": path, "text": text}, ensure_ascii=False), file=out, flush=True)
+
+
+if __name__ == "__main__":
+    main()
