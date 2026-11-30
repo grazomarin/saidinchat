@@ -18,8 +18,8 @@ import whatsapp
 
 # Bridge exit codes that a restart cannot fix; keep in sync with main.go.
 EXIT_ADVICE = {
-    3: "it is not linked to WhatsApp. Stop the service, run whatsapp-bridge/whatsapp-bridge "
-       "in a terminal, scan the QR code, then start the service",
+    3: "it is not linked to WhatsApp. In a terminal: cd whatsapp-bridge && ./whatsapp-bridge, "
+       "scan the QR code, press Ctrl+C, then systemctl --user start whatsapp-bridge",
     4: "WhatsApp rejected the build as outdated. Run whatsapp-bridge/update.sh",
 }
 EPOCH = "CAST(strftime('%s', timestamp) AS INTEGER)"

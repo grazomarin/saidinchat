@@ -165,7 +165,7 @@ Environment variables: `WHATSAPP_ASR_BACKEND` (`auto`, `gigaam`, `npu` or `cpu`)
 
 The bridge exits with a distinct code when a restart cannot help, so a service manager can stop restarting it:
 
-- **3**: not linked to WhatsApp, or logged out. Run the bridge in a terminal and scan the QR code.
+- **3**: not linked to WhatsApp, or logged out. In a terminal run `cd whatsapp-bridge && ./whatsapp-bridge` (the store is relative to that directory), scan the QR code, stop it with Ctrl+C and start the service again.
 - **4**: WhatsApp rejected the build as outdated. Run `whatsapp-bridge/update.sh`, which bumps whatsmeow, runs the tests and swaps the binary.
 
 With systemd, set `RestartPreventExitStatus=3 4` next to `Restart=always`.
