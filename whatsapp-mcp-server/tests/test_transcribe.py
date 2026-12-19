@@ -83,6 +83,13 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.set_transcript("n2", "legacy", None)
         self.assertEqual(transcribe.transcribe_chat(CHAT)["transcribed"], 2)
 
+    def test_chat_tool_takes_the_newest_notes_by_instant(self):
+        # 23:30 at UTC-7 is later than 05:00 at UTC+4 on the next day's date.
+        self.store.message("west", CHAT, "2026-07-01 23:30:00-07:00", media_type="audio", audio=True)
+        self.store.message("east", CHAT, "2026-07-02 05:00:00+04:00", media_type="audio", audio=True)
+        transcribe.transcribe_chat(CHAT, limit=1)
+        self.assertEqual(self.store.transcript("west"), ("salam", "gigaam"))
+
     def test_single_message_tool_result(self):
         self.store.message("n1", CHAT, media_type="audio", audio=True)
         self.store.message("t1", CHAT, content="hi")

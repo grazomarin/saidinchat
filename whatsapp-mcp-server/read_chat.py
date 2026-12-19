@@ -71,7 +71,7 @@ def bridge_status():
 
 def resolve_chat(query):
     """(name, jids) for a chat name, part of one, or a JID. Raises LookupError unless exactly one chat matches."""
-    chats = _rows("SELECT jid, name FROM chats ORDER BY last_message_time DESC")
+    chats = _rows("SELECT jid, name FROM chats ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC")
     if "@" in query:
         matches = [c for c in chats if c[0] == query] or [(query, query)]
     else:
@@ -115,6 +115,7 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
     rows = _rows(
         f"SELECT timestamp, sender, content, is_from_me, chat_jid, id, media_type FROM messages "
         f"WHERE chat_jid IN ({','.join('?' * len(jids))}) AND {EPOCH} >= ? AND {EPOCH} < ? "
+        f"AND {whatsapp.NOT_A_COPY} "
         f"ORDER BY {EPOCH}, id",
         (*jids, start, end),
     )

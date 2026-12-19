@@ -1,6 +1,8 @@
 """The read tools against a synthetic store: names, a person's two chat ids, and times."""
+import os
+import time
 import unittest
-from datetime import datetime
+from unittest import mock
 
 import whatsapp
 from tests.store import Store
@@ -8,10 +10,6 @@ from tests.store import Store
 PHONE = "15550001@s.whatsapp.net"
 LID = "99990001@lid"
 GROUP = "120363000000000001@g.us"
-
-
-def local(stored):
-    return datetime.fromisoformat(stored).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 class ReadsTest(unittest.TestCase):
@@ -24,8 +22,12 @@ class ReadsTest(unittest.TestCase):
         self.store.session(
             lids=[("99990001", "15550001")],
             contacts=[(PHONE, "Test Contact", "Testy"),
+                      (LID, "", "Testy LID"),
                       ("99990002@lid", "", "Beta"),
-                      ("15550003@s.whatsapp.net", "Gamma Address Book", "")])
+                      ("15550003@s.whatsapp.net", "Gamma Address Book", ""),
+                      ("99990004@lid", "", "~Fox"),
+                      ("99990005@lid", "", "Echo", "Echo Shop"),
+                      ("99990006@lid", "Əli Nümunə", "")])
         self.store.message("old", PHONE, "2026-07-01 09:00:00+00:00", "under the phone number")
         self.store.message("new", LID, "2026-07-02 09:00:00+00:00", "under the LID")
 
@@ -67,21 +69,42 @@ class ReadsTest(unittest.TestCase):
         self.assertIn(LID, jids)
 
     def test_group_senders_are_named_from_the_contact_store(self):
-        self.store.message("g1", GROUP, "2026-07-03 09:00:00+00:00", "from the address book", sender="99990001")
-        self.store.message("g2", GROUP, "2026-07-03 09:01:00+00:00", "from a push name", sender="99990002")
-        self.store.message("g3", GROUP, "2026-07-03 09:02:00+00:00", "from a stranger", sender="99990009")
+        # An old bridge fallback named some one-to-one chats after my own number.
+        self.store.chat("99990002@lid", "99990099")
+        senders = [("99990001", "from the address book"), ("99990002", "from a push name"),
+                   ("99990004", "from a marked push name"), ("99990005", "from a business"),
+                   ("99990009", "from a stranger")]
+        for minute, (sender, text) in enumerate(senders):
+            self.store.message(f"g{minute}", GROUP, f"2026-07-03 09:0{minute}:00+00:00", text, sender=sender)
         out = whatsapp.list_messages(chat_jid=GROUP, include_context=False)
         self.assertIn("From: Test Contact: from the address book", out)
         self.assertIn("From: ~Beta: from a push name", out)
+        self.assertIn("From: ~Fox: from a marked push name", out)
+        self.assertIn("From: Echo Shop: from a business", out)
         self.assertIn("From: 99990009: from a stranger", out)
 
+    def test_a_message_under_both_ids_is_listed_once(self):
+        # History sync once filed some messages under the phone number that live
+        # delivery had already stored under the LID.
+        self.store.message("dup", PHONE, "2026-07-02 10:00:00-07:00", "stored twice")
+        self.store.message("dup", LID, "2026-07-03 03:00:00+10:00", "stored twice")
+        for context in (False, True):
+            out = whatsapp.list_messages(chat_jid=LID, include_context=context)
+            self.assertEqual(out.count("stored twice"), 1, context)
+
     def test_times_are_shown_in_local_time_and_ordered_by_instant(self):
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Baku"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            self._check_times()
+
+    def _check_times(self):
         # 23:30 at UTC-7 is later than 05:00 at UTC+4 on the next day's date.
         self.store.message("west", LID, "2026-07-03 23:30:00-07:00", "written at UTC-7")
         self.store.message("east", LID, "2026-07-04 05:00:00+04:00", "written at UTC+4")
         out = whatsapp.list_messages(chat_jid=LID, include_context=False)
         self.assertLess(out.index("written at UTC-7"), out.index("written at UTC+4"))  # newest first
-        self.assertIn(f"[{local('2026-07-03 23:30:00-07:00')}]", out)
+        self.assertIn("[2026-07-04 10:30:00]", out)
         self.assertEqual(whatsapp.get_chat(LID).last_message, "written at UTC-7")
 
     def test_search_contacts_finds_an_address_book_entry_without_a_chat(self):
@@ -89,9 +112,13 @@ class ReadsTest(unittest.TestCase):
         self.assertEqual([(c.name, c.phone_number) for c in found], [("Gamma Address Book", "15550003")])
 
     def test_search_contacts_lists_a_person_once(self):
-        found = whatsapp.search_contacts("Test Contact")
-        self.assertEqual(len(found), 1)
-        self.assertEqual(found[0].phone_number, "15550001")
+        # "test" matches the phone-number chat, its contact row, and the LID's push name.
+        found = whatsapp.search_contacts("test")
+        self.assertEqual([(c.name, c.phone_number) for c in found], [("Test Contact", "15550001")])
+
+    def test_search_contacts_ignores_case_beyond_ascii(self):
+        found = whatsapp.search_contacts("əli")
+        self.assertEqual([c.name for c in found], ["Əli Nümunə"])
 
 
 if __name__ == "__main__":

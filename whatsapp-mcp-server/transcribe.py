@@ -106,7 +106,7 @@ def transcribe_chat(chat_jid, limit=50, language=None):
     keys = [(row[0], chat_jid) for row in _query(
         "SELECT id FROM messages WHERE chat_jid=? AND media_type='audio' "
         f"AND (COALESCE(transcription, '') = '' AND transcription_model IS NULL {redo}) "
-        "ORDER BY transcription IS NOT NULL, timestamp DESC LIMIT ?",
+        "ORDER BY transcription IS NOT NULL, CAST(strftime('%s', timestamp) AS INTEGER) DESC LIMIT ?",
         (chat_jid, limit),
     )]
     return {"success": True, "pending_found": len(keys), **transcribe_messages(keys, language)}

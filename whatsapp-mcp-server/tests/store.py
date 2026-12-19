@@ -49,7 +49,8 @@ class Store:
     def session(self, lids=(), contacts=()):
         """The bridge's whatsmeow session store: LID-to-phone map and contact names.
 
-        lids: (lid_user, phone_user) pairs. contacts: (jid, full_name, push_name) triples.
+        lids: (lid_user, phone_user) pairs.
+        contacts: (jid, full_name, push_name) or (jid, full_name, push_name, business_name).
         """
         con = sqlite3.connect(os.path.join(self.dir, "whatsapp.db"))
         con.executescript("""
@@ -59,6 +60,7 @@ class Store:
                 business_name TEXT, redacted_phone TEXT, PRIMARY KEY (our_jid, their_jid));
         """)
         con.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", lids)
-        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('me@s.whatsapp.net', ?, '', ?, ?, '', '')", contacts)
+        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('me@s.whatsapp.net', ?, '', ?, ?, ?, '')",
+                        [(*c, "")[:4] for c in contacts])
         con.commit()
         con.close()

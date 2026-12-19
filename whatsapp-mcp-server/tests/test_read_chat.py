@@ -80,6 +80,14 @@ class ReadChatTest(unittest.TestCase):
         self.assertIn("under the phone number", out)
         self.assertIn("under the other id", out)
 
+    def test_a_message_under_both_ids_is_read_once(self):
+        self.store.session(lids=[("99990001", "15550001")])
+        self.store.message("dup", PHONE, at(9), "stored twice")
+        self.store.message("dup", LID, at(9), "stored twice")
+        out = read_chat.read_chat("Test Contact", day="2026-07-01")
+        self.assertEqual(out.count("stored twice"), 1)
+        self.assertIn("1 messages", out)
+
     def test_several_matching_chats_are_listed_instead_of_guessed(self):
         self.store.chat("120363000000000001@g.us", "Test Contact and friends")
         self.store.chat("15550002@s.whatsapp.net", "Another Test Contact")
