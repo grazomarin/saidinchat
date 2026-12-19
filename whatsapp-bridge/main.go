@@ -718,6 +718,10 @@ type MediaRetryResponse struct {
 // Count is optional; a non-positive value falls back to the default.
 type ResyncHistoryRequest struct {
 	Count int `json:"count,omitempty"`
+	// Optional: request the messages before this stored message instead of
+	// before the oldest one.
+	ChatJID   string `json:"chat_jid,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // ResyncHistoryResponse represents the response for the history resync API
@@ -1219,7 +1223,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		w.Header().Set("Content-Type", "application/json")
 
-		if err := requestHistorySync(client, messageStore, count); err != nil {
+		if err := requestHistorySync(client, messageStore, count, req.ChatJID, req.MessageID); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(ResyncHistoryResponse{
 				Success: false,
@@ -1642,21 +1646,14 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
-// requestHistorySync asks the user's primary device for older message history.
+// requestHistorySync asks the user's primary device for the `count` messages
+// immediately before an anchor message in one chat. The response arrives
+// asynchronously as an *events.HistorySync (type ON_DEMAND) and is stored by
+// handleHistorySync; re-runs are non-destructive.
 //
-// In this pinned whatsmeow version BuildHistorySyncRequest builds an ON-DEMAND
-// request that fetches `count` messages immediately BEFORE a given anchor
-// message, and it dereferences that anchor unconditionally — passing nil panics.
-// So we anchor on the OLDEST message already stored, which pages history further
-// back. The response arrives asynchronously as an *events.HistorySync (type
-// ON_DEMAND) and is persisted by handleHistorySync (INSERT-OR-REPLACE, so
-// re-runs are non-destructive).
-//
-// Note the inherent limitation: an on-demand request carries a single ChatJID,
-// so one call only backfills the chat that owns the oldest stored message, and a
-// chat with zero stored messages has no anchor at all and can't be filled this
-// way.
-func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, count int) error {
+// BuildHistorySyncRequest dereferences the anchor unconditionally, so a chat
+// with no stored message cannot be filled this way.
+func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, count int, chatJID, messageID string) error {
 	if client == nil {
 		return fmt.Errorf("client is not initialized")
 	}
@@ -1670,32 +1667,9 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		count = 100
 	}
 
-	// Anchor on the oldest stored message so we request messages before it.
-	var anchorID, anchorChatJID string
-	var anchorFromMe bool
-	var anchorTimestamp time.Time
-	err := messageStore.db.QueryRow(
-		"SELECT id, chat_jid, is_from_me, timestamp FROM messages ORDER BY timestamp ASC LIMIT 1",
-	).Scan(&anchorID, &anchorChatJID, &anchorFromMe, &anchorTimestamp)
+	anchor, err := historyAnchor(messageStore, chatJID, messageID)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("no stored messages to anchor an on-demand history sync (need at least one existing message)")
-		}
-		return fmt.Errorf("failed to find an anchor message: %w", err)
-	}
-
-	anchorChat, err := types.ParseJID(anchorChatJID)
-	if err != nil {
-		return fmt.Errorf("invalid anchor chat JID %q: %w", anchorChatJID, err)
-	}
-
-	anchor := types.MessageInfo{
-		MessageSource: types.MessageSource{
-			Chat:     anchorChat,
-			IsFromMe: anchorFromMe,
-		},
-		ID:        anchorID,
-		Timestamp: anchorTimestamp,
+		return err
 	}
 
 	historyMsg := client.BuildHistorySyncRequest(&anchor, count)
@@ -1709,8 +1683,39 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		return fmt.Errorf("failed to request history sync: %w", err)
 	}
 
-	fmt.Printf("History sync requested (%d messages before %s in %s). Waiting for server response...\n", count, anchorID, anchorChatJID)
+	fmt.Printf("History sync requested (%d messages before %s in %s). Waiting for server response...\n", count, anchor.ID, anchor.Chat)
 	return nil
+}
+
+// historyAnchor returns the stored message (messageID in chatJID) to request
+// history before, or the oldest stored message when none is named.
+func historyAnchor(store *MessageStore, chatJID, messageID string) (types.MessageInfo, error) {
+	query := "SELECT id, chat_jid, is_from_me, timestamp FROM messages ORDER BY CAST(strftime('%s', timestamp) AS INTEGER) ASC LIMIT 1"
+	args := []any{}
+	if messageID != "" {
+		query = "SELECT id, chat_jid, is_from_me, timestamp FROM messages WHERE id = ? AND chat_jid = ?"
+		args = []any{messageID, chatJID}
+	}
+
+	var id, anchorChatJID string
+	var fromMe bool
+	var timestamp time.Time
+	if err := store.db.QueryRow(query, args...).Scan(&id, &anchorChatJID, &fromMe, &timestamp); err != nil {
+		if err == sql.ErrNoRows {
+			return types.MessageInfo{}, fmt.Errorf("no stored message to anchor the history request on (chat %q, message %q)", chatJID, messageID)
+		}
+		return types.MessageInfo{}, fmt.Errorf("failed to find an anchor message: %w", err)
+	}
+
+	chat, err := types.ParseJID(anchorChatJID)
+	if err != nil {
+		return types.MessageInfo{}, fmt.Errorf("invalid anchor chat JID %q: %w", anchorChatJID, err)
+	}
+	return types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: chat, IsFromMe: fromMe},
+		ID:            id,
+		Timestamp:     timestamp,
+	}, nil
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file

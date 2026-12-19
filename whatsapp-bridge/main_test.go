@@ -393,3 +393,37 @@ func TestDeliverMessageSendFailureStoresNothing(t *testing.T) {
 		t.Errorf("messages = %d (err %v), want 0", n, err)
 	}
 }
+
+// An on-demand history request returns messages from before its anchor, so a
+// gap is filled by anchoring on the stored message just after it.
+func TestHistoryAnchor(t *testing.T) {
+	store := newTestStore(t)
+	chat := sentChat.String()
+	if err := store.StoreChat(chat, "c", sentAt); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	put := func(id string, ts time.Time, fromMe bool) {
+		t.Helper()
+		if err := store.StoreMessage(id, chat, "1", "x", ts, fromMe, "", "", "", "", nil, nil, nil, 0); err != nil {
+			t.Fatalf("StoreMessage: %v", err)
+		}
+	}
+	put("OLDEST", sentAt.Add(-time.Hour), false)
+	put("AFTERGAP", sentAt, true)
+
+	info, err := historyAnchor(store, chat, "AFTERGAP")
+	if err != nil {
+		t.Fatalf("historyAnchor: %v", err)
+	}
+	if info.ID != "AFTERGAP" || info.Chat != sentChat || !info.IsFromMe || !info.Timestamp.Equal(sentAt) {
+		t.Errorf("anchor = %+v, want AFTERGAP in %s, from me, at %v", info, chat, sentAt)
+	}
+
+	if info, err = historyAnchor(store, "", ""); err != nil || info.ID != "OLDEST" {
+		t.Errorf("no anchor given: got %q, %v; want the oldest stored message", info.ID, err)
+	}
+
+	if _, err := historyAnchor(store, chat, "MISSING"); err == nil {
+		t.Errorf("unknown anchor: expected an error")
+	}
+}
