@@ -411,10 +411,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
-	chatName := func(jid types.JID) string {
-		return GetChatName(client, messageStore, jid, jid.String(), nil, "", client.Log)
-	}
-	return deliverMessage(client, messageStore, recipientJID, recipient, msg, chatName, client.Log)
+	return deliverMessage(client, messageStore, recipientJID, recipient, msg, sentChatName(client, messageStore), client.Log)
 }
 
 type messageSender interface {
@@ -442,6 +439,14 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 // recordSentMessage files the message under resp.Chat, not the requested
 // recipient: whatsmeow sends a phone-number recipient to its LID, and the rest of
 // that conversation is stored under the LID.
+// sentChatName names the chat a send lands in, by the same lookup received
+// messages use.
+func sentChatName(client *whatsmeow.Client, store *MessageStore) func(types.JID) string {
+	return func(jid types.JID) string {
+		return GetChatName(client, store, jid, jid.String(), nil, "", client.Log)
+	}
+}
+
 func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *waProto.Message, chatName func(types.JID) string) error {
 	// Zero when the server's ack carries no timestamp.
 	timestamp := resp.Timestamp

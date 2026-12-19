@@ -721,3 +721,47 @@ func TestDecodeResyncRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliverMessageRecordsSentCaption(t *testing.T) {
+	store := newTestStore(t)
+	msg := &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("synthetic caption"), DirectPath: proto.String("/v/i")}}
+	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTIMAGE", sentAt)}, store,
+		sentChat, sentChat.String(), msg, noChatName, waLog.Noop); !ok {
+		t.Fatalf("deliverMessage failed: %s", reply)
+	}
+	var content, mediaType string
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = '3EB0SENTIMAGE'").Scan(&content, &mediaType); err != nil {
+		t.Fatalf("sent image not in history: %v", err)
+	}
+	if content != "synthetic caption" || mediaType != "image" {
+		t.Errorf("stored (%q, %q), want (synthetic caption, image)", content, mediaType)
+	}
+}
+
+// The name a send gives its chat comes from the same lookup as received
+// messages, run here against a real client's contact store.
+func TestSentChatName(t *testing.T) {
+	store := newTestStore(t)
+	client := newTestClient(t)
+	ctx := context.Background()
+	// sqlstore takes (first, full), whatever the interface's parameter names say.
+	if err := client.Store.Contacts.PutContactName(ctx, sentToPN, "Synthetic", "Synthetic Contact"); err != nil {
+		t.Fatalf("PutContactName: %v", err)
+	}
+	named := types.NewJID("100000000000021", types.HiddenUserServer)
+	if err := store.StoreChat(named.String(), "Kept Name", sentAt); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	unknown := types.NewJID("100000000000022", types.HiddenUserServer)
+
+	chatName := sentChatName(client, store)
+	for jid, want := range map[types.JID]string{
+		named:    "Kept Name",         // an existing name stays
+		sentChat: "Synthetic Contact", // a new chat is named from the address book, through the LID's number
+		unknown:  unknown.User,        // nothing known: the bare number
+	} {
+		if got := chatName(jid); got != want {
+			t.Errorf("chatName(%s) = %q, want %q", jid, got, want)
+		}
+	}
+}
