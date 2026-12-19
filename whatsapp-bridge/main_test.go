@@ -1,15 +1,21 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 // messages.transcription is added and written by the MCP server
@@ -240,5 +246,147 @@ func TestStatusHandler(t *testing.T) {
 	got := strings.TrimSpace(rec.Body.String())
 	if want := `{"connected":true,"logged_in":false}`; got != want {
 		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+type fakeSender struct {
+	resp whatsmeow.SendResponse
+	err  error
+}
+
+func (f fakeSender) SendMessage(context.Context, types.JID, *waProto.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	return f.resp, f.err
+}
+
+func newTestStore(t *testing.T) *MessageStore {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store
+}
+
+// whatsmeow rewrites a phone-number recipient to its LID and reports the chat it
+// really used in SendResponse.Chat; incoming messages for that conversation are
+// stored under the LID too.
+var (
+	sentToPN   = types.NewJID("14155550001", types.DefaultUserServer)
+	sentChat   = types.NewJID("100000000000001", types.HiddenUserServer)
+	sentByMe   = types.NewJID("100000000000099", types.HiddenUserServer)
+	sentAt     = time.Unix(1_800_000_000, 0)
+	noChatName = func(jid types.JID) string { return jid.User }
+)
+
+func sentResponse(id string, ts time.Time) whatsmeow.SendResponse {
+	return whatsmeow.SendResponse{ID: id, Timestamp: ts, Chat: sentChat, Sender: sentByMe}
+}
+
+func TestDeliverMessageRecordsSentText(t *testing.T) {
+	store := newTestStore(t)
+	msg := &waProto.Message{Conversation: proto.String("synthetic line one\nsynthetic line two")}
+
+	ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTTEXT", sentAt)}, store,
+		sentToPN, sentToPN.String(), msg, func(types.JID) string { return "Synthetic Contact" }, waLog.Noop)
+	if !ok || reply != "Message sent to "+sentToPN.String() {
+		t.Fatalf("deliverMessage = %v, %q", ok, reply)
+	}
+
+	var chatJID, sender, content string
+	var ts time.Time
+	var fromMe bool
+	err := store.db.QueryRow("SELECT chat_jid, sender, content, timestamp, is_from_me FROM messages WHERE id = '3EB0SENTTEXT'").
+		Scan(&chatJID, &sender, &content, &ts, &fromMe)
+	if err != nil {
+		t.Fatalf("sent message not in history: %v", err)
+	}
+	if chatJID != sentChat.String() || sender != sentByMe.User || content != msg.GetConversation() ||
+		!ts.Equal(sentAt) || !fromMe {
+		t.Errorf("stored (%s, %s, %q, %v, from_me=%v), want (%s, %s, %q, %v, true)",
+			chatJID, sender, content, ts, fromMe, sentChat, sentByMe.User, msg.GetConversation(), sentAt)
+	}
+
+	var name string
+	var last time.Time
+	if err := store.db.QueryRow("SELECT name, last_message_time FROM chats WHERE jid = ?", sentChat.String()).
+		Scan(&name, &last); err != nil {
+		t.Fatalf("chat row: %v", err)
+	}
+	if name != "Synthetic Contact" || !last.Equal(sentAt) {
+		t.Errorf("chat = (%q, %v), want (Synthetic Contact, %v)", name, last, sentAt)
+	}
+}
+
+func TestDeliverMessageRecordsSentMedia(t *testing.T) {
+	store := newTestStore(t)
+	msg := &waProto.Message{AudioMessage: &waProto.AudioMessage{
+		URL:        proto.String("https://example.invalid/a.enc"),
+		DirectPath: proto.String("/v/synthetic"),
+		MediaKey:   []byte("synthetic-key"),
+		FileLength: proto.Uint64(1234),
+	}}
+
+	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTAUDIO", sentAt)}, store,
+		sentChat, sentChat.String(), msg, noChatName, waLog.Noop); !ok {
+		t.Fatalf("deliverMessage failed: %s", reply)
+	}
+
+	var mediaType, filename, directPath string
+	var length uint64
+	if err := store.db.QueryRow("SELECT media_type, filename, direct_path, file_length FROM messages WHERE id = '3EB0SENTAUDIO'").
+		Scan(&mediaType, &filename, &directPath, &length); err != nil {
+		t.Fatalf("sent audio not in history: %v", err)
+	}
+	if mediaType != "audio" || !strings.HasPrefix(filename, "3EB0SENTAUDIO_") || directPath != "/v/synthetic" || length != 1234 {
+		t.Errorf("stored (%s, %s, %s, %d)", mediaType, filename, directPath, length)
+	}
+}
+
+// SendResponse.Timestamp comes from the server's ack and is zero when the ack
+// carries none; a zero time would sort the message before everything else.
+func TestDeliverMessageWithoutServerTimestampUsesNow(t *testing.T) {
+	store := newTestStore(t)
+	before := time.Now().Add(-time.Second)
+	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0NOTS", time.Time{})}, store,
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop); !ok {
+		t.Fatalf("deliverMessage failed: %s", reply)
+	}
+	var ts time.Time
+	if err := store.db.QueryRow("SELECT timestamp FROM messages WHERE id = '3EB0NOTS'").Scan(&ts); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if ts.Before(before) || ts.After(time.Now().Add(time.Second)) {
+		t.Errorf("timestamp = %v, want about now", ts)
+	}
+}
+
+// The message is already delivered when the write fails, so the reply must stay
+// a success (a failure invites a resend) and say what was lost.
+func TestDeliverMessageReportsStoreFailure(t *testing.T) {
+	store := newTestStore(t)
+	store.db.Close()
+
+	ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0LOST", sentAt)}, store,
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop)
+	if !ok {
+		t.Errorf("success = false after a delivered send")
+	}
+	if !strings.Contains(reply, "not saved to the local history") {
+		t.Errorf("reply = %q, want it to say the message was not saved", reply)
+	}
+}
+
+func TestDeliverMessageSendFailureStoresNothing(t *testing.T) {
+	store := newTestStore(t)
+	ok, reply := deliverMessage(fakeSender{err: errors.New("synthetic failure")}, store,
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop)
+	if ok || !strings.HasPrefix(reply, "Error sending message") {
+		t.Errorf("deliverMessage = %v, %q, want a failure", ok, reply)
+	}
+	var n int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages").Scan(&n); err != nil || n != 0 {
+		t.Errorf("messages = %d (err %v), want 0", n, err)
 	}
 }

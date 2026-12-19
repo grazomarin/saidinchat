@@ -237,7 +237,7 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -395,14 +395,56 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		msg.Conversation = proto.String(message)
 	}
 
-	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	chatName := func(jid types.JID) string {
+		return GetChatName(client, messageStore, jid, jid.String(), nil, "", client.Log)
+	}
+	return deliverMessage(client, messageStore, recipientJID, recipient, msg, chatName, client.Log)
+}
 
+type messageSender interface {
+	SendMessage(ctx context.Context, to types.JID, message *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+}
+
+// deliverMessage sends msg and records it in the local history. WhatsApp does
+// not echo a message back to the device that sent it, so no event will store it.
+// A failed write still reports success: the message is already delivered, and a
+// failure would invite a resend.
+func deliverMessage(sender messageSender, store *MessageStore, to types.JID, recipient string, msg *waProto.Message,
+	chatName func(types.JID) string, logger waLog.Logger) (bool, string) {
+	resp, err := sender.SendMessage(context.Background(), to, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
+	if err := recordSentMessage(store, resp, msg, chatName); err != nil {
+		logger.Warnf("Sent message %s to %s but failed to store it: %v", resp.ID, resp.Chat, err)
+		return true, fmt.Sprintf("Message sent to %s, but it was not saved to the local history: %v", recipient, err)
+	}
 	return true, fmt.Sprintf("Message sent to %s", recipient)
+}
+
+// recordSentMessage files the message under resp.Chat, not the requested
+// recipient: whatsmeow sends a phone-number recipient to its LID, and the rest of
+// that conversation is stored under the LID.
+func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *waProto.Message, chatName func(types.JID) string) error {
+	// Zero when the server's ack carries no timestamp.
+	timestamp := resp.Timestamp
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
+
+	content := extractTextContent(msg)
+	mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+	if mediaType != "" {
+		filename = uniqueMediaFilename(resp.ID, filename)
+	}
+
+	chatJID := resp.Chat.String()
+	if err := store.StoreChat(chatJID, chatName(resp.Chat), timestamp); err != nil {
+		return err
+	}
+	return store.StoreMessage(resp.ID, chatJID, resp.Sender.User, content, timestamp, true,
+		mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 }
 
 // Extract media info from a message
@@ -1052,7 +1094,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
