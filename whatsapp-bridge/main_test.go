@@ -427,3 +427,50 @@ func TestHistoryAnchor(t *testing.T) {
 		t.Errorf("unknown anchor: expected an error")
 	}
 }
+
+type fakeLIDs map[types.JID]types.JID
+
+func (f fakeLIDs) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
+	return f[pn], nil
+}
+
+// Live messages for a contact arrive under their LID; history sync may name the
+// same conversation by phone number, which would split it into a second chat.
+func TestHistorySyncChat(t *testing.T) {
+	unmapped := types.NewJID("14155550002", types.DefaultUserServer)
+	group := types.NewJID("120363000000000000", types.GroupServer)
+	lids := fakeLIDs{sentToPN: sentChat}
+	cases := []struct{ in, want types.JID }{
+		{sentToPN, sentChat},
+		{unmapped, unmapped},
+		{sentChat, sentChat},
+		{group, group},
+	}
+	for _, c := range cases {
+		if got := historySyncChat(context.Background(), lids, c.in); got != c.want {
+			t.Errorf("historySyncChat(%s) = %s, want %s", c.in, got, c.want)
+		}
+	}
+}
+
+// extractMediaInfo names media after the current time, so a re-delivered
+// message would otherwise point at a file that was never written.
+func TestStoreMessageKeepsMediaFilename(t *testing.T) {
+	store := newTestStore(t)
+	chat := sentChat.String()
+	if err := store.StoreChat(chat, "c", sentAt); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	for _, name := range []string{"ID1_audio_first.ogg", "ID1_audio_second.ogg"} {
+		if err := store.StoreMessage("ID1", chat, "1", "", sentAt, false, "audio", name, "u", "/p", nil, nil, nil, 1); err != nil {
+			t.Fatalf("StoreMessage: %v", err)
+		}
+	}
+	var filename string
+	if err := store.db.QueryRow("SELECT filename FROM messages WHERE id = 'ID1'").Scan(&filename); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if filename != "ID1_audio_first.ogg" {
+		t.Errorf("filename = %q after re-store, want the original ID1_audio_first.ogg", filename)
+	}
+}

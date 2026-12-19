@@ -135,7 +135,8 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	}
 
 	// Not INSERT OR REPLACE: that drops the row, and with it the transcription
-	// column the MCP server (transcribe.py) adds and owns.
+	// column the MCP server (transcribe.py) adds and owns. An existing filename is
+	// kept because the media was saved to disk under it.
 	_, err := store.db.Exec(
 		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length)
@@ -146,7 +147,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			timestamp = excluded.timestamp,
 			is_from_me = excluded.is_from_me,
 			media_type = excluded.media_type,
-			filename = excluded.filename,
+			filename = CASE WHEN COALESCE(messages.filename, '') != '' THEN messages.filename ELSE excluded.filename END,
 			url = excluded.url,
 			direct_path = excluded.direct_path,
 			media_key = excluded.media_key,
@@ -722,6 +723,9 @@ type ResyncHistoryRequest struct {
 	// before the oldest one.
 	ChatJID   string `json:"chat_jid,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
+	// Optional: name the chat this way in the request, e.g. by phone number for
+	// a chat stored under its LID.
+	RequestChatJID string `json:"request_chat_jid,omitempty"`
 }
 
 // ResyncHistoryResponse represents the response for the history resync API
@@ -1223,7 +1227,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 		w.Header().Set("Content-Type", "application/json")
 
-		if err := requestHistorySync(client, messageStore, count, req.ChatJID, req.MessageID); err != nil {
+		if err := requestHistorySync(client, messageStore, count, req.ChatJID, req.MessageID, req.RequestChatJID); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(ResyncHistoryResponse{
 				Success: false,
@@ -1491,7 +1495,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
-	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	fmt.Printf("Received history sync event (%s, chunk %d) with %d conversations\n",
+		historySync.Data.GetSyncType(), historySync.Data.GetChunkOrder(), len(historySync.Data.Conversations))
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
@@ -1511,6 +1516,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
 			continue
 		}
+		jid = historySyncChat(context.Background(), client.Store.LIDs, jid)
+		chatJID = jid.String()
+		fmt.Printf("History sync conversation %s (sent as %s): %d messages, end of history %v\n",
+			chatJID, *conversation.ID, len(conversation.Messages), conversation.GetEndOfHistoryTransfer())
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
@@ -1543,15 +1552,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
+				content := extractTextContent(msg.Message.Message)
 
 				// Extract media info
 				var mediaType, filename, url, directPath string
@@ -1583,6 +1584,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 						sender = bareUser(*msg.Message.Key.Participant)
 					} else if isFromMe {
 						sender = client.Store.ID.User
+						if jid.Server == types.HiddenUserServer && !client.Store.GetLID().IsEmpty() {
+							sender = client.Store.GetLID().User
+						}
 					} else {
 						sender = jid.User
 					}
@@ -1653,7 +1657,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 //
 // BuildHistorySyncRequest dereferences the anchor unconditionally, so a chat
 // with no stored message cannot be filled this way.
-func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, count int, chatJID, messageID string) error {
+func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, count int, chatJID, messageID, requestChatJID string) error {
 	if client == nil {
 		return fmt.Errorf("client is not initialized")
 	}
@@ -1670,6 +1674,11 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 	anchor, err := historyAnchor(messageStore, chatJID, messageID)
 	if err != nil {
 		return err
+	}
+	if requestChatJID != "" {
+		if anchor.Chat, err = types.ParseJID(requestChatJID); err != nil {
+			return fmt.Errorf("invalid request chat JID %q: %w", requestChatJID, err)
+		}
 	}
 
 	historyMsg := client.BuildHistorySyncRequest(&anchor, count)
@@ -1880,4 +1889,20 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+type lidForPN interface {
+	GetLIDForPN(ctx context.Context, pn types.JID) (types.JID, error)
+}
+
+// historySyncChat files a phone-number conversation under the contact's LID when
+// one is known: live messages for that contact arrive under the LID.
+func historySyncChat(ctx context.Context, lids lidForPN, jid types.JID) types.JID {
+	if jid.Server != types.DefaultUserServer {
+		return jid
+	}
+	if lid, err := lids.GetLIDForPN(ctx, jid); err == nil && !lid.IsEmpty() {
+		return lid
+	}
+	return jid
 }
