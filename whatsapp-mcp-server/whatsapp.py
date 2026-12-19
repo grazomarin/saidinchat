@@ -69,9 +69,15 @@ def _when(stored: str) -> datetime:
 
 
 # History sync once filed some messages under a person's phone-number chat that
-# live delivery had already stored under their LID. Show the LID copy only.
+# live delivery had already stored under their LID. Show the LID copy only. The
+# two paths recorded times up to seconds apart, and senders choose message ids,
+# so a copy must also match in content, type and time.
 NOT_A_COPY = """NOT (messages.chat_jid LIKE '%@s.whatsapp.net' AND EXISTS (
-    SELECT 1 FROM messages lid_copy WHERE lid_copy.id = messages.id AND lid_copy.chat_jid LIKE '%@lid'))"""
+    SELECT 1 FROM messages lid_copy
+    WHERE lid_copy.id = messages.id AND lid_copy.chat_jid LIKE '%@lid'
+      AND lid_copy.content IS messages.content AND lid_copy.media_type IS messages.media_type
+      AND ABS(CAST(strftime('%s', lid_copy.timestamp) AS INTEGER)
+              - CAST(strftime('%s', messages.timestamp) AS INTEGER)) <= 60))"""
 
 
 def _placeholders(values) -> str:
@@ -239,18 +245,18 @@ def format_messages_list(messages: List[Message], show_chat_info: bool = True) -
 
 
 def _dedup_and_sort(messages: List[Message]) -> List[Message]:
-    """Dedup messages by id, then sort ascending by (timestamp, id).
+    """Dedup messages, then sort ascending by (timestamp, id).
 
     Context expansion concatenates before+target+after blocks for every page
     row; adjacent rows share neighbours, so the raw concat repeats messages and
-    scrambles chronological order. The id alone is the key because the only
-    ids stored twice are copies of one message under a person's two chat ids
-    (see NOT_A_COPY), which context of the phone-number chat can still reach.
+    scrambles chronological order. The key leaves out the chat so that copies of
+    one message under a person's two chat ids (see NOT_A_COPY), which context of
+    the phone-number chat can still reach, collapse too.
     """
     seen = set()
     unique = []
     for message in messages:
-        key = message.id
+        key = (message.id, message.content, message.media_type)
         if key in seen:
             continue
         seen.add(key)

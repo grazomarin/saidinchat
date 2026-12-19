@@ -86,11 +86,24 @@ class ReadsTest(unittest.TestCase):
     def test_a_message_under_both_ids_is_listed_once(self):
         # History sync once filed some messages under the phone number that live
         # delivery had already stored under the LID.
+        # The two paths recorded times up to seconds apart.
         self.store.message("dup", PHONE, "2026-07-02 10:00:00-07:00", "stored twice")
-        self.store.message("dup", LID, "2026-07-03 03:00:00+10:00", "stored twice")
+        self.store.message("dup", LID, "2026-07-03 03:00:09+10:00", "stored twice")
         for context in (False, True):
             out = whatsapp.list_messages(chat_jid=LID, include_context=context)
             self.assertEqual(out.count("stored twice"), 1, context)
+
+    def test_another_message_with_the_same_id_is_not_hidden(self):
+        # Senders choose message ids, so an id alone does not make a copy.
+        self.store.chat("99990007@lid", "99990007")
+        self.store.message("same-id", PHONE, "2026-07-02 10:00:00+00:00", "only under the phone number")
+        self.store.message("same-id", "99990007@lid", "2026-07-02 10:00:00+00:00", "someone else's")
+        for context in (False, True):
+            out = whatsapp.list_messages(chat_jid=PHONE, include_context=context)
+            self.assertIn("only under the phone number", out, context)
+            out = whatsapp.list_messages(include_context=context)
+            self.assertIn("only under the phone number", out, context)
+            self.assertIn("someone else's", out, context)
 
     def test_times_are_shown_in_local_time_and_ordered_by_instant(self):
         with mock.patch.dict(os.environ, {"TZ": "Asia/Baku"}):
