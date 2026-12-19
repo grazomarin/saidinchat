@@ -113,14 +113,18 @@ func (store *MessageStore) Close() error {
 
 // Store a chat in the database.
 // last_message_time only ever ADVANCES: an out-of-order or history-sync write
-// must not move a chat's newest-activity time backward, so we keep the max of
-// the existing and incoming values.
+// must not move a chat's newest-activity time backward. Stored times carry the
+// offset of the zone the bridge ran in, so they are compared as instants, not
+// as text.
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
 		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
 		 ON CONFLICT(jid) DO UPDATE SET
 			name = excluded.name,
-			last_message_time = MAX(chats.last_message_time, excluded.last_message_time)`,
+			last_message_time = CASE
+				WHEN chats.last_message_time IS NULL
+					OR CAST(strftime('%s', excluded.last_message_time) AS INTEGER) > CAST(strftime('%s', chats.last_message_time) AS INTEGER)
+				THEN excluded.last_message_time ELSE chats.last_message_time END`,
 		jid, name, lastMessageTime,
 	)
 	return err
@@ -213,14 +217,24 @@ func extractTextContent(msg *waProto.Message) string {
 		return ""
 	}
 
-	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
 		return text
 	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// Captions. The live path has unwrapped DocumentWithCaptionMessage already;
+	// history sync has not.
+	if inner := msg.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
+		msg = inner
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetCaption()
+	} else if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetCaption()
+	} else if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetCaption()
+	}
 	return ""
 }
 
@@ -421,7 +435,7 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 		logger.Warnf("Sent message %s to %s but failed to store it: %v", resp.ID, resp.Chat, err)
 		return true, fmt.Sprintf("Message sent to %s, but it was not saved to the local history: %v", recipient, err)
 	}
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	return true, fmt.Sprintf("Message sent to %s (saved in chat %s as %s)", recipient, resp.Chat, resp.ID)
 }
 
 // recordSentMessage files the message under resp.Chat, not the requested
@@ -1384,6 +1398,12 @@ func main() {
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
+	if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
+		logger.Warnf("Failed to refresh chat names: %v", err)
+	} else if n > 0 {
+		logger.Infof("Renamed %d chats that were named only by number", n)
+	}
+
 	// Start REST API server
 	startRESTServer(client, messageStore, 8090) // local: :8080 is taken by Redlib; keep in sync with whatsapp.py
 
@@ -1407,13 +1427,12 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
-		// The cached name may just be the raw phone/user id (the earlier fallback
-		// when no contact was known). If a real contact FullName is resolvable now,
-		// refresh instead of caching the phone number forever.
-		if existingName == jid.User && jid.Server != "g.us" {
-			if contact, cerr := client.Store.Contacts.GetContact(context.Background(), jid); cerr == nil && contact.FullName != "" {
-				logger.Infof("Refreshing chat name for %s: %s -> %s", chatJID, existingName, contact.FullName)
-				return contact.FullName
+		// The cached name may be a placeholder (the bare number, or a push name).
+		// If a better name is known now, refresh it.
+		if jid.Server != "g.us" && isPlaceholderName(existingName, jid) {
+			if better := contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid); better != "" && better != existingName {
+				logger.Infof("Refreshing chat name for %s: %s -> %s", chatJID, existingName, better)
+				return better
 			}
 		}
 		// Chat exists with a name, use that
@@ -1475,15 +1494,10 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil && contact.FullName != "" {
-			name = contact.FullName
-		} else if sender != "" {
-			// Fallback to sender
+		name = contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid)
+		if name == "" && sender != "" {
 			name = sender
-		} else {
-			// Last fallback to JID
+		} else if name == "" {
 			name = jid.User
 		}
 
@@ -1905,4 +1919,99 @@ func historySyncChat(ctx context.Context, lids lidForPN, jid types.JID) types.JI
 		return lid
 	}
 	return jid
+}
+
+type contactGetter interface {
+	GetContact(ctx context.Context, jid types.JID) (types.ContactInfo, error)
+}
+
+type pnForLID interface {
+	GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error)
+}
+
+// contactName returns the address-book name, else the business name, else the
+// name the person set themselves, marked "~" as WhatsApp does; "" if none.
+// Address-book names are kept under the phone number, so a LID is also looked
+// up by its number.
+func contactName(ctx context.Context, contacts contactGetter, lids pnForLID, jid types.JID) string {
+	ids := []types.JID{jid}
+	if jid.Server == types.HiddenUserServer {
+		if pn, err := lids.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
+			ids = append(ids, pn)
+		}
+	}
+	var business, push string
+	for _, id := range ids {
+		c, err := contacts.GetContact(ctx, id)
+		if err != nil {
+			continue
+		}
+		if c.FullName != "" {
+			return c.FullName
+		}
+		if business == "" {
+			business = c.BusinessName
+		}
+		if push == "" {
+			push = c.PushName
+		}
+	}
+	if business != "" {
+		return business
+	}
+	if push != "" {
+		return "~" + push
+	}
+	return ""
+}
+
+// isPlaceholderName reports whether a chat's stored name is only its number or a
+// self-set push name, which a better-known name should replace.
+func isPlaceholderName(name string, jid types.JID) bool {
+	return name == "" || name == jid.User || strings.HasPrefix(name, "~")
+}
+
+// refreshChatNames renames one-to-one chats whose stored name is a placeholder
+// when a better name is known, and returns how many it renamed.
+func refreshChatNames(ctx context.Context, store *MessageStore, contacts contactGetter, lids pnForLID) (int, error) {
+	rows, err := store.db.Query("SELECT jid, name FROM chats")
+	if err != nil {
+		return 0, err
+	}
+	type chat struct{ jid, name string }
+	var chats []chat
+	for rows.Next() {
+		var c chat
+		var name sql.NullString
+		if err := rows.Scan(&c.jid, &name); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		c.name = name.String
+		chats = append(chats, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	renamed := 0
+	for _, c := range chats {
+		jid, err := types.ParseJID(c.jid)
+		if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
+			continue
+		}
+		if !isPlaceholderName(c.name, jid) {
+			continue
+		}
+		name := contactName(ctx, contacts, lids, jid)
+		if name == "" || name == c.name {
+			continue
+		}
+		if _, err := store.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, c.jid); err != nil {
+			return renamed, err
+		}
+		renamed++
+	}
+	return renamed, nil
 }

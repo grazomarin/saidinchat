@@ -290,7 +290,7 @@ func TestDeliverMessageRecordsSentText(t *testing.T) {
 
 	ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTTEXT", sentAt)}, store,
 		sentToPN, sentToPN.String(), msg, func(types.JID) string { return "Synthetic Contact" }, waLog.Noop)
-	if !ok || reply != "Message sent to "+sentToPN.String() {
+	if want := "Message sent to 14155550001@s.whatsapp.net (saved in chat 100000000000001@lid as 3EB0SENTTEXT)"; !ok || reply != want {
 		t.Fatalf("deliverMessage = %v, %q", ok, reply)
 	}
 
@@ -472,5 +472,136 @@ func TestStoreMessageKeepsMediaFilename(t *testing.T) {
 	}
 	if filename != "ID1_audio_first.ogg" {
 		t.Errorf("filename = %q after re-store, want the original ID1_audio_first.ogg", filename)
+	}
+}
+
+type fakeContacts map[types.JID]types.ContactInfo
+
+func (f fakeContacts) GetContact(_ context.Context, jid types.JID) (types.ContactInfo, error) {
+	return f[jid], nil
+}
+
+type fakePNs map[types.JID]types.JID
+
+func (f fakePNs) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
+	return f[lid], nil
+}
+
+// WhatsApp keeps address-book names under the phone number and push names
+// (the name people set themselves, shown with "~") under whichever id it saw.
+var (
+	lidA = types.NewJID("100000000000011", types.HiddenUserServer)
+	pnA  = types.NewJID("14155550011", types.DefaultUserServer)
+	lidB = types.NewJID("100000000000012", types.HiddenUserServer)
+	lidC = types.NewJID("100000000000013", types.HiddenUserServer)
+	pnC  = types.NewJID("14155550013", types.DefaultUserServer)
+	lidD = types.NewJID("100000000000014", types.HiddenUserServer)
+
+	names = fakeContacts{
+		pnA:  {Found: true, FullName: "Synthetic Alpha"},
+		lidB: {Found: true, PushName: "Beta"},
+		lidC: {Found: true, PushName: "Gamma"},
+		pnC:  {Found: true, FullName: "Synthetic Gamma"},
+		lidD: {Found: true, BusinessName: "Delta Shop", PushName: "Delta"},
+	}
+	pns = fakePNs{lidA: pnA, lidC: pnC}
+)
+
+func TestContactName(t *testing.T) {
+	cases := []struct {
+		jid  types.JID
+		want string
+	}{
+		{lidA, "Synthetic Alpha"},
+		{lidB, "~Beta"},
+		{lidC, "Synthetic Gamma"},
+		{lidD, "Delta Shop"},
+		{pnA, "Synthetic Alpha"},
+		{types.NewJID("100000000000019", types.HiddenUserServer), ""},
+	}
+	for _, c := range cases {
+		if got := contactName(context.Background(), names, pns, c.jid); got != c.want {
+			t.Errorf("contactName(%s) = %q, want %q", c.jid, got, c.want)
+		}
+	}
+}
+
+func TestRefreshChatNames(t *testing.T) {
+	store := newTestStore(t)
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	unknown := types.NewJID("100000000000019", types.HiddenUserServer)
+	start := map[types.JID]string{
+		lidA:    lidA.User,    // placeholder: the bare number
+		lidC:    "~Gamma",     // a push name, now in the address book
+		lidB:    "Kept Name",  // a real name stays
+		group:   group.User,   // groups are named elsewhere
+		unknown: unknown.User, // nothing better known
+	}
+	for jid, name := range start {
+		if err := store.StoreChat(jid.String(), name, sentAt); err != nil {
+			t.Fatalf("StoreChat: %v", err)
+		}
+	}
+
+	n, err := refreshChatNames(context.Background(), store, names, pns)
+	if err != nil {
+		t.Fatalf("refreshChatNames: %v", err)
+	}
+	want := map[types.JID]string{lidA: "Synthetic Alpha", lidC: "Synthetic Gamma", lidB: "Kept Name",
+		group: group.User, unknown: unknown.User}
+	for jid, w := range want {
+		var got string
+		if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", jid.String()).Scan(&got); err != nil {
+			t.Fatalf("read %s: %v", jid, err)
+		}
+		if got != w {
+			t.Errorf("name of %s = %q, want %q", jid, got, w)
+		}
+	}
+	if n != 2 {
+		t.Errorf("renamed %d chats, want 2", n)
+	}
+}
+
+func TestExtractTextContentReadsCaptions(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  *waProto.Message
+		want string
+	}{
+		{"text", &waProto.Message{Conversation: proto.String("t")}, "t"},
+		{"extended text", &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{Text: proto.String("e")}}, "e"},
+		{"image", &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("i")}}, "i"},
+		{"video", &waProto.Message{VideoMessage: &waProto.VideoMessage{Caption: proto.String("v")}}, "v"},
+		{"document", &waProto.Message{DocumentMessage: &waProto.DocumentMessage{Caption: proto.String("d")}}, "d"},
+		{"document with caption", &waProto.Message{DocumentWithCaptionMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{DocumentMessage: &waProto.DocumentMessage{Caption: proto.String("w")}}}}, "w"},
+		{"voice note", &waProto.Message{AudioMessage: &waProto.AudioMessage{}}, ""},
+	}
+	for _, c := range cases {
+		if got := extractTextContent(c.msg); got != c.want {
+			t.Errorf("%s: extractTextContent = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Stored times carry the offset of the zone the bridge ran in. Compared as text,
+// 09:00+04:00 (05:00 UTC) would win over 00:01-07:00 (07:01 UTC).
+func TestStoreChatKeepsLaterTimeAcrossOffsets(t *testing.T) {
+	store := newTestStore(t)
+	chat := sentChat.String()
+	later := time.Date(2026, 12, 8, 0, 1, 26, 0, time.FixedZone("", -7*3600))
+	earlier := time.Date(2026, 12, 8, 9, 0, 0, 0, time.FixedZone("", 4*3600))
+	for _, ts := range []time.Time{later, earlier} {
+		if err := store.StoreChat(chat, "c", ts); err != nil {
+			t.Fatalf("StoreChat: %v", err)
+		}
+	}
+	var got time.Time
+	if err := store.db.QueryRow("SELECT last_message_time FROM chats WHERE jid = ?", chat).Scan(&got); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !got.Equal(later) {
+		t.Errorf("last_message_time = %v, want the later %v", got, later)
 	}
 }
