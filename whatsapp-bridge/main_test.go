@@ -360,6 +360,9 @@ func TestDeliverMessageWithoutServerTimestampUsesNow(t *testing.T) {
 	if ts.Before(before) || ts.After(time.Now().Add(time.Second)) {
 		t.Errorf("timestamp = %v, want about now", ts)
 	}
+	if ts.Nanosecond() != 0 {
+		t.Errorf("timestamp = %v, want whole seconds like every other stored row", ts)
+	}
 }
 
 // The message is already delivered when the write fails, so the reply must stay

@@ -430,7 +430,7 @@ func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *wa
 	// Zero when the server's ack carries no timestamp.
 	timestamp := resp.Timestamp
 	if timestamp.IsZero() {
-		timestamp = time.Now()
+		timestamp = time.Now().Truncate(time.Second)
 	}
 
 	content := extractTextContent(msg)
