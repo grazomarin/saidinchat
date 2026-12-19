@@ -68,16 +68,28 @@ def _when(stored: str) -> datetime:
     return datetime.fromisoformat(stored).astimezone()
 
 
-# History sync once filed some messages under a person's phone-number chat that
-# live delivery had already stored under their LID. Show the LID copy only. The
-# two paths recorded times up to seconds apart, and senders choose message ids,
-# so a copy must also match in content, type and time.
-NOT_A_COPY = """NOT (messages.chat_jid LIKE '%@s.whatsapp.net' AND EXISTS (
+def not_a_copy(jids: Optional[List[str]] = None) -> Tuple[str, List[str]]:
+    """SQL condition on `messages`, and its parameters, that hides a copy.
+
+    History sync once filed some messages under a person's phone-number chat that
+    live delivery had already stored under their LID. Show the LID copy only. The
+    two paths recorded times up to seconds apart, and senders choose message ids,
+    so a copy must also match in content, type and time.
+
+    jids: the person's chats when the query selects by chat, so a row is hidden
+    only when its copy is in the result. Without them a copy in any LID chat
+    counts, which is right as long as message ids stay unique across people.
+    """
+    where, params = "lid_copy.chat_jid LIKE '%@lid'", []
+    if jids is not None:
+        where += f" AND lid_copy.chat_jid IN ({_placeholders(jids)})"
+        params = list(jids)
+    return f"""NOT (messages.chat_jid LIKE '%@s.whatsapp.net' AND EXISTS (
     SELECT 1 FROM messages lid_copy
-    WHERE lid_copy.id = messages.id AND lid_copy.chat_jid LIKE '%@lid'
+    WHERE lid_copy.id = messages.id AND {where}
       AND lid_copy.content IS messages.content AND lid_copy.media_type IS messages.media_type
       AND ABS(CAST(strftime('%s', lid_copy.timestamp) AS INTEGER)
-              - CAST(strftime('%s', messages.timestamp) AS INTEGER)) <= 60))"""
+              - CAST(strftime('%s', messages.timestamp) AS INTEGER)) <= 60))""", params
 
 
 def _placeholders(values) -> str:
@@ -141,6 +153,15 @@ def _is_placeholder(name: Optional[str]) -> bool:
     return not name or name.isdigit() or name.startswith("~")
 
 
+def _display_name(name: Optional[str], jid: str) -> str:
+    """A stored chat name unless it is a placeholder; else the contact store's
+    name, else a self-set push name, else the chat's own number. A stored number
+    may be someone else's (mine, from an old bridge fallback)."""
+    if not _is_placeholder(name):
+        return name
+    return contact_name(jid) or (name if name and not name.isdigit() else jid.split("@")[0])
+
+
 def get_sender_name(sender_jid: str) -> str:
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
@@ -175,12 +196,7 @@ def get_sender_name(sender_jid: str) -> str:
 
             result = cursor.fetchone()
 
-        name = result[0] if result else None
-        if not _is_placeholder(name):
-            return name
-        # No real name from a chat: ask the contact store, else fall back to the
-        # bare number rather than a fuzzy wrong name.
-        return contact_name(sender_jid) or name or phone_part
+        return _display_name(result[0] if result else None, sender_jid)
 
     except sqlite3.Error as e:
         # Name resolution is a display helper; surface the error to stderr but
@@ -245,18 +261,18 @@ def format_messages_list(messages: List[Message], show_chat_info: bool = True) -
 
 
 def _dedup_and_sort(messages: List[Message]) -> List[Message]:
-    """Dedup messages, then sort ascending by (timestamp, id).
+    """Dedup messages by their (id, chat_jid) identity, then sort ascending by
+    (timestamp, id).
 
     Context expansion concatenates before+target+after blocks for every page
     row; adjacent rows share neighbours, so the raw concat repeats messages and
-    scrambles chronological order. The key leaves out the chat so that copies of
-    one message under a person's two chat ids (see NOT_A_COPY), which context of
-    the phone-number chat can still reach, collapse too.
+    scrambles chronological order. Collapsing on the composite identity and
+    re-sorting yields a clean, in-order transcript.
     """
     seen = set()
     unique = []
     for message in messages:
-        key = (message.id, message.content, message.media_type)
+        key = (message.id, message.chat_jid)
         if key in seen:
             continue
         seen.add(key)
@@ -284,8 +300,9 @@ def list_messages(
         # Build base query
         query_parts = ["SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages"]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
-        where_clauses = [NOT_A_COPY]
+        where_clauses = []
         params = []
+        chat_jids = None
 
         # Add filters. Timestamps are stored as ISO strings WITH offsets (e.g.
         # "2026-07-01 09:00:00+04:00"), so a lexical string compare would filter
@@ -323,7 +340,11 @@ def list_messages(
         if query:
             where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
             params.append(f"%{query}%")
-            
+
+        copy_clause, copy_params = not_a_copy(chat_jids)
+        where_clauses.append(copy_clause)
+        params.extend(copy_params)
+
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
@@ -430,6 +451,8 @@ def get_message_context(
         target_ts = int(datetime.fromisoformat(msg_data[0]).timestamp())
         target_jid = msg_data[7]
         target_id = msg_data[6]
+        # Neighbours leave out copies of the person's LID-chat messages.
+        copies, copy_params = not_a_copy(person_jids(target_jid) if target_jid.endswith("@s.whatsapp.net") else None)
 
         # Get messages before. Timestamps are second-granular, so a strict `<`
         # would drop messages sharing the target's exact second. Compare on the
@@ -441,9 +464,11 @@ def get_message_context(
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ?
               AND ({ts} < ? OR ({ts} = ? AND messages.id < ?))
+              AND {copies}
             ORDER BY {ts} DESC, messages.id DESC
             LIMIT ?
-        """.format(ts=_epoch("messages.timestamp")), (target_jid, target_ts, target_ts, target_id, before))
+        """.format(ts=_epoch("messages.timestamp"), copies=copies),
+            (target_jid, target_ts, target_ts, target_id, *copy_params, before))
 
         before_messages = []
         for msg in cursor.fetchall():
@@ -465,9 +490,11 @@ def get_message_context(
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ?
               AND ({ts} > ? OR ({ts} = ? AND messages.id > ?))
+              AND {copies}
             ORDER BY {ts} ASC, messages.id ASC
             LIMIT ?
-        """.format(ts=_epoch("messages.timestamp")), (target_jid, target_ts, target_ts, target_id, after))
+        """.format(ts=_epoch("messages.timestamp"), copies=copies),
+            (target_jid, target_ts, target_ts, target_id, *copy_params, after))
 
         after_messages = []
         for msg in cursor.fetchall():
@@ -573,6 +600,12 @@ def list_chats(
             conn.close()
 
 
+def _fold(text: Optional[str]) -> str:
+    """Text for case-insensitive matching. casefold() turns İ into i plus a
+    combining dot, and leaves ı, which Azerbaijani pairs with I."""
+    return (text or "").casefold().replace("\u0307", "").replace("ı", "i")
+
+
 def search_contacts(query: str) -> List[Contact]:
     """Search people by name or number, in chats and in WhatsApp's contact store.
 
@@ -583,12 +616,12 @@ def search_contacts(query: str) -> List[Contact]:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         cursor.execute("SELECT jid, name FROM chats WHERE jid NOT LIKE '%@g.us' AND jid NOT LIKE '%@broadcast'")
-        wanted = query.strip().casefold()
+        wanted = _fold(query.strip())
         found = [(jid, name) for jid, name in cursor.fetchall()
-                 if wanted in (name or "").casefold() or wanted in jid.casefold()]
+                 if wanted in _fold(name) or wanted in _fold(jid)]
         found += [(row[0], None) for row in _session_rows(
                       "SELECT their_jid, full_name, push_name, business_name FROM whatsmeow_contacts")
-                  if any(wanted in (field or "").casefold() for field in row)]
+                  if any(wanted in _fold(field) for field in row)]
 
         people = {}
         for jid, name in found:
@@ -596,8 +629,7 @@ def search_contacts(query: str) -> List[Contact]:
             key = min(jids)
             if key in people:
                 continue
-            if _is_placeholder(name):
-                name = contact_name(jid) or name
+            name = _display_name(name, jid)
             phone = next((j.split("@")[0] for j in jids if j.endswith("@s.whatsapp.net")), "")
             people[key] = Contact(phone_number=phone, name=name, jid=jid)
         return sorted(people.values(), key=lambda c: (c.name or "", c.jid))[:50]
@@ -717,7 +749,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
             return None
 
         jid = rows[0][0]
-        name = next((r[1] for r in rows if not _is_placeholder(r[1])), rows[0][1])
+        name = next((r[1] for r in rows if not _is_placeholder(r[1])), None) or _display_name(rows[0][1], jid)
         times = [_when(r[2]) for r in rows if r[2]]
         chat = Chat(jid=jid, name=name, last_message_time=max(times) if times else None)
 

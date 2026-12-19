@@ -514,6 +514,7 @@ var (
 	lidE = types.NewJID("100000000000015", types.HiddenUserServer)
 	pnE  = types.NewJID("14155550015", types.DefaultUserServer)
 	lidF = types.NewJID("100000000000016", types.HiddenUserServer)
+	lidG = types.NewJID("100000000000017", types.HiddenUserServer) // in no contact store
 
 	names = fakeContacts{
 		pnA:  {Found: true, FullName: "Synthetic Alpha"},
@@ -557,6 +558,7 @@ func TestRefreshChatNames(t *testing.T) {
 		lidC:    "~Gamma",      // a push name, now in the address book
 		lidB:    "Kept Name",   // a real name stays
 		lidE:    sentByMe.User, // named after my own id by an old fallback
+		lidG:    sentByMe.User, // the same, with no name known at all
 		group:   group.User,    // groups are named elsewhere
 		unknown: unknown.User,  // nothing better known
 	}
@@ -571,7 +573,7 @@ func TestRefreshChatNames(t *testing.T) {
 		t.Fatalf("refreshChatNames: %v", err)
 	}
 	want := map[types.JID]string{lidA: "Synthetic Alpha", lidC: "Synthetic Gamma", lidB: "Kept Name",
-		lidE: "~Echo", group: group.User, unknown: unknown.User}
+		lidE: "~Echo", lidG: lidG.User, group: group.User, unknown: unknown.User}
 	for jid, w := range want {
 		var got string
 		if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", jid.String()).Scan(&got); err != nil {
@@ -581,8 +583,8 @@ func TestRefreshChatNames(t *testing.T) {
 			t.Errorf("name of %s = %q, want %q", jid, got, w)
 		}
 	}
-	if n != 3 {
-		t.Errorf("renamed %d chats, want 3", n)
+	if n != 4 {
+		t.Errorf("renamed %d chats, want 4", n)
 	}
 }
 
@@ -763,5 +765,23 @@ func TestSentChatName(t *testing.T) {
 		if got := chatName(jid); got != want {
 			t.Errorf("chatName(%s) = %q, want %q", jid, got, want)
 		}
+	}
+}
+
+// A one-to-one chat is never named after the sender of its first message,
+// which may be me; a name left that way gives way to the chat's own number.
+func TestGetChatNameIgnoresSender(t *testing.T) {
+	store := newTestStore(t)
+	client := newTestClient(t)
+	fresh := types.NewJID("100000000000023", types.HiddenUserServer)
+	if got := GetChatName(client, store, fresh, fresh.String(), nil, sentByMe.User, waLog.Noop); got != fresh.User {
+		t.Errorf("new chat named %q, want %q", got, fresh.User)
+	}
+	old := types.NewJID("100000000000024", types.HiddenUserServer)
+	if err := store.StoreChat(old.String(), sentByMe.User, sentAt); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	if got := GetChatName(client, store, old, old.String(), nil, "", waLog.Noop); got != old.User {
+		t.Errorf("chat named after me kept %q, want %q", got, old.User)
 	}
 }

@@ -90,6 +90,18 @@ class TranscribeMessagesTest(unittest.TestCase):
         transcribe.transcribe_chat(CHAT, limit=1)
         self.assertEqual(self.store.transcript("west"), ("salam", "gigaam"))
 
+    def test_chat_tool_covers_the_persons_other_id_and_skips_copies(self):
+        lid = "99990001@lid"
+        self.store.session(lids=[("99990001", "15550001")])
+        self.store.message("copy", CHAT, media_type="audio", audio=True)
+        self.store.message("copy", lid, media_type="audio", audio=True)
+        self.store.message("newer", lid, "2026-07-02 09:00:00+00:00", media_type="audio", audio=True)
+        transcribe.transcribe_chat(CHAT)
+        self.assertEqual(self.store.transcript("newer"), ("salam", "gigaam"))
+        transcribed = self.store.con.execute(
+            "SELECT chat_jid FROM messages WHERE id='copy' AND transcription IS NOT NULL").fetchall()
+        self.assertEqual(transcribed, [(lid,)])
+
     def test_single_message_tool_result(self):
         self.store.message("n1", CHAT, media_type="audio", audio=True)
         self.store.message("t1", CHAT, content="hi")

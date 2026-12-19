@@ -112,12 +112,13 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
     status = bridge_status()
     name, jids = resolve_chat(chat)
     start, end, label = time_range(day, since, until)
+    copies, copy_params = whatsapp.not_a_copy(jids)
     rows = _rows(
         f"SELECT timestamp, sender, content, is_from_me, chat_jid, id, media_type FROM messages "
         f"WHERE chat_jid IN ({','.join('?' * len(jids))}) AND {EPOCH} >= ? AND {EPOCH} < ? "
-        f"AND {whatsapp.NOT_A_COPY} "
+        f"AND {copies} "
         f"ORDER BY {EPOCH}, id",
-        (*jids, start, end),
+        (*jids, start, end, *copy_params),
     )
     voice = [(row[5], row[4]) for row in rows if row[6] == "audio"]
     summary, notes = f"{len(rows)} messages", []

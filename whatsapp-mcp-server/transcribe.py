@@ -101,12 +101,16 @@ def transcribe_message(message_id, chat_jid, language=None, force=False):
 
 
 def transcribe_chat(chat_jid, limit=50, language=None):
-    """Transcribe the voice notes in a chat that still need it, newest first."""
+    """Transcribe the voice notes in a chat that still need it, newest first.
+
+    Covers the person's other chat id, and skips copies the read tools hide."""
     redo = "OR COALESCE(transcription_model, '') != 'gigaam'" if asr.gigaam_blocker() is None else ""
-    keys = [(row[0], chat_jid) for row in _query(
-        "SELECT id FROM messages WHERE chat_jid=? AND media_type='audio' "
-        f"AND (COALESCE(transcription, '') = '' AND transcription_model IS NULL {redo}) "
+    jids = whatsapp.person_jids(chat_jid)
+    copies, copy_params = whatsapp.not_a_copy(jids)
+    keys = [(row[0], row[1]) for row in _query(
+        f"SELECT id, chat_jid FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) AND media_type='audio' "
+        f"AND (COALESCE(transcription, '') = '' AND transcription_model IS NULL {redo}) AND {copies} "
         "ORDER BY transcription IS NOT NULL, CAST(strftime('%s', timestamp) AS INTEGER) DESC LIMIT ?",
-        (chat_jid, limit),
+        (*jids, *copy_params, limit),
     )]
     return {"success": True, "pending_found": len(keys), **transcribe_messages(keys, language)}

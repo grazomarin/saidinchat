@@ -1440,7 +1440,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// The cached name may be a placeholder (the bare number, or a push name).
 		// If a better name is known now, refresh it.
 		if jid.Server != "g.us" && isPlaceholderName(existingName) {
-			if better := contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid); better != "" && better != existingName {
+			if better := betterChatName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid, existingName); better != "" {
 				logger.Infof("Refreshing chat name for %s: %s -> %s", chatJID, existingName, better)
 				return better
 			}
@@ -1980,6 +1980,20 @@ func contactName(ctx context.Context, contacts contactGetter, lids lidMapper, ji
 	return push
 }
 
+// betterChatName returns a name to replace a placeholder with, or "" to keep it:
+// the contact-store name, else the chat's own number when the placeholder is
+// some other number (mine, from an old fallback).
+func betterChatName(ctx context.Context, contacts contactGetter, lids lidMapper, jid types.JID, current string) string {
+	name := contactName(ctx, contacts, lids, jid)
+	if name == "" && strings.Trim(current, "0123456789") == "" {
+		name = jid.User
+	}
+	if name == current {
+		return ""
+	}
+	return name
+}
+
 // isPlaceholderName reports whether a chat's stored name is only a number (its
 // own, or mine from an old fallback) or a self-set push name, which a
 // better-known name should replace.
@@ -2020,8 +2034,8 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 		if !isPlaceholderName(c.name) {
 			continue
 		}
-		name := contactName(ctx, contacts, lids, jid)
-		if name == "" || name == c.name {
+		name := betterChatName(ctx, contacts, lids, jid, c.name)
+		if name == "" {
 			continue
 		}
 		if _, err := store.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, c.jid); err != nil {
