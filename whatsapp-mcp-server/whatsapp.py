@@ -57,6 +57,78 @@ class MessageContext:
     before: List[Message]
     after: List[Message]
 
+# Stored times carry the offset of the zone the bridge ran in, so they are
+# compared as instants, never as text.
+def _epoch(column: str) -> str:
+    return f"CAST(strftime('%s', {column}) AS INTEGER)"
+
+
+def _when(stored: str) -> datetime:
+    """A stored timestamp in local time."""
+    return datetime.fromisoformat(stored).astimezone()
+
+
+def _placeholders(values) -> str:
+    return ",".join("?" * len(values))
+
+
+def _session_rows(sql: str, params=()) -> list:
+    """Rows from the bridge's whatsmeow session store, or [] if it can't be read."""
+    path = os.path.join(os.path.dirname(MESSAGES_DB_PATH), "whatsapp.db")
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def twin_jid(jid: str) -> Optional[str]:
+    """The same person's other JID (phone number or LID), from the bridge's session store."""
+    user, _, server = jid.partition("@")
+    columns = {"lid": ("lid", "pn", "s.whatsapp.net"), "s.whatsapp.net": ("pn", "lid", "lid")}.get(server)
+    if not columns:
+        return None
+    here, there, other_server = columns
+    rows = _session_rows(f"SELECT {there} FROM whatsmeow_lid_map WHERE {here}=?", (user,))
+    return f"{rows[0][0]}@{other_server}" if rows else None
+
+
+def person_jids(jid: str) -> List[str]:
+    """A JID, or a bare phone number, with the same person's other JID if known.
+
+    WhatsApp moved one-to-one chats from phone numbers to LIDs, so one person's
+    messages can sit under both.
+    """
+    if "@" not in jid:
+        jid = f"{jid}@s.whatsapp.net"
+    twin = twin_jid(jid)
+    return [jid, twin] if twin else [jid]
+
+
+def contact_name(user: str) -> Optional[str]:
+    """A person's name from WhatsApp's contact store, by bare user or JID: the
+    address-book name, else the business name, else the name they set
+    themselves, marked "~" as WhatsApp does."""
+    candidates = [user] if "@" in user else [f"{user}@lid", f"{user}@s.whatsapp.net"]
+    jids = [j for c in candidates for j in person_jids(c)]
+    rows = _session_rows(
+        f"SELECT full_name, business_name, push_name FROM whatsmeow_contacts WHERE their_jid IN ({_placeholders(jids)})",
+        jids)
+    for column, mark in ((0, ""), (1, ""), (2, "~")):
+        for row in rows:
+            if row[column]:
+                return mark + row[column]
+    return None
+
+
+def _is_placeholder(name: Optional[str], jid: str) -> bool:
+    """A chat name that is only the number, or a self-set push name."""
+    return not name or name == jid.split("@")[0] or name.startswith("~")
+
+
 def get_sender_name(sender_jid: str) -> str:
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
@@ -91,10 +163,12 @@ def get_sender_name(sender_jid: str) -> str:
 
             result = cursor.fetchone()
 
-        if result and result[0]:
-            return result[0]
-        # No confident match: return the bare number rather than a fuzzy wrong name
-        return phone_part
+        name = result[0] if result else None
+        if not _is_placeholder(name, phone_part):
+            return name
+        # No real name from a chat: ask the contact store, else fall back to the
+        # bare number rather than a fuzzy wrong name.
+        return contact_name(sender_jid) or name or phone_part
 
     except sqlite3.Error as e:
         # Name resolution is a display helper; surface the error to stderr but
@@ -126,10 +200,11 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
     output = ""
     
+    when = message.timestamp.astimezone()
     if show_chat_info and message.chat_name:
-        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {message.chat_name} "
+        output += f"[{when:%Y-%m-%d %H:%M:%S}] Chat: {message.chat_name} "
     else:
-        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
+        output += f"[{when:%Y-%m-%d %H:%M:%S}] "
         
     content_prefix = ""
     display_content = message.content
@@ -224,12 +299,14 @@ def list_messages(
             params.append(int(before_dt.timestamp()))
 
         if sender_phone_number:
-            where_clauses.append("messages.sender = ?")
-            params.append(sender_phone_number)
-            
+            senders = [j.split("@")[0] for j in person_jids(sender_phone_number)]
+            where_clauses.append(f"messages.sender IN ({_placeholders(senders)})")
+            params.extend(senders)
+
         if chat_jid:
-            where_clauses.append("messages.chat_jid = ?")
-            params.append(chat_jid)
+            chat_jids = person_jids(chat_jid)
+            where_clauses.append(f"messages.chat_jid IN ({_placeholders(chat_jids)})")
+            params.extend(chat_jids)
             
         if query:
             where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
@@ -240,7 +317,7 @@ def list_messages(
             
         # Add pagination
         offset = page * limit
-        query_parts.append("ORDER BY messages.timestamp DESC")
+        query_parts.append(f"ORDER BY {_epoch('messages.timestamp')} DESC, messages.id DESC")
         query_parts.append("LIMIT ? OFFSET ?")
         params.extend([limit, offset])
         
@@ -250,7 +327,7 @@ def list_messages(
         result = []
         for msg in messages:
             message = Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_when(msg[0]),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -328,7 +405,7 @@ def get_message_context(
             raise ValueError(f"Message with ID {message_id} not found")
 
         target_message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
+            timestamp=_when(msg_data[0]),
             sender=msg_data[1],
             chat_name=msg_data[2],
             content=msg_data[3],
@@ -338,7 +415,7 @@ def get_message_context(
             media_type=msg_data[8]
         )
 
-        target_ts = msg_data[0]
+        target_ts = int(datetime.fromisoformat(msg_data[0]).timestamp())
         target_jid = msg_data[7]
         target_id = msg_data[6]
 
@@ -351,15 +428,15 @@ def get_message_context(
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ?
-              AND (messages.timestamp < ? OR (messages.timestamp = ? AND messages.id < ?))
-            ORDER BY messages.timestamp DESC, messages.id DESC
+              AND ({ts} < ? OR ({ts} = ? AND messages.id < ?))
+            ORDER BY {ts} DESC, messages.id DESC
             LIMIT ?
-        """, (target_jid, target_ts, target_ts, target_id, before))
+        """.format(ts=_epoch("messages.timestamp")), (target_jid, target_ts, target_ts, target_id, before))
 
         before_messages = []
         for msg in cursor.fetchall():
             before_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_when(msg[0]),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -375,15 +452,15 @@ def get_message_context(
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ?
-              AND (messages.timestamp > ? OR (messages.timestamp = ? AND messages.id > ?))
-            ORDER BY messages.timestamp ASC, messages.id ASC
+              AND ({ts} > ? OR ({ts} = ? AND messages.id > ?))
+            ORDER BY {ts} ASC, messages.id ASC
             LIMIT ?
-        """, (target_jid, target_ts, target_ts, target_id, after))
+        """.format(ts=_epoch("messages.timestamp")), (target_jid, target_ts, target_ts, target_id, after))
 
         after_messages = []
         for msg in cursor.fetchall():
             after_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_when(msg[0]),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -420,16 +497,9 @@ def list_chats(
         cursor = conn.cursor()
         
         # Build base query
-        query_parts = ["""
-            SELECT 
-                chats.jid,
-                chats.name,
-                chats.last_message_time,
-                messages.content as last_message,
-                messages.sender as last_sender,
-                messages.is_from_me as last_is_from_me
-            FROM chats
-        """]
+        last = ("messages.content, messages.sender, messages.is_from_me" if include_last_message
+                else "NULL, NULL, NULL")
+        query_parts = [f"SELECT chats.jid, chats.name, chats.last_message_time, {last} FROM chats"]
         
         if include_last_message:
             # Join exactly the single latest message per chat. Matching on
@@ -441,10 +511,10 @@ def list_chats(
                 AND messages.id = (
                     SELECT m2.id FROM messages m2
                     WHERE m2.chat_jid = chats.jid
-                    ORDER BY m2.timestamp DESC, m2.id DESC
+                    ORDER BY {} DESC, m2.id DESC
                     LIMIT 1
                 )
-            """)
+            """.format(_epoch("m2.timestamp")))
 
         where_clauses = []
         params = []
@@ -457,7 +527,7 @@ def list_chats(
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
         # Add sorting
-        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+        order_by = f"{_epoch('chats.last_message_time')} DESC" if sort_by == "last_active" else "chats.name"
         query_parts.append(f"ORDER BY {order_by}")
         
         # Add pagination
@@ -473,7 +543,7 @@ def list_chats(
             chat = Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=_when(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
@@ -492,45 +562,40 @@ def list_chats(
 
 
 def search_contacts(query: str) -> List[Contact]:
-    """Search contacts by name or phone number."""
+    """Search people by name or number, in chats and in WhatsApp's contact store.
+
+    A person under both a phone number and a LID is listed once.
+    """
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
-        
+        pattern = f"%{query}%"
         cursor.execute("""
-            SELECT DISTINCT 
-                jid,
-                name
-            FROM chats
-            WHERE 
-                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                AND jid NOT LIKE '%@g.us'
+            SELECT jid, name FROM chats
+            WHERE (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+              AND jid NOT LIKE '%@g.us' AND jid NOT LIKE '%@broadcast'
             ORDER BY name, jid
             LIMIT 50
-        """, (search_pattern, search_pattern))
-        
-        contacts = cursor.fetchall()
-        
-        result = []
-        for contact_data in contacts:
-            jid = contact_data[0]
-            # A WhatsApp @lid JID hides the real number; its user part is an
-            # internal LID integer, NOT a phone number. Don't present it as one.
-            if jid.endswith('@lid'):
-                phone_number = ""
-            else:
-                phone_number = jid.split('@')[0]
-            contact = Contact(
-                phone_number=phone_number,
-                name=contact_data[1],
-                jid=jid
-            )
-            result.append(contact)
+        """, (pattern, pattern))
+        found = cursor.fetchall()
+        found += _session_rows("""
+            SELECT their_jid, NULL FROM whatsmeow_contacts
+            WHERE LOWER(full_name) LIKE LOWER(?) OR LOWER(push_name) LIKE LOWER(?)
+               OR LOWER(business_name) LIKE LOWER(?) OR their_jid LIKE ?
+            LIMIT 50
+        """, (pattern, pattern, pattern, pattern))
 
-        return result
+        people = {}
+        for jid, name in found:
+            jids = person_jids(jid)
+            key = min(jids)
+            if key in people:
+                continue
+            if _is_placeholder(name, jid):
+                name = contact_name(jid) or name
+            phone = next((j.split("@")[0] for j in jids if j.endswith("@s.whatsapp.net")), "")
+            people[key] = Contact(phone_number=phone, name=name, jid=jid)
+        return sorted(people.values(), key=lambda c: (c.name or "", c.jid))[:50]
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -541,48 +606,47 @@ def search_contacts(query: str) -> List[Contact]:
             conn.close()
 
 
+def _latest_message_sql(alias: str, chat: str) -> str:
+    """Join condition picking the single latest message of a chat."""
+    return f"""{alias}.chat_jid = {chat} AND {alias}.id = (
+                SELECT m2.id FROM messages m2 WHERE m2.chat_jid = {chat}
+                ORDER BY {_epoch("m2.timestamp")} DESC, m2.id DESC LIMIT 1)"""
+
+
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
-    """Get all chats involving the contact.
-    
+    """Get all chats involving the contact: their own chats and the groups they wrote in.
+
     Args:
-        jid: The contact's JID to search for
+        jid: The contact's JID or phone number
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
     """
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT DISTINCT
-                c.jid,
-                c.name,
-                c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
+        jids = person_jids(jid)
+        users = [j.split("@")[0] for j in jids]
+        cursor.execute(f"""
+            SELECT c.jid, c.name, c.last_message_time, m.content, m.sender, m.is_from_me
             FROM chats c
-            JOIN messages m ON c.jid = m.chat_jid
-            WHERE m.sender = ? OR c.jid = ?
-            ORDER BY c.last_message_time DESC
+            LEFT JOIN messages m ON {_latest_message_sql("m", "c.jid")}
+            WHERE c.jid IN ({_placeholders(jids)})
+               OR EXISTS (SELECT 1 FROM messages x WHERE x.chat_jid = c.jid AND x.sender IN ({_placeholders(users)}))
+            ORDER BY {_epoch("c.last_message_time")} DESC
             LIMIT ? OFFSET ?
-        """, (jid, jid, limit, page * limit))
-        
-        chats = cursor.fetchall()
-        
-        result = []
-        for chat_data in chats:
-            chat = Chat(
+        """, (*jids, *users, limit, page * limit))
+
+        return [
+            Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=_when(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
             )
-            result.append(chat)
-
-        return result
+            for chat_data in cursor.fetchall()
+        ]
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -594,35 +658,28 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 
 
 def get_last_interaction(jid: str) -> str:
-    """Get most recent message involving the contact."""
+    """Get the most recent message from or to the contact, in any chat."""
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT 
-                m.timestamp,
-                m.sender,
-                c.name,
-                m.content,
-                m.is_from_me,
-                c.jid,
-                m.id,
-                m.media_type
+        jids = person_jids(jid)
+        users = [j.split("@")[0] for j in jids]
+        cursor.execute(f"""
+            SELECT m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.sender = ? OR c.jid = ?
-            ORDER BY m.timestamp DESC
+            WHERE m.sender IN ({_placeholders(users)}) OR c.jid IN ({_placeholders(jids)})
+            ORDER BY {_epoch("m.timestamp")} DESC, m.id DESC
             LIMIT 1
-        """, (jid, jid))
-        
+        """, (*users, *jids))
+
         msg_data = cursor.fetchone()
-        
+
         if not msg_data:
             return None
-            
+
         message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
+            timestamp=_when(msg_data[0]),
             sender=msg_data[1],
             chat_name=msg_data[2],
             content=msg_data[3],
@@ -631,7 +688,7 @@ def get_last_interaction(jid: str) -> str:
             id=msg_data[6],
             media_type=msg_data[7]
         )
-        
+
         return format_message(message)
 
     except sqlite3.Error as e:
@@ -644,52 +701,32 @@ def get_last_interaction(jid: str) -> str:
 
 
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
-    """Get chat metadata by JID."""
+    """Get chat metadata by JID, covering the same person's other JID."""
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
-        query = """
-            SELECT 
-                c.jid,
-                c.name,
-                c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
-            FROM chats c
-        """
-        
-        if include_last_message:
-            # Join exactly the single latest message per chat (see list_chats):
-            # last_message_time equality duplicates rows on same-second ties and
-            # picks an arbitrary tied message; the latest-id subquery is exact.
-            query += """
-                LEFT JOIN messages m ON m.chat_jid = c.jid
-                AND m.id = (
-                    SELECT m2.id FROM messages m2
-                    WHERE m2.chat_jid = c.jid
-                    ORDER BY m2.timestamp DESC, m2.id DESC
-                    LIMIT 1
-                )
-            """
-
-        query += " WHERE c.jid = ?"
-        
-        cursor.execute(query, (chat_jid,))
-        chat_data = cursor.fetchone()
-        
-        if not chat_data:
+        jids = person_jids(chat_jid)
+        cursor.execute(f"SELECT jid, name, last_message_time FROM chats WHERE jid IN ({_placeholders(jids)})", jids)
+        rows = sorted(cursor.fetchall(), key=lambda r: r[0] != chat_jid)  # the asked-for chat first
+        if not rows:
             return None
-            
-        return Chat(
-            jid=chat_data[0],
-            name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-            last_message=chat_data[3],
-            last_sender=chat_data[4],
-            last_is_from_me=chat_data[5]
-        )
+
+        jid = rows[0][0]
+        name = next((r[1] for r in rows if not _is_placeholder(r[1], r[0])), rows[0][1])
+        times = [_when(r[2]) for r in rows if r[2]]
+        chat = Chat(jid=jid, name=name, last_message_time=max(times) if times else None)
+
+        if include_last_message:
+            cursor.execute(f"""
+                SELECT content, sender, is_from_me FROM messages
+                WHERE chat_jid IN ({_placeholders(jids)})
+                ORDER BY {_epoch("timestamp")} DESC, id DESC
+                LIMIT 1
+            """, jids)
+            last = cursor.fetchone()
+            if last:
+                chat.last_message, chat.last_sender, chat.last_is_from_me = last
+        return chat
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as "chat not found".
@@ -701,48 +738,16 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 
 
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
-    """Get chat metadata by sender phone number."""
+    """Get chat metadata by phone number, covering the person's LID chat."""
     try:
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-
         # Anchor the match to the EXACT bare user ("<number>@..."), not an
         # unanchored '%number%' substring that could match an unrelated JID/LID.
-        # Join exactly the single latest message per chat (see list_chats).
-        cursor.execute("""
-            SELECT
-                c.jid,
-                c.name,
-                c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
-            FROM chats c
-            LEFT JOIN messages m ON m.chat_jid = c.jid
-                AND m.id = (
-                    SELECT m2.id FROM messages m2
-                    WHERE m2.chat_jid = c.jid
-                    ORDER BY m2.timestamp DESC, m2.id DESC
-                    LIMIT 1
-                )
-            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
-            LIMIT 1
-        """, (f"{sender_phone_number}@%",))
-
-        chat_data = cursor.fetchone()
-
-        if not chat_data:
-            return None
-
-        return Chat(
-            jid=chat_data[0],
-            name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
-            last_message=chat_data[3],
-            last_sender=chat_data[4],
-            last_is_from_me=chat_data[5]
-        )
-
+        cursor.execute(
+            "SELECT jid FROM chats WHERE jid LIKE ? AND jid NOT LIKE '%@g.us' LIMIT 1",
+            (f"{sender_phone_number}@%",))
+        row = cursor.fetchone()
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as "chat not found".
         _log(f"Database error: {e}")
@@ -750,6 +755,8 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     finally:
         if 'conn' in locals():
             conn.close()
+    return get_chat(row[0] if row else f"{sender_phone_number}@s.whatsapp.net")
+
 
 def send_message(recipient: str, message: str) -> Tuple[bool, str]:
     try:

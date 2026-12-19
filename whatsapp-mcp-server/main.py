@@ -26,7 +26,10 @@ mcp = FastMCP("whatsapp")
 @mcp.tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
-    
+
+    Searches chats and the phone's contact list, so people with no chat yet are found
+    too. Names starting with "~" are the name the person set for themselves.
+
     Args:
         query: Search term to match against contact names or phone numbers
     """
@@ -47,7 +50,10 @@ def list_messages(
     context_after: int = 1
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp messages matching specified criteria with optional context.
-    
+
+    Times are shown in local time. A person's chat can sit under both their phone
+    number and a LID; a chat_jid or sender_phone_number filter covers both.
+
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
@@ -103,7 +109,10 @@ def list_chats(
 @mcp.tool()
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
-    
+
+    For a person, the last message is the latest under either of their JIDs
+    (phone number or LID).
+
     Args:
         chat_jid: The JID of the chat to retrieve
         include_last_message: Whether to include the last message (default True)
@@ -126,7 +135,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     """Get all WhatsApp chats involving the contact.
     
     Args:
-        jid: The contact's JID to search for
+        jid: The contact's JID or phone number
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
     """
@@ -135,10 +144,10 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
 
 @mcp.tool()
 def get_last_interaction(jid: str) -> str:
-    """Get most recent WhatsApp message involving the contact.
-    
+    """Get the most recent WhatsApp message from or to the contact, in any chat.
+
     Args:
-        jid: The JID of the contact to search for
+        jid: The contact's JID or phone number
     """
     message = whatsapp_get_last_interaction(jid)
     return message
@@ -172,7 +181,9 @@ def send_message(
         message: The message text to send
     
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary containing success status and a status message. On success the
+        message says which chat the sent message was saved in and its ID; if it could
+        not be saved to the local history, the message says so.
     """
     # Validate input
     if not recipient:

@@ -30,13 +30,13 @@ class Store:
         self.con.commit()
 
     def message(self, id, chat_jid, timestamp="2026-07-01 09:00:00+00:00", content="", from_me=False,
-                media_type=None, audio=False):
+                media_type=None, audio=False, sender=None):
         """audio=True also writes the note's file where the bridge would have saved it."""
         filename = f"{id}.ogg" if media_type == "audio" else None
         self.con.execute(
             "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (id, chat_jid, chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
+            (id, chat_jid, sender or chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
         self.con.commit()
         if audio:
             os.makedirs(os.path.join(self.dir, chat_jid), exist_ok=True)
@@ -45,3 +45,20 @@ class Store:
 
     def transcript(self, id):
         return self.con.execute("SELECT transcription, transcription_model FROM messages WHERE id=?", (id,)).fetchone()
+
+    def session(self, lids=(), contacts=()):
+        """The bridge's whatsmeow session store: LID-to-phone map and contact names.
+
+        lids: (lid_user, phone_user) pairs. contacts: (jid, full_name, push_name) triples.
+        """
+        con = sqlite3.connect(os.path.join(self.dir, "whatsapp.db"))
+        con.executescript("""
+            CREATE TABLE IF NOT EXISTS whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);
+            CREATE TABLE IF NOT EXISTS whatsmeow_contacts (
+                our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT,
+                business_name TEXT, redacted_phone TEXT, PRIMARY KEY (our_jid, their_jid));
+        """)
+        con.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", lids)
+        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('me@s.whatsapp.net', ?, '', ?, ?, '', '')", contacts)
+        con.commit()
+        con.close()

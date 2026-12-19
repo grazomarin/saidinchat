@@ -5,7 +5,6 @@
 The first line says whether the bridge is receiving and how fresh the stored messages are.
 """
 import argparse
-import os
 import sqlite3
 import subprocess
 import sys
@@ -70,25 +69,6 @@ def bridge_status():
     return f"Bridge: {state} Last message stored {stored}."
 
 
-def _twin(jid):
-    """The same contact's other JID (phone number or LID), from the bridge's session store."""
-    user, _, server = jid.partition("@")
-    columns = {"lid": ("lid", "pn", "s.whatsapp.net"), "s.whatsapp.net": ("pn", "lid", "lid")}.get(server)
-    if not columns:
-        return None
-    here, there, other_server = columns
-    session_db = os.path.join(os.path.dirname(whatsapp.MESSAGES_DB_PATH), "whatsapp.db")
-    try:
-        con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=10)
-        try:
-            row = con.execute(f"SELECT {there} FROM whatsmeow_lid_map WHERE {here}=?", (user,)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    return f"{row[0]}@{other_server}" if row else None
-
-
 def resolve_chat(query):
     """(name, jids) for a chat name, part of one, or a JID. Raises LookupError unless exactly one chat matches."""
     chats = _rows("SELECT jid, name FROM chats ORDER BY last_message_time DESC")
@@ -102,7 +82,7 @@ def resolve_chat(query):
         matches = [c for c in matches if c[1].casefold() == wanted] or matches
     found = {}
     for jid, name in matches:
-        twin = _twin(jid)
+        twin = whatsapp.twin_jid(jid)
         found.setdefault(min(jid, twin or jid), (name, [jid, twin] if twin else [jid]))
     if not found:
         raise LookupError(f"No chat matches {query!r}.")
