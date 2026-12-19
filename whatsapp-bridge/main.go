@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net/http"
@@ -466,6 +467,10 @@ func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *wa
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, directPath string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	if msg == nil {
 		return "", "", "", "", nil, nil, nil, 0
+	}
+	// See extractTextContent.
+	if inner := msg.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
+		msg = inner
 	}
 
 	// Check for image message
@@ -1229,10 +1234,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Body is optional; an absent/empty body just uses the default count.
-		var req ResyncHistoryRequest
-		if r.Body != nil {
-			_ = json.NewDecoder(r.Body).Decode(&req)
+		req, err := decodeResyncRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		count := req.Count
 		if count <= 0 {
@@ -1429,7 +1434,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	if err == nil && existingName != "" {
 		// The cached name may be a placeholder (the bare number, or a push name).
 		// If a better name is known now, refresh it.
-		if jid.Server != "g.us" && isPlaceholderName(existingName, jid) {
+		if jid.Server != "g.us" && isPlaceholderName(existingName) {
 			if better := contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid); better != "" && better != existingName {
 				logger.Infof("Refreshing chat name for %s: %s -> %s", chatJID, existingName, better)
 				return better
@@ -1494,10 +1499,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		name = contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid)
-		if name == "" && sender != "" {
-			name = sender
-		} else if name == "" {
+		// Not the sender: in a one-to-one chat that may be me.
+		if name = contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid); name == "" {
 			name = jid.User
 		}
 
@@ -1925,20 +1928,27 @@ type contactGetter interface {
 	GetContact(ctx context.Context, jid types.JID) (types.ContactInfo, error)
 }
 
-type pnForLID interface {
+type lidMapper interface {
 	GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error)
+	GetLIDForPN(ctx context.Context, pn types.JID) (types.JID, error)
 }
 
 // contactName returns the address-book name, else the business name, else the
 // name the person set themselves, marked "~" as WhatsApp does; "" if none.
-// Address-book names are kept under the phone number, so a LID is also looked
-// up by its number.
-func contactName(ctx context.Context, contacts contactGetter, lids pnForLID, jid types.JID) string {
+// Address-book names are kept under the phone number and push names often
+// under the LID, so both are looked up.
+func contactName(ctx context.Context, contacts contactGetter, lids lidMapper, jid types.JID) string {
 	ids := []types.JID{jid}
-	if jid.Server == types.HiddenUserServer {
-		if pn, err := lids.GetPNForLID(ctx, jid); err == nil && !pn.IsEmpty() {
-			ids = append(ids, pn)
-		}
+	var twin types.JID
+	var err error
+	switch jid.Server {
+	case types.HiddenUserServer:
+		twin, err = lids.GetPNForLID(ctx, jid)
+	case types.DefaultUserServer:
+		twin, err = lids.GetLIDForPN(ctx, jid)
+	}
+	if err == nil && !twin.IsEmpty() {
+		ids = append(ids, twin)
 	}
 	var business, push string
 	for _, id := range ids {
@@ -1959,21 +1969,22 @@ func contactName(ctx context.Context, contacts contactGetter, lids pnForLID, jid
 	if business != "" {
 		return business
 	}
-	if push != "" {
+	if push != "" && !strings.HasPrefix(push, "~") {
 		return "~" + push
 	}
-	return ""
+	return push
 }
 
-// isPlaceholderName reports whether a chat's stored name is only its number or a
-// self-set push name, which a better-known name should replace.
-func isPlaceholderName(name string, jid types.JID) bool {
-	return name == "" || name == jid.User || strings.HasPrefix(name, "~")
+// isPlaceholderName reports whether a chat's stored name is only a number (its
+// own, or mine from an old fallback) or a self-set push name, which a
+// better-known name should replace.
+func isPlaceholderName(name string) bool {
+	return strings.Trim(name, "0123456789") == "" || strings.HasPrefix(name, "~")
 }
 
 // refreshChatNames renames one-to-one chats whose stored name is a placeholder
 // when a better name is known, and returns how many it renamed.
-func refreshChatNames(ctx context.Context, store *MessageStore, contacts contactGetter, lids pnForLID) (int, error) {
+func refreshChatNames(ctx context.Context, store *MessageStore, contacts contactGetter, lids lidMapper) (int, error) {
 	rows, err := store.db.Query("SELECT jid, name FROM chats")
 	if err != nil {
 		return 0, err
@@ -2001,7 +2012,7 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 		if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
 			continue
 		}
-		if !isPlaceholderName(c.name, jid) {
+		if !isPlaceholderName(c.name) {
 			continue
 		}
 		name := contactName(ctx, contacts, lids, jid)
@@ -2014,4 +2025,21 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 		renamed++
 	}
 	return renamed, nil
+}
+
+// decodeResyncRequest reads the optional JSON body. An anchor message is named by
+// chat and id together; without one the request starts from the oldest stored
+// message, so a chat alone would be silently ignored.
+func decodeResyncRequest(r *http.Request) (ResyncHistoryRequest, error) {
+	var req ResyncHistoryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		return req, fmt.Errorf("invalid request body: %v", err)
+	}
+	if (req.ChatJID == "") != (req.MessageID == "") {
+		return req, fmt.Errorf("chat_jid and message_id must be given together")
+	}
+	if req.RequestChatJID != "" && req.MessageID == "" {
+		return req, fmt.Errorf("request_chat_jid needs chat_jid and message_id")
+	}
+	return req, nil
 }

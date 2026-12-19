@@ -6,12 +6,18 @@ import (
 	"errors"
 	"net"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -487,6 +493,15 @@ func (f fakePNs) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error
 	return f[lid], nil
 }
 
+func (f fakePNs) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
+	for lid, p := range f {
+		if p == pn {
+			return lid, nil
+		}
+	}
+	return types.JID{}, nil
+}
+
 // WhatsApp keeps address-book names under the phone number and push names
 // (the name people set themselves, shown with "~") under whichever id it saw.
 var (
@@ -496,6 +511,9 @@ var (
 	lidC = types.NewJID("100000000000013", types.HiddenUserServer)
 	pnC  = types.NewJID("14155550013", types.DefaultUserServer)
 	lidD = types.NewJID("100000000000014", types.HiddenUserServer)
+	lidE = types.NewJID("100000000000015", types.HiddenUserServer)
+	pnE  = types.NewJID("14155550015", types.DefaultUserServer)
+	lidF = types.NewJID("100000000000016", types.HiddenUserServer)
 
 	names = fakeContacts{
 		pnA:  {Found: true, FullName: "Synthetic Alpha"},
@@ -503,8 +521,10 @@ var (
 		lidC: {Found: true, PushName: "Gamma"},
 		pnC:  {Found: true, FullName: "Synthetic Gamma"},
 		lidD: {Found: true, BusinessName: "Delta Shop", PushName: "Delta"},
+		lidE: {Found: true, PushName: "Echo"},
+		lidF: {Found: true, PushName: "~Fox"},
 	}
-	pns = fakePNs{lidA: pnA, lidC: pnC}
+	pns = fakePNs{lidA: pnA, lidC: pnC, lidE: pnE}
 )
 
 func TestContactName(t *testing.T) {
@@ -517,6 +537,8 @@ func TestContactName(t *testing.T) {
 		{lidC, "Synthetic Gamma"},
 		{lidD, "Delta Shop"},
 		{pnA, "Synthetic Alpha"},
+		{pnE, "~Echo"}, // push name kept under the LID only
+		{lidF, "~Fox"}, // already marked by its owner
 		{types.NewJID("100000000000019", types.HiddenUserServer), ""},
 	}
 	for _, c := range cases {
@@ -531,11 +553,12 @@ func TestRefreshChatNames(t *testing.T) {
 	group := types.NewJID("120363000000000001", types.GroupServer)
 	unknown := types.NewJID("100000000000019", types.HiddenUserServer)
 	start := map[types.JID]string{
-		lidA:    lidA.User,    // placeholder: the bare number
-		lidC:    "~Gamma",     // a push name, now in the address book
-		lidB:    "Kept Name",  // a real name stays
-		group:   group.User,   // groups are named elsewhere
-		unknown: unknown.User, // nothing better known
+		lidA:    lidA.User,     // placeholder: the bare number
+		lidC:    "~Gamma",      // a push name, now in the address book
+		lidB:    "Kept Name",   // a real name stays
+		lidE:    sentByMe.User, // named after my own id by an old fallback
+		group:   group.User,    // groups are named elsewhere
+		unknown: unknown.User,  // nothing better known
 	}
 	for jid, name := range start {
 		if err := store.StoreChat(jid.String(), name, sentAt); err != nil {
@@ -548,7 +571,7 @@ func TestRefreshChatNames(t *testing.T) {
 		t.Fatalf("refreshChatNames: %v", err)
 	}
 	want := map[types.JID]string{lidA: "Synthetic Alpha", lidC: "Synthetic Gamma", lidB: "Kept Name",
-		group: group.User, unknown: unknown.User}
+		lidE: "~Echo", group: group.User, unknown: unknown.User}
 	for jid, w := range want {
 		var got string
 		if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", jid.String()).Scan(&got); err != nil {
@@ -558,8 +581,8 @@ func TestRefreshChatNames(t *testing.T) {
 			t.Errorf("name of %s = %q, want %q", jid, got, w)
 		}
 	}
-	if n != 2 {
-		t.Errorf("renamed %d chats, want 2", n)
+	if n != 3 {
+		t.Errorf("renamed %d chats, want 3", n)
 	}
 }
 
@@ -603,5 +626,98 @@ func TestStoreChatKeepsLaterTimeAcrossOffsets(t *testing.T) {
 	}
 	if !got.Equal(later) {
 		t.Errorf("last_message_time = %v, want the later %v", got, later)
+	}
+}
+
+func TestExtractMediaInfoUnwrapsCaptionedDocument(t *testing.T) {
+	msg := &waProto.Message{DocumentWithCaptionMessage: &waProto.FutureProofMessage{Message: &waProto.Message{
+		DocumentMessage: &waProto.DocumentMessage{FileName: proto.String("f.pdf"), DirectPath: proto.String("/v/d")}}}}
+	if mediaType, filename, _, directPath, _, _, _, _ := extractMediaInfo(msg); mediaType != "document" || filename != "f.pdf" || directPath != "/v/d" {
+		t.Errorf("extractMediaInfo = (%q, %q, %q), want (document, f.pdf, /v/d)", mediaType, filename, directPath)
+	}
+}
+
+// A real client on a throwaway session store, never connected.
+func newTestClient(t *testing.T) *whatsmeow.Client {
+	t.Helper()
+	ctx := context.Background()
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(t.TempDir(), "wa.db")+"?_foreign_keys=on", waLog.Noop)
+	if err != nil {
+		t.Fatalf("sqlstore.New: %v", err)
+	}
+	t.Cleanup(func() { container.Close() })
+	device := container.NewDevice()
+	own := types.NewJID("14155550099", types.DefaultUserServer)
+	device.ID = &own
+	device.LID = sentByMe
+	device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := container.PutDevice(ctx, device); err != nil {
+		t.Fatalf("PutDevice: %v", err)
+	}
+	if err := device.LIDs.PutLIDMapping(ctx, sentChat, sentToPN); err != nil {
+		t.Fatalf("PutLIDMapping: %v", err)
+	}
+	return whatsmeow.NewClient(device, waLog.Noop)
+}
+
+func TestHistorySyncFilesUnderLIDWithCaptions(t *testing.T) {
+	store := newTestStore(t)
+	client := newTestClient(t)
+	item := func(id string, fromMe bool, m *waProto.Message) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{RemoteJID: proto.String(sentToPN.String()), FromMe: proto.Bool(fromMe), ID: proto.String(id)},
+			Message:          m,
+			MessageTimestamp: proto.Uint64(uint64(sentAt.Unix())),
+		}}
+	}
+	doc := &waProto.Message{DocumentWithCaptionMessage: &waProto.FutureProofMessage{Message: &waProto.Message{
+		DocumentMessage: &waProto.DocumentMessage{Caption: proto.String("synthetic caption"), FileName: proto.String("f.pdf"),
+			URL: proto.String("https://example.invalid/d"), DirectPath: proto.String("/v/d"), FileLength: proto.Uint64(5)}}}}
+
+	handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_ON_DEMAND.Enum(),
+		Conversations: []*waHistorySync.Conversation{{
+			ID:       proto.String(sentToPN.String()),
+			Messages: []*waHistorySync.HistorySyncMsg{item("HDOC", false, doc), item("HMINE", true, &waProto.Message{Conversation: proto.String("mine")})},
+		}},
+	}}, waLog.Noop)
+
+	var chatJID, content, mediaType, directPath string
+	if err := store.db.QueryRow("SELECT chat_jid, content, media_type, direct_path FROM messages WHERE id = 'HDOC'").
+		Scan(&chatJID, &content, &mediaType, &directPath); err != nil {
+		t.Fatalf("captioned document not stored: %v", err)
+	}
+	if chatJID != sentChat.String() || content != "synthetic caption" || mediaType != "document" || directPath != "/v/d" {
+		t.Errorf("document stored as (%s, %q, %q, %q)", chatJID, content, mediaType, directPath)
+	}
+
+	var sender string
+	if err := store.db.QueryRow("SELECT chat_jid, sender FROM messages WHERE id = 'HMINE'").Scan(&chatJID, &sender); err != nil {
+		t.Fatalf("my message not stored: %v", err)
+	}
+	if chatJID != sentChat.String() || sender != sentByMe.User {
+		t.Errorf("my message stored as (%s, sender %s), want (%s, %s)", chatJID, sender, sentChat, sentByMe.User)
+	}
+}
+
+func TestDecodeResyncRequest(t *testing.T) {
+	cases := []struct {
+		body string
+		ok   bool
+	}{
+		{"", true},
+		{`{"count": 5}`, true},
+		{`{"chat_jid": "1@lid", "message_id": "M"}`, true},
+		{`{"chat_jid": "1@lid", "message_id": "M", "request_chat_jid": "2@s.whatsapp.net"}`, true},
+		{`{"chat_jid": "1@lid"}`, false},
+		{`{"message_id": "M"}`, false},
+		{`{"request_chat_jid": "2@s.whatsapp.net"}`, false},
+		{`{"count": `, false},
+	}
+	for _, c := range cases {
+		_, err := decodeResyncRequest(httptest.NewRequest("POST", "/api/resync-history", strings.NewReader(c.body)))
+		if (err == nil) != c.ok {
+			t.Errorf("body %q: err = %v, want ok=%v", c.body, err, c.ok)
+		}
 	}
 }
