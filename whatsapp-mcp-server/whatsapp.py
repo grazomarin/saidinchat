@@ -135,13 +135,14 @@ def person_jids(jid: str) -> List[str]:
 def contact_name(user: str) -> Optional[str]:
     """A person's name from WhatsApp's contact store, by bare user or JID: the
     address-book name, else the business name, else the name they set
-    themselves, marked "~" as WhatsApp does."""
+    themselves. The last two are chosen by their owners, so they are marked "~"
+    as WhatsApp marks the last, and cannot pass for an address-book name."""
     candidates = [user] if "@" in user else [f"{user}@lid", f"{user}@s.whatsapp.net"]
     jids = [j for c in candidates for j in person_jids(c)]
     rows = _session_rows(
         f"SELECT full_name, business_name, push_name FROM whatsmeow_contacts WHERE their_jid IN ({_placeholders(jids)})",
         jids)
-    for column, mark in ((0, ""), (1, ""), (2, "~")):
+    for column, mark in ((0, ""), (1, "~"), (2, "~")):
         for row in rows:
             if row[column]:
                 return row[column] if row[column].startswith(mark) else mark + row[column]

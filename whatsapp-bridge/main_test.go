@@ -536,7 +536,7 @@ func TestContactName(t *testing.T) {
 		{lidA, "Synthetic Alpha"},
 		{lidB, "~Beta"},
 		{lidC, "Synthetic Gamma"},
-		{lidD, "Delta Shop"},
+		{lidD, "~Delta Shop"}, // a business picks its own name too
 		{pnA, "Synthetic Alpha"},
 		{pnE, "~Echo"}, // push name kept under the LID only
 		{lidF, "~Fox"}, // already marked by its owner
@@ -557,6 +557,7 @@ func TestRefreshChatNames(t *testing.T) {
 		lidA:    lidA.User,     // placeholder: the bare number
 		lidC:    "~Gamma",      // a push name, now in the address book
 		lidB:    "Kept Name",   // a real name stays
+		lidD:    "Delta Shop",  // a business name stored unmarked by an earlier version
 		lidE:    sentByMe.User, // named after my own id by an old fallback
 		lidG:    sentByMe.User, // the same, with no name known at all
 		group:   group.User,    // groups are named elsewhere
@@ -573,7 +574,7 @@ func TestRefreshChatNames(t *testing.T) {
 		t.Fatalf("refreshChatNames: %v", err)
 	}
 	want := map[types.JID]string{lidA: "Synthetic Alpha", lidC: "Synthetic Gamma", lidB: "Kept Name",
-		lidE: "~Echo", lidG: lidG.User, group: group.User, unknown: unknown.User}
+		lidD: "~Delta Shop", lidE: "~Echo", lidG: lidG.User, group: group.User, unknown: unknown.User}
 	for jid, w := range want {
 		var got string
 		if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", jid.String()).Scan(&got); err != nil {
@@ -583,8 +584,8 @@ func TestRefreshChatNames(t *testing.T) {
 			t.Errorf("name of %s = %q, want %q", jid, got, w)
 		}
 	}
-	if n != 4 {
-		t.Errorf("renamed %d chats, want 4", n)
+	if n != 5 {
+		t.Errorf("renamed %d chats, want 5", n)
 	}
 }
 

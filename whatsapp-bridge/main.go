@@ -1939,7 +1939,8 @@ type lidMapper interface {
 }
 
 // contactName returns the address-book name, else the business name, else the
-// name the person set themselves, marked "~" as WhatsApp does; "" if none.
+// name the person set themselves; "" if none. The last two are marked "~", as
+// WhatsApp marks the last.
 // Address-book names are kept under the phone number and push names often
 // under the LID, so both are looked up.
 func contactName(ctx context.Context, contacts contactGetter, lids lidMapper, jid types.JID) string {
@@ -1971,13 +1972,18 @@ func contactName(ctx context.Context, contacts contactGetter, lids lidMapper, ji
 			push = c.PushName
 		}
 	}
-	if business != "" {
-		return business
+	// Only the address-book name is mine; a business picks its name like anyone
+	// else, so it is marked too and cannot pass for a contact.
+	for _, own := range []string{business, push} {
+		if own == "" {
+			continue
+		}
+		if !strings.HasPrefix(own, "~") {
+			own = "~" + own
+		}
+		return own
 	}
-	if push != "" && !strings.HasPrefix(push, "~") {
-		return "~" + push
-	}
-	return push
+	return ""
 }
 
 // betterChatName returns a name to replace a placeholder with, or "" to keep it:
@@ -2031,10 +2037,13 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 		if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
 			continue
 		}
-		if !isPlaceholderName(c.name) {
-			continue
+		var name string
+		if isPlaceholderName(c.name) {
+			name = betterChatName(ctx, contacts, lids, jid, c.name)
+		} else if marked := contactName(ctx, contacts, lids, jid); marked == "~"+c.name {
+			// Stored unmarked by an earlier version.
+			name = marked
 		}
-		name := betterChatName(ctx, contacts, lids, jid, c.name)
 		if name == "" {
 			continue
 		}

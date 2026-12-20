@@ -82,7 +82,7 @@ class ReadsTest(unittest.TestCase):
         self.assertIn("From: Test Contact: from the address book", out)
         self.assertIn("From: ~Beta: from a push name", out)
         self.assertIn("From: ~Fox: from a marked push name", out)
-        self.assertIn("From: Echo Shop: from a business", out)
+        self.assertIn("From: ~Echo Shop: from a business", out)
         self.assertIn("From: 99990009: from a stranger", out)
         self.assertEqual(whatsapp.get_chat("99990009@lid").name, "99990009")
         self.assertEqual([c.name for c in whatsapp.search_contacts("99990009")], ["99990009"])
