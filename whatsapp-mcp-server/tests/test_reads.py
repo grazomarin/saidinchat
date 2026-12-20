@@ -159,7 +159,7 @@ class ReadsTest(unittest.TestCase):
             self.assertIn("someone else's", out, context)
 
     def test_times_are_shown_in_local_time_and_ordered_by_instant(self):
-        with mock.patch.dict(os.environ, {"TZ": "Asia/Baku"}):
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Dubai"}):
             time.tzset()
             self.addCleanup(time.tzset)
             self._check_times()
