@@ -1411,7 +1411,7 @@ func main() {
 	if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
 		logger.Warnf("Failed to refresh chat names: %v", err)
 	} else if n > 0 {
-		logger.Infof("Renamed %d chats that were named only by number", n)
+		logger.Infof("Renamed %d chats from the contact store", n)
 	}
 
 	// Start REST API server
