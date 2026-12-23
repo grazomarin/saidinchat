@@ -19,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 	_ "github.com/mattn/go-sqlite3"
@@ -541,18 +543,53 @@ func sanitizeFilenameComponent(s string) string {
 
 // uniqueMediaFilename prefixes a media filename with the (sanitized) message ID
 // so distinct messages processed within the same wall-clock second don't collide
-// on the timestamp-based name from extractMediaInfo. The extension is preserved
-// because it's carried by the base filename. An empty id or filename is returned
-// unchanged.
+// on the timestamp-based name from extractMediaInfo. An empty id or filename is
+// returned unchanged.
 func uniqueMediaFilename(messageID, filename string) string {
 	if filename == "" || messageID == "" {
 		return filename
 	}
-	safeID := sanitizeFilenameComponent(messageID)
-	if safeID == "" {
-		return filename
+	return sanitizeFilenameComponent(messageID) + "_" + plainFilename(filename)
+}
+
+// plainFilename makes a file name chosen by whoever sent the document safe to
+// create on Linux, macOS and Windows: no folders, no reserved characters, and
+// short enough for a file system that allows 255 bytes.
+func plainFilename(name string) string {
+	name = lastPathPart(name)
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || strings.ContainsRune(`<>:"|?*`, r) {
+			return '_'
+		}
+		return r
+	}, strings.ToValidUTF8(name, "_"))
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return "file"
 	}
-	return safeID + "_" + filename
+	const maxBytes = 150
+	if ext := filepath.Ext(name); len(name) > maxBytes && len(ext) < maxBytes {
+		keep := maxBytes - len(ext)
+		for !utf8.RuneStart(name[keep]) {
+			keep--
+		}
+		name = name[:keep] + ext
+	} else if len(name) > maxBytes {
+		name = strings.ToValidUTF8(name[:maxBytes], "")
+	}
+	return name
+}
+
+func lastPathPart(name string) string {
+	return name[strings.LastIndexAny(name, `/\`)+1:]
+}
+
+// mediaPath is where a chat's media file is kept. Rows stored by older versions
+// can hold a sender's file name as it came, so folders are dropped here too.
+// transcribe.py builds the same path; keep them in sync.
+func mediaPath(chatJID, filename string) string {
+	chat := strings.NewReplacer(":", "_", "/", "_", `\`, "_").Replace(chatJID)
+	return filepath.Join("store", chat, lastPathPart(filename))
 }
 
 // latestValidTimestamp returns the greatest non-zero time in times (the zero
@@ -849,10 +886,6 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
-	localPath := ""
-
 	// Get media info from the database
 	mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
 
@@ -873,13 +906,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
-	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	localPath := mediaPath(chatJID, filename)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
-
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)

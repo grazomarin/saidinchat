@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -124,6 +125,48 @@ func TestUniqueMediaFilename(t *testing.T) {
 	base := "image_20260704_120000.jpg"
 	if a, b := uniqueMediaFilename("MSGA", base), uniqueMediaFilename("MSGB", base); a == b {
 		t.Errorf("expected distinct filenames for distinct ids, both = %q", a)
+	}
+}
+
+// The sender of a document chooses its file name.
+func TestUniqueMediaFilenameStaysInTheChatFolder(t *testing.T) {
+	long := strings.Repeat("ş", 300) + ".pdf"
+	cases := []struct{ in, want string }{
+		{"report.pdf", "ID1_report.pdf"},
+		{"Müqavilə (son).pdf", "ID1_Müqavilə (son).pdf"},
+		{"../../../../.ssh/authorized_keys", "ID1_authorized_keys"},
+		{"/../../evil.sh", "ID1_evil.sh"},
+		{`..\..\Startup\evil.bat`, "ID1_evil.bat"},
+		{"a:b?.pdf", "ID1_a_b_.pdf"},
+		{"line\nbreak\x00.pdf", "ID1_line_break_.pdf"},
+		{"trailing. . ", "ID1_trailing"},
+		{"..", "ID1_file"},
+		{"dir/", "ID1_file"},
+	}
+	for _, c := range cases {
+		if got := uniqueMediaFilename("ID1", c.in); got != c.want {
+			t.Errorf("uniqueMediaFilename(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	got := uniqueMediaFilename("ID1", long)
+	if len(got) > 200 || !strings.HasSuffix(got, "ş.pdf") || !utf8.ValidString(got) {
+		t.Errorf("long name became %d bytes ending %q", len(got), got[max(0, len(got)-12):])
+	}
+}
+
+func TestMediaPathStaysInTheChatFolder(t *testing.T) {
+	want := filepath.Join("store", "15550001@s.whatsapp.net", "authorized_keys")
+	if got := mediaPath("15550001@s.whatsapp.net", "ID1_../../../.ssh/authorized_keys"); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	for _, jid := range []string{"../../x", `..\..\x`, "/etc"} {
+		if dir := filepath.Dir(mediaPath(jid, "a.pdf")); filepath.Dir(dir) != "store" {
+			t.Errorf("chat %q is filed in %q, want a folder directly under store", jid, dir)
+		}
+	}
+	// Files already on disk keep their names.
+	if got, want := mediaPath("1:2@lid", "ID1_a: b?.pdf"), filepath.Join("store", "1_2@lid", "ID1_a: b?.pdf"); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
