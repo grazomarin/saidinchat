@@ -18,8 +18,10 @@ def _log(message) -> None:
     """
     sys.stderr.write(f"{message}\n")
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8090/api"  # local: :8080 is taken by Redlib; keep in sync with main.go
+# The bridge reads the same two settings: storeDir and restPort in main.go.
+STORE_DIR = os.environ.get("WHATSAPP_STORE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
+MESSAGES_DB_PATH = os.path.join(STORE_DIR, "messages.db")
+WHATSAPP_API_BASE_URL = f"http://127.0.0.1:{os.environ.get('WHATSAPP_BRIDGE_PORT') or 8090}/api"
 
 @dataclass
 class Message:

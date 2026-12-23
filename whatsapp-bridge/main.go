@@ -53,15 +53,37 @@ type MessageStore struct {
 	db *sql.DB
 }
 
+// storeDir holds the messages, the media and the WhatsApp login. whatsapp.py in
+// the MCP server reads the same setting.
+func storeDir() string {
+	if dir := os.Getenv("WHATSAPP_STORE"); dir != "" {
+		return dir
+	}
+	return "store"
+}
+
+// makeStoreDir also closes a folder that older versions left readable by every
+// user of the computer.
+func makeStoreDir() error {
+	if err := os.MkdirAll(storeDir(), 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(storeDir(), 0o700)
+}
+
+func storeDSN(file string) string {
+	path := filepath.ToSlash(filepath.Join(storeDir(), file))
+	return "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) + "?_foreign_keys=on"
+}
+
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := makeStoreDir(); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", storeDSN("messages.db"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -589,7 +611,7 @@ func lastPathPart(name string) string {
 // transcribe.py builds the same path; keep them in sync.
 func mediaPath(chatJID, filename string) string {
 	chat := strings.NewReplacer(":", "_", "/", "_", `\`, "_").Replace(chatJID)
-	return filepath.Join("store", chat, lastPathPart(filename))
+	return filepath.Join(storeDir(), chat, lastPathPart(filename))
 }
 
 // latestValidTimestamp returns the greatest non-zero time in times (the zero
@@ -1124,6 +1146,29 @@ func listenAddr(port int) string {
 	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
+// restPort is where the MCP server finds the bridge. whatsapp.py reads the same setting.
+func restPort() (int, error) {
+	setting := os.Getenv("WHATSAPP_BRIDGE_PORT")
+	if setting == "" {
+		return 8090, nil
+	}
+	port, err := strconv.Atoi(setting)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("WHATSAPP_BRIDGE_PORT must be a number from 1 to 65535, not %q", setting)
+	}
+	return port, nil
+}
+
+// readOnly turns sending off here as well as in the MCP server, because an
+// assistant with a shell can call this API directly.
+func readOnly() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_READ_ONLY"))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
 func restHandler(client *whatsmeow.Client, messageStore *MessageStore) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", statusHandler(client))
@@ -1133,6 +1178,11 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore) http.Hand
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		if readOnly() {
+			http.Error(w, "Sending is turned off (WHATSAPP_READ_ONLY)", http.StatusForbidden)
 			return
 		}
 
@@ -1336,16 +1386,21 @@ func main() {
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
 
+	port, err := restPort()
+	if err != nil {
+		logger.Errorf("%v", err)
+		os.Exit(1)
+	}
+
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := makeStoreDir(); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", storeDSN("whatsapp.db"), dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -1468,7 +1523,7 @@ func main() {
 	}
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8090) // local: :8080 is taken by Redlib; keep in sync with whatsapp.py
+	startRESTServer(client, messageStore, port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

@@ -1,5 +1,7 @@
 """The read tools against a synthetic store: names, a person's two chat ids, and times."""
 import os
+import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -188,6 +190,24 @@ class ReadsTest(unittest.TestCase):
         # Azerbaijani pairs İ with i and I with ı.
         for query in ("inci", "QILINC", "qilinc"):
             self.assertEqual([c.name for c in whatsapp.search_contacts(query)], ["İnci Qılınc"], query)
+
+
+class SettingsTest(unittest.TestCase):
+    """The bridge reads the same two settings (storeDir and restPort in main.go)."""
+
+    def paths(self, **settings):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")} | settings
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = "import whatsapp; print(whatsapp.MESSAGES_DB_PATH); print(whatsapp.WHATSAPP_API_BASE_URL)"
+        return subprocess.run([sys.executable, "-c", code], cwd=here, env=env, capture_output=True, text=True, check=True).stdout.split("\n")[:2]
+
+    def test_where_the_messages_and_the_bridge_are(self):
+        db, url = self.paths()
+        self.assertTrue(os.path.normpath(db).endswith(os.path.join("whatsapp-bridge", "store", "messages.db")))
+        self.assertEqual(url, "http://127.0.0.1:8090/api")
+        db, url = self.paths(WHATSAPP_STORE="elsewhere", WHATSAPP_BRIDGE_PORT="18090")
+        self.assertEqual(db, os.path.join("elsewhere", "messages.db"))
+        self.assertEqual(url, "http://127.0.0.1:18090/api")
 
 
 if __name__ == "__main__":

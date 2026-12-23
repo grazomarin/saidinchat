@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -337,6 +339,80 @@ func TestRESTHandlerRefusesBrowsersAndForeignHosts(t *testing.T) {
 		// 500 is "Not connected to WhatsApp": the request got through to the sender.
 		if got := serve(http.MethodPost, "/api/send", send, host, nil); got != http.StatusInternalServerError {
 			t.Errorf("POST /api/send with Host %q = %d, want 500", host, got)
+		}
+	}
+}
+
+func postTo(t *testing.T, handler http.Handler, path, body string) (int, string) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	r.Host = "127.0.0.1:8090"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w.Code, w.Body.String()
+}
+
+func TestReadOnlyRefusesToSend(t *testing.T) {
+	send := `{"recipient":"15550100","message":"hi"}`
+	for setting, want := range map[string]int{
+		"1": http.StatusForbidden, "true": http.StatusForbidden, "anything": http.StatusForbidden,
+		"": http.StatusInternalServerError, "0": http.StatusInternalServerError, "False": http.StatusInternalServerError,
+	} {
+		t.Setenv("WHATSAPP_READ_ONLY", setting)
+		code, body := postTo(t, restHandler(newTestClient(t), newTestStore(t)), "/api/send", send)
+		if code != want {
+			t.Errorf("WHATSAPP_READ_ONLY=%q: %d %s, want %d", setting, code, body, want)
+		}
+	}
+}
+
+func TestStoreFolderIsPrivateAndCanBeMoved(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("store", 0o755); err != nil { // as older versions made it
+		t.Fatal(err)
+	}
+	// Characters that mean something in a SQLite address.
+	moved := filepath.Join(t.TempDir(), "my #1 store? 100%")
+	for _, setting := range []string{"", moved} {
+		t.Setenv("WHATSAPP_STORE", setting)
+		dir := "store"
+		if setting != "" {
+			dir = setting
+		}
+		store, err := NewMessageStore()
+		if err != nil {
+			t.Fatalf("NewMessageStore in %q: %v", dir, err)
+		}
+		if err := store.StoreChat("15550001@s.whatsapp.net", "Test Contact", sentAt); err != nil {
+			t.Errorf("StoreChat in %q: %v", dir, err)
+		}
+		store.Close()
+		info, err := os.Stat(filepath.Join(dir, "messages.db"))
+		if err != nil || info.Size() == 0 {
+			t.Errorf("no database in %q: %v", dir, err)
+		}
+		if got := filepath.Dir(filepath.Dir(mediaPath("1@lid", "a.ogg"))); got != dir {
+			t.Errorf("media goes to %q, want %q", got, dir)
+		}
+		if folder, err := os.Stat(dir); err != nil {
+			t.Error(err)
+		} else if mode := folder.Mode().Perm(); runtime.GOOS != "windows" && mode != 0o700 {
+			t.Errorf("%q has mode %o, want 700: it holds private messages", dir, mode)
+		}
+	}
+}
+
+func TestRESTPort(t *testing.T) {
+	for setting, want := range map[string]int{"": 8090, "18090": 18090} {
+		t.Setenv("WHATSAPP_BRIDGE_PORT", setting)
+		if got, err := restPort(); err != nil || got != want {
+			t.Errorf("WHATSAPP_BRIDGE_PORT=%q: %d, %v, want %d", setting, got, err, want)
+		}
+	}
+	for _, setting := range []string{"http", "0", "70000", "-1"} {
+		t.Setenv("WHATSAPP_BRIDGE_PORT", setting)
+		if _, err := restPort(); err == nil {
+			t.Errorf("WHATSAPP_BRIDGE_PORT=%q was accepted", setting)
 		}
 	}
 }

@@ -244,6 +244,20 @@ class StartTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("WHATSAPP_MCP_TOKEN", run.stderr)
 
+    async def tools(self, **settings):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")} | settings
+        command = StdioServerParameters(command=sys.executable, args=[os.path.join(HERE, "main.py")], env=env)
+        async with Client(stdio_client(command)) as client:
+            return {tool.name: tool.annotations for tool in (await client.list_tools()).tools}
+
+    async def test_read_only_leaves_out_every_tool_that_sends(self):
+        everything = await self.tools()
+        sends = {name for name, hints in everything.items() if not hints.read_only_hint}
+        self.assertEqual(sends, {"send_message", "send_file", "send_audio_message"})
+        self.assertTrue(all(everything[name].destructive_hint for name in sends))
+        self.assertEqual(set(await self.tools(WHATSAPP_READ_ONLY="1")), set(everything) - sends)
+        self.assertEqual(set(await self.tools(WHATSAPP_READ_ONLY="0")), set(everything))
+
     async def test_still_works_over_stdio(self):
         server = StdioServerParameters(command=sys.executable, args=[os.path.join(HERE, "main.py")])
         async with Client(stdio_client(server)) as client:
