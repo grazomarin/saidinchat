@@ -363,8 +363,6 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
 
-		fmt.Println("Media uploaded", resp)
-
 		// Create the appropriate message type based on media type
 		switch mediaType {
 		case whatsmeow.MediaImage:
@@ -751,12 +749,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			direction = "→"
 		}
 
-		// Log based on message type
-		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
-		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+		// Never the text: a service manager keeps this output outside the store.
+		kind := mediaType
+		if kind == "" {
+			kind = "text"
 		}
+		fmt.Printf("[%s] %s %s: %s %s\n", timestamp, direction, sender, kind, msg.Info.ID)
 
 		// Eager-download media now, while the CDN URL is still valid (best-effort,
 		// off the event path). Live messages only — history-sync media is usually
@@ -1204,7 +1202,11 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore) http.Hand
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		if req.MediaPath != "" {
+			fmt.Printf("Received request to send %s to %s\n", req.MediaPath, req.Recipient)
+		} else {
+			fmt.Printf("Received request to send a message to %s\n", req.Recipient)
+		}
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
@@ -1514,7 +1516,7 @@ func main() {
 		return
 	}
 
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
+	fmt.Println("\n✓ Connected to WhatsApp.")
 
 	if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
 		logger.Warnf("Failed to refresh chat names: %v", err)
@@ -1693,9 +1695,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
 				}
 
-				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
-
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
 					continue
@@ -1764,14 +1763,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
 					syncedCount++
-					// Log successful message storage
-					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
-					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
-					}
 				}
 			}
 		}

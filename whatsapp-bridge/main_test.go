@@ -865,6 +865,58 @@ func TestHistorySyncFilesUnderLIDWithCaptions(t *testing.T) {
 	}
 }
 
+// A service manager keeps the output for months, outside the private store folder.
+func TestLogsHoldNoMessageText(t *testing.T) {
+	client, store := newTestClient(t), newTestStore(t)
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = stdout }()
+
+	logger := waLog.Stdout("Client", "DEBUG", false)
+	handleMessage(client, store, &events.Message{
+		Info: types.MessageInfo{ID: "LIVE1", Timestamp: sentAt,
+			MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
+		Message: &waProto.Message{Conversation: proto.String("secret live text")},
+	}, logger)
+	handleMessage(client, store, &events.Message{
+		Info: types.MessageInfo{ID: "LIVE2", Timestamp: sentAt,
+			MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
+		Message: &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("secret caption")}},
+	}, logger)
+	handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{{
+			ID: proto.String(sentChat.String()),
+			Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+				Key:              &waCommon.MessageKey{ID: proto.String("OLD1"), RemoteJID: proto.String(sentChat.String())},
+				MessageTimestamp: proto.Uint64(uint64(sentAt.Unix())),
+				Message:          &waProto.Message{Conversation: proto.String("secret old text")},
+			}}},
+		}},
+	}}, logger)
+	postTo(t, restHandler(client, store), "/api/send", `{"recipient":"15550100","message":"secret reply"}`)
+
+	os.Stdout = stdout
+	var stored int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages").Scan(&stored); err != nil || stored != 3 {
+		t.Fatalf("%d messages stored (%v), want 3", stored, err)
+	}
+	said, err := os.ReadFile(out.Name())
+	if err != nil || len(said) == 0 {
+		t.Fatalf("nothing was logged: %v", err)
+	}
+	for _, line := range strings.Split(string(said), "\n") {
+		if strings.Contains(line, "secret") {
+			t.Errorf("message text in the log: %s", line)
+		}
+	}
+}
+
 func TestDecodeResyncRequest(t *testing.T) {
 	cases := []struct {
 		body string
