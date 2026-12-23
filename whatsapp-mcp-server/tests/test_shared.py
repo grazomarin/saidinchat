@@ -11,6 +11,8 @@ import threading
 import time
 import unittest
 from dataclasses import dataclass
+from datetime import datetime
+from unittest import mock
 
 import httpx2
 from mcp import Client
@@ -65,13 +67,18 @@ class Server:
 
     def start(self):
         code = SERVER.format(here=HERE, db=self.store.db)
-        self.process = subprocess.Popen([sys.executable, "-c", code], cwd=tempfile.gettempdir(),
+        self.log = tempfile.TemporaryFile("w+")
+        self.process = subprocess.Popen([sys.executable, "-c", code], cwd=tempfile.gettempdir(), stderr=self.log,
                                         env=os.environ | {"WHATSAPP_MCP_TOKEN": TOKEN, "WHATSAPP_MCP_PORT": str(self.port)})
         for _ in range(400):
             with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", self.port), .1):
                 return
             time.sleep(.05)
         raise AssertionError("the server did not start")
+
+    def said(self):
+        self.log.seek(0)
+        return self.log.read()
 
     def kill(self):
         if self.process.poll() is None:
@@ -92,7 +99,7 @@ class Server:
 
 class SharedServerTest(unittest.IsolatedAsyncioTestCase):
     async def test_chats_that_share_it(self):
-        """With clients of both protocol generations. Claude Code speaks the older one."""
+        """With clients of both protocol generations, and more calls waiting than the SDK has threads for."""
         server = Server(self)
         for mode in ("legacy", "auto"):
             async with server.client(mode) as one, server.client(mode) as two:
@@ -102,14 +109,15 @@ class SharedServerTest(unittest.IsolatedAsyncioTestCase):
                     async def on_progress(progress, total, message):
                         beats.append(progress)
 
-                    slow = asyncio.create_task(one.call_tool("slow", {"seconds": 2}, progress_callback=on_progress))
-                    await asyncio.sleep(.3)
+                    slow = asyncio.create_task(one.call_tool("slow", {"seconds": 3}, progress_callback=on_progress))
+                    waiting = [asyncio.create_task(one.call_tool("slow", {"seconds": 3})) for _ in range(45)]
+                    await asyncio.sleep(1)
                     started = time.monotonic()
                     reply = await two.call_tool("search_contacts", {"query": "Test"})
                     self.assertLess(time.monotonic() - started, 1)
                     self.assertIn("Test Contact", reply.content[0].text)
                     self.assertFalse(slow.done())
-                    self.assertEqual((await slow).content[0].text, "slept")
+                    self.assertEqual({reply.content[0].text for reply in await asyncio.gather(slow, *waiting)}, {"slept"})
                     self.assertGreaterEqual(len(beats), 3)
                     self.assertEqual(beats, sorted(set(beats)))
 
@@ -123,8 +131,14 @@ class SharedServerTest(unittest.IsolatedAsyncioTestCase):
         async with server.client("legacy") as old, server.client("auto") as new:
             for client in (old, new):
                 await client.call_tool("search_contacts", {"query": "Test"})
+            with self.assertRaises(Exception):  # an open stream per chat would hold up every restart
+                async with new.listen(tools_list_changed=True):
+                    pass
+            started = time.monotonic()
             server.process.terminate()
             await asyncio.to_thread(server.process.wait, 10)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(server.said(), "")
             await asyncio.to_thread(server.start)
             for client in (old, new):
                 self.assertIn("Test Contact", (await client.call_tool("search_contacts", {"query": "Test"})).content[0].text)
@@ -151,15 +165,43 @@ class SharedServerTest(unittest.IsolatedAsyncioTestCase):
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}, {"Authorization": "Bearer"}):
             self.assertEqual(server.post(**headers), 401, headers)
         self.assertEqual(server.post(**key), 200)
-        # A web page, even one that knows the token, and a page that points its own name at this computer.
-        self.assertEqual(server.post(**key, Origin="https://example.com"), 403)
-        self.assertEqual(server.post(**key, Host="example.com"), 421)
+        for version in ({}, {"MCP-Protocol-Version": "2026-07-28"}):
+            self.assertEqual(server.post(**version), 401)
+            # A web page, even one that knows the token, and a page that points its own name at this computer.
+            self.assertEqual(server.post(**key, **version, Origin="https://example.com"), 403)
+            self.assertEqual(server.post(**key, **version, Host="example.com"), 421)
         if shutil.which("ss"):
             listening = subprocess.run(["ss", "-ltnH", f"sport = :{server.port}"], capture_output=True, text=True).stdout
             self.assertEqual([line.split()[3] for line in listening.splitlines()], [f"127.0.0.1:{server.port}"])
 
 
+class KeepAliveTest(unittest.IsolatedAsyncioTestCase):
+    async def test_beats_in_time_and_only_while_the_call_runs(self):
+        self.assertLess(shared.BEAT, 150)  # half of the five minutes that Claude Code waits
+
+        async def answer(ctx):
+            await asyncio.sleep(0)
+            return "answer"
+
+        self.assertEqual(await shared.keep_alive(mock.Mock(method="tools/call"), answer), "answer")
+        await asyncio.sleep(0)
+        self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+
+
 class PlainToolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_follows_the_computer_into_another_time_zone(self):
+        mcp = MCPServer("test")
+
+        @shared.plain_tool(mcp)
+        def hour() -> str:
+            return datetime.fromtimestamp(0).astimezone().strftime("%H %z")
+
+        self.addCleanup(time.tzset)
+        async with Client(mcp) as client:
+            for zone, expected in (("UTC", "00 +0000"), ("Asia/Tokyo", "09 +0900")):
+                with mock.patch.dict(os.environ, TZ=zone):
+                    self.assertEqual((await client.call_tool("hour", {})).content[0].text, expected)
+
     async def test_answers_are_compact_text_sent_once(self):
         mcp = MCPServer("test")
         tool = shared.plain_tool(mcp)

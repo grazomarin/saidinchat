@@ -1,3 +1,8 @@
+import os
+import sqlite3
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -16,7 +21,7 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.calls = []
         self.gigaam_can_run = True
 
-        def fake_transcribe(paths, on_result, language=None, upgrade=()):
+        def fake_transcribe(paths, on_result, language=None, upgrade=(), wanted=None):
             self.calls.append((list(paths), list(upgrade)))
             for path in list(paths) + list(upgrade):
                 on_result(path, "salam", "gigaam")
@@ -115,6 +120,67 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.store.message("n2", CHAT, media_type="audio")
         result = transcribe.transcribe_chat(CHAT)
         self.assertEqual((result["transcribed"], result["unavailable"], result["pending_found"]), (1, 1, 2))
+
+
+class SeveralChatsTest(unittest.TestCase):
+    """Calls from different chats, or a call repeated after a timeout, run at the same time."""
+
+    def setUp(self):
+        self.store = Store(self)
+        self.store.chat(CHAT, "Test Contact")
+        self.runs = []
+
+        def slow_gigaam(paths, language, on_text):
+            for path in paths:
+                self.runs.append(os.path.basename(path))
+                time.sleep(.05)
+                on_text(path, "salam")
+
+        for name, value in (("_gigaam", slow_gigaam), ("gigaam_blocker", lambda: None), ("BACKEND", "auto"),
+                            ("LOCK_PATH", os.path.join(tempfile.mkdtemp(), "lock"))):
+            patcher = mock.patch.object(asr, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ask_together(self, *calls):
+        results = [None] * len(calls)
+
+        def ask(i, call):
+            results[i] = call()
+
+        threads = [threading.Thread(target=ask, args=item) for item in enumerate(calls)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
+    def test_each_note_is_transcribed_once(self):
+        transcribe.transcribe_messages([])  # adds the columns
+        for i in range(4):
+            self.store.message(f"n{i}", CHAT, media_type="audio", audio=True)
+        self.store.con.execute("UPDATE messages SET transcription='old', transcription_model='whisper' WHERE id='n3'")
+        self.store.con.commit()
+        results = self.ask_together(*[lambda: transcribe.transcribe_chat(CHAT)] * 3)
+        self.assertEqual(sorted(self.runs), ["n0.ogg", "n1.ogg", "n2.ogg", "n3.ogg"])
+        self.assertEqual(sum(result["transcribed"] for result in results), 4)
+        self.assertEqual([result["notes"] for result in results], [[], [], []])
+
+    def test_a_forced_one_is_done_again(self):
+        self.store.message("n1", CHAT, media_type="audio", audio=True)
+        transcribe.transcribe_message("n1", CHAT)
+        self.assertTrue(transcribe.transcribe_message("n1", CHAT, force=True)["success"])
+        self.assertEqual(self.runs, ["n1.ogg", "n1.ogg"])
+
+    def test_the_columns_can_be_added_by_two_at_once(self):
+        class LateReader(sqlite3.Connection):
+            def execute(self, sql, *args):
+                return [(0, "id")] if sql.startswith("PRAGMA table_info") else super().execute(sql, *args)
+
+        transcribe._connect().close()
+        connect = sqlite3.connect
+        with mock.patch.object(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=LateReader, **kwargs)):
+            transcribe._connect().close()
 
 
 if __name__ == "__main__":

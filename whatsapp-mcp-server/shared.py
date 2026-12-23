@@ -49,6 +49,7 @@ def plain_tool(mcp):
     def tool(function):
         @functools.wraps(function)
         def explained(*args, **kwargs):
+            time.tzset()  # the laptop may have moved to another time zone since the server started
             try:
                 result = function(*args, **kwargs)
                 return [compact(item) for item in result] if isinstance(result, list) else compact(result)
@@ -77,9 +78,16 @@ def require_token(app, token):
 
 
 def serve(mcp):
+    import anyio.to_thread
     import uvicorn
 
     class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            # Every call holds a thread, also while it waits for a transcription. By default the 41st
+            # call would wait for one of the others.
+            anyio.to_thread.current_default_thread_limiter().total_tokens = 500
+            await super().startup(sockets)
+
         def handle_exit(self, sig, frame):
             # A tool runs in a thread, which nothing can interrupt, and a transcription takes minutes.
             # Finished transcripts are already saved.
@@ -93,5 +101,4 @@ def serve(mcp):
         sys.exit("Set WHATSAPP_MCP_TOKEN to a long random text. Every client has to send it.")
     # Stateless, so that open chats go on after a restart. The SDK refuses foreign Host and Origin headers.
     app = mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
-    Server(uvicorn.Config(require_token(app, token), host="127.0.0.1", port=port, log_level="warning",
-                          timeout_graceful_shutdown=3)).run()
+    Server(uvicorn.Config(require_token(app, token), host="127.0.0.1", port=port, log_level="warning")).run()

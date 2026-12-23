@@ -178,11 +178,14 @@ Over stdio every client starts its own copy of the Python server. If you keep ma
 WHATSAPP_MCP_TOKEN="a long random text" uv --directory whatsapp-mcp-server run main.py --http
 ```
 
-It listens on `http://127.0.0.1:18083/mcp` (`WHATSAPP_MCP_PORT` changes the port) and only on this computer. It refuses anyone who does not send the header `Authorization: Bearer <token>`, because its tools can send messages. In Claude Code:
+It listens on `http://127.0.0.1:18083/mcp` (`WHATSAPP_MCP_PORT` changes the port) and only on this computer. It refuses anyone who does not send the header `Authorization: Bearer <token>`, because its tools can send messages. In Claude Code, first remove the entry you may already have:
 
 ```bash
+claude mcp remove --scope user whatsapp
 claude mcp add --scope user --transport http whatsapp http://127.0.0.1:18083/mcp --header "Authorization: Bearer <token>"
 ```
+
+The transcription settings (`WHATSAPP_ASR_BACKEND` and so on) now belong where you start the server, not in a client's configuration. To keep it running with systemd, use a user service with `Restart=always`, `KillMode=mixed` and the token in an `EnvironmentFile`.
 
 Open sessions carry on after the server restarts. A transcription that was running stops, and asking again picks up where it ended.
 

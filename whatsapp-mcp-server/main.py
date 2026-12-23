@@ -22,7 +22,8 @@ from transcribe import (
 )
 from read_chat import read_chat as whatsapp_read_chat
 
-mcp = MCPServer("whatsapp", middleware=[shared.keep_alive])
+# The tools never change, so clients get no channel for news about them.
+mcp = MCPServer("whatsapp", middleware=[shared.keep_alive], subscriptions=False, log_level="WARNING")
 tool = shared.plain_tool(mcp)
 
 @tool
