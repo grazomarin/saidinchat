@@ -9,9 +9,14 @@ trap 'mv go.mod.before go.mod; mv go.sum.before go.sum; echo "Update failed; go.
 go get go.mau.fi/whatsmeow@latest
 go mod tidy
 go test ./...
+program="whatsapp-bridge$(go env GOEXE)"
 go build -o whatsapp-bridge.new .
-mv whatsapp-bridge.new whatsapp-bridge
+mv whatsapp-bridge.new "$program"
 trap - ERR
 rm go.mod.before go.sum.before
-systemctl --user restart whatsapp-bridge.service
-echo "Bridge rebuilt and restarted. Commit go.mod and go.sum."
+if systemctl --user cat whatsapp-bridge.service >/dev/null 2>&1; then
+  systemctl --user restart whatsapp-bridge.service
+  echo "Bridge rebuilt and restarted. go.mod and go.sum changed."
+else
+  echo "Bridge rebuilt; go.mod and go.sum changed. Stop the running bridge (Ctrl+C) and start it again."
+fi

@@ -2,24 +2,35 @@ package main
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -28,6 +39,38 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
+
+// The bridge itself, for tests that start it as a program of its own.
+func TestMain(m *testing.M) {
+	if os.Getenv("BRIDGE_TEST_RUN") != "" {
+		main()
+		os.Exit(0)
+	}
+	// The settings of whoever runs the tests. With WHATSAPP_STORE among them, the
+	// tests would log out the real account and write into its messages.
+	for _, setting := range os.Environ() {
+		if name, _, _ := strings.Cut(setting, "="); strings.HasPrefix(name, "WHATSAPP_") {
+			os.Unsetenv(name)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+func TestTheTestsIgnoreTheOwnersSettings(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := t.TempDir()
+	cmd := exec.Command(program, "-test.run=^(TestStoreMessageKeepsTranscription|TestLogoutForgetsTheSession)$")
+	cmd.Env = append(os.Environ(), "WHATSAPP_STORE="+real, "WHATSAPP_READ_ONLY=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("the tests fail with these settings: %v\n%s", err, out)
+	}
+	if left, err := os.ReadDir(real); err != nil || len(left) != 0 {
+		t.Errorf("the tests wrote to the real store: %v, %v", left, err)
+	}
+}
 
 // messages.transcription is added and written by the MCP server
 // (transcribe.py), not by the bridge.
@@ -262,16 +305,44 @@ func TestFatalExit(t *testing.T) {
 	}{
 		{"rejected as outdated", &events.ClientOutdated{}, exitOutdated},
 		{"logged out", &events.LoggedOut{}, exitNeedsLink},
+		{"replaced by a second copy", &events.StreamReplaced{}, 1},
+		{"unknown refusal", &events.ConnectFailure{Reason: 400}, 1},
+		{"banned for a while", &events.TemporaryBan{Code: 101, Expire: time.Hour}, 1},
+		{"login token not renewed", &events.CATRefreshError{Error: errors.New("test")}, 1},
 		{"ordinary event", &events.Connected{}, 0},
+		{"connection lost, whatsmeow reconnects", &events.Disconnected{}, 0},
 	}
 	for _, c := range cases {
-		code, reason := fatalExit(c.evt)
+		code, reason, _ := fatalExit(c.evt)
 		if code != c.code {
 			t.Errorf("%s: code = %d, want %d", c.name, code, c.code)
 		}
 		if (code != 0) != (reason != "") {
 			t.Errorf("%s: reason %q does not match code %d", c.name, reason, code)
 		}
+	}
+}
+
+// A service manager restarts the bridge at once, which must not become a stream
+// of refused logins.
+func TestFatalExitWaitsBeforeARestart(t *testing.T) {
+	for _, c := range []struct {
+		evt  interface{}
+		wait time.Duration
+	}{
+		{&events.LoggedOut{}, 0},
+		{&events.StreamReplaced{}, 0},
+		{&events.ConnectFailure{Reason: 400}, time.Minute},
+		{&events.TemporaryBan{Code: 101, Expire: 3 * time.Hour}, 3 * time.Hour},
+		{&events.TemporaryBan{Code: 101}, time.Hour},
+	} {
+		if _, _, wait := fatalExit(c.evt); wait != c.wait {
+			t.Errorf("%T: waits %v, want %v", c.evt, wait, c.wait)
+		}
+	}
+	until := time.Now().Add(3 * time.Hour).Format("2006-01-02 15:04")
+	if _, reason, _ := fatalExit(&events.TemporaryBan{Code: 101, Expire: 3 * time.Hour}); !strings.Contains(reason, until) {
+		t.Errorf("reason %q does not say until when (%s)", reason, until)
 	}
 }
 
@@ -305,12 +376,13 @@ func TestStatusHandler(t *testing.T) {
 // A web page can reach a loopback port: browsers send cross-site POSTs without
 // asking first, and a hostile domain can resolve to 127.0.0.1.
 func TestRESTHandlerRefusesBrowsersAndForeignHosts(t *testing.T) {
-	handler := restHandler(newTestClient(t), newTestStore(t))
+	handler := restHandler(newTestClient(t), newTestStore(t), testToken)
 	send := `{"recipient":"15550100","message":"hi"}`
 
 	serve := func(method, path, body, host string, header map[string]string) int {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Host = host
+		r.Header.Set("Authorization", "Bearer "+testToken)
 		for k, v := range header {
 			r.Header.Set(k, v)
 		}
@@ -344,10 +416,13 @@ func TestRESTHandlerRefusesBrowsersAndForeignHosts(t *testing.T) {
 	}
 }
 
+const testToken = "test-token"
+
 func postTo(t *testing.T, handler http.Handler, path, body string) (int, string) {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	r.Host = "127.0.0.1:8090"
+	r.Header.Set("Authorization", "Bearer "+testToken)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
 	return w.Code, w.Body.String()
@@ -360,7 +435,7 @@ func TestReadOnlyRefusesToSend(t *testing.T) {
 		"": http.StatusInternalServerError, "0": http.StatusInternalServerError, "False": http.StatusInternalServerError,
 	} {
 		t.Setenv("WHATSAPP_READ_ONLY", setting)
-		code, body := postTo(t, restHandler(newTestClient(t), newTestStore(t)), "/api/send", send)
+		code, body := postTo(t, restHandler(newTestClient(t), newTestStore(t), testToken), "/api/send", send)
 		if code != want {
 			t.Errorf("WHATSAPP_READ_ONLY=%q: %d %s, want %d", setting, code, body, want)
 		}
@@ -967,7 +1042,7 @@ func TestLogsHoldNoMessageText(t *testing.T) {
 			}}},
 		}},
 	}}, logger)
-	postTo(t, restHandler(client, store), "/api/send", `{"recipient":"15550100","message":"secret reply"}`)
+	postTo(t, restHandler(client, store, testToken), "/api/send", `{"recipient":"15550100","message":"secret reply"}`)
 
 	os.Stdout = stdout
 	var stored int
@@ -1066,5 +1141,1073 @@ func TestGetChatNameIgnoresSender(t *testing.T) {
 	}
 	if got := GetChatName(client, store, old, old.String(), nil, "", waLog.Noop); got != old.User {
 		t.Errorf("chat named after me kept %q, want %q", got, old.User)
+	}
+}
+
+var (
+	testGroup = types.NewJID("120363000000000001", types.GroupServer)
+	memberA   = types.NewJID("100000000000002", types.HiddenUserServer)
+	memberB   = types.NewJID("100000000000003", types.HiddenUserServer)
+	memberBPN = types.NewJID("15550003", types.DefaultUserServer)
+)
+
+func text(s string) *waProto.Message { return &waProto.Message{Conversation: proto.String(s)} }
+
+func wrapped(m *waProto.Message) *waProto.FutureProofMessage {
+	return &waProto.FutureProofMessage{Message: m}
+}
+
+func editOf(id string, m *waProto.Message) *waProto.Message {
+	return &waProto.Message{EditedMessage: wrapped(&waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{
+		Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: &waCommon.MessageKey{ID: proto.String(id)}, EditedMessage: m}})}
+}
+
+func revokeOf(id string, author types.JID) *waProto.Message {
+	return &waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{Type: waProto.ProtocolMessage_REVOKE.Enum(),
+		Key: &waCommon.MessageKey{ID: proto.String(id), Participant: proto.String(author.String())}}}
+}
+
+// liveEvent is a message as whatsmeow hands it over when it arrives.
+func liveEvent(id string, chat, sender types.JID, m *waProto.Message) *events.Message {
+	evt := &events.Message{RawMessage: m, Info: types.MessageInfo{ID: id, Timestamp: sentAt,
+		MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: chat.Server == types.GroupServer}}}
+	return evt.UnwrapRaw()
+}
+
+// historyItem is a message as the phone sends it in a history sync. Phones put
+// the author of a group message in either of two places; author is the outer one.
+func historyItem(id string, author types.JID, m *waProto.Message) *waHistorySync.HistorySyncMsg {
+	item := &waWeb.WebMessageInfo{
+		Key:              &waCommon.MessageKey{ID: proto.String(id), FromMe: proto.Bool(false)},
+		Message:          m,
+		MessageTimestamp: proto.Uint64(uint64(sentAt.Unix())),
+	}
+	if !author.IsEmpty() {
+		item.Participant = proto.String(author.String())
+	}
+	return &waHistorySync.HistorySyncMsg{Message: item}
+}
+
+func syncHistory(client *whatsmeow.Client, store *MessageStore, chat types.JID, items ...*waHistorySync.HistorySyncMsg) {
+	handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType:      waHistorySync.HistorySync_RECENT.Enum(),
+		Progress:      proto.Uint32(40),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(chat.String()), Messages: items}},
+	}}, waLog.Noop)
+}
+
+// storedMessage is "sender|content|media type|status", or "" when there is no such row.
+func storedMessage(t *testing.T, store *MessageStore, id string) string {
+	t.Helper()
+	var row string
+	err := store.db.QueryRow(`SELECT sender || '|' || content || '|' || media_type || '|' || COALESCE(status, '')
+		FROM messages WHERE id = ?`, id).Scan(&row)
+	if err != nil && err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func wantStored(t *testing.T, store *MessageStore, id, want string) {
+	t.Helper()
+	if got := storedMessage(t, store, id); got != want {
+		t.Errorf("%s is stored as %q, want %q", id, got, want)
+	}
+}
+
+func captureStdout(t *testing.T, do func()) string {
+	t.Helper()
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	stdout := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = stdout }()
+	do()
+	said, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(said)
+}
+
+func TestHistoryIsReadLikeLiveMessages(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	syncHistory(client, store, sentChat,
+		historyItem("PLAIN", types.EmptyJID, text("plain")),
+		historyItem("DISAPPEARING", types.EmptyJID, &waProto.Message{EphemeralMessage: wrapped(text("in a disappearing chat"))}),
+		historyItem("EDIT", types.EmptyJID, editOf("ORIGINAL", text("edited text"))),
+		historyItem("BAREEDIT", types.EmptyJID, editOf("OTHER", text("edited too")).EditedMessage.Message),
+		historyItem("SYSTEM", types.EmptyJID, nil),
+	)
+	author := memberA
+	author.Device = 7
+	inKey := historyItem("INKEY", types.EmptyJID, text("author in the key"))
+	inKey.Message.Key.Participant = proto.String(author.String())
+	syncHistory(client, store, testGroup, historyItem("OUTER", author, text("author outside the key")), inKey,
+		historyItem("NOBODY", types.EmptyJID, text("no author at all")))
+
+	wantStored(t, store, "PLAIN", sentChat.User+"|plain||")
+	wantStored(t, store, "DISAPPEARING", sentChat.User+"|in a disappearing chat||")
+	wantStored(t, store, "ORIGINAL", sentChat.User+"|edited text||edited")
+	wantStored(t, store, "OTHER", sentChat.User+"|edited too||edited")
+	wantStored(t, store, "SYSTEM", "")
+	wantStored(t, store, "OUTER", memberA.User+"|author outside the key||")
+	wantStored(t, store, "INKEY", memberA.User+"|author in the key||")
+	wantStored(t, store, "NOBODY", testGroup.User+"|no author at all||")
+
+	// Rows without an author, as older versions left many, are repaired later.
+	syncHistory(client, store, testGroup, historyItem("NOBODY", memberB, text("no author at all")))
+	wantStored(t, store, "NOBODY", memberB.User+"|no author at all||")
+	syncHistory(client, store, testGroup, historyItem("NOBODY", types.EmptyJID, text("no author at all")))
+	wantStored(t, store, "NOBODY", memberB.User+"|no author at all||")
+}
+
+// WhatsApp may tell an account its LID only after the first history has arrived.
+func TestMyHistoryIsKeptBeforeMyLIDIsKnown(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	client.Store.LID = types.EmptyJID
+	mine := historyItem("MINE", types.EmptyJID, text("mine"))
+	mine.Message.Key.FromMe = proto.Bool(true)
+	syncHistory(client, store, sentChat, mine)
+	wantStored(t, store, "MINE", client.Store.ID.User+"|mine||")
+}
+
+func TestEditsAndDeletionsMarkTheStoredMessage(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	client := newTestClient(t)
+	if err := client.Store.LIDs.PutLIDMapping(context.Background(), memberB, memberBPN); err != nil {
+		t.Fatal(err)
+	}
+	original := text("meet at 5")
+	adminRevoke := func(id string, author types.JID) *events.Message {
+		evt := liveEvent("R", testGroup, memberA, revokeOf(id, author))
+		evt.Info.Edit = types.EditAttributeAdminRevoke
+		return evt
+	}
+	resync := func(store *MessageStore) {
+		syncHistory(client, store, testGroup, historyItem("M", memberB, original))
+	}
+	live := func(sender types.JID, m *waProto.Message) func(*MessageStore) {
+		return func(store *MessageStore) {
+			handleMessage(client, store, liveEvent("E", testGroup, sender, m), waLog.Noop)
+		}
+	}
+	cases := []struct {
+		name  string
+		steps []func(*MessageStore)
+		want  string
+	}{
+		{"untouched", nil, "meet at 5||"},
+		{"edit", []func(*MessageStore){live(memberB, editOf("M", text("meet at 7")))}, "meet at 7||edited"},
+		{"edit under the sender's phone number", []func(*MessageStore){live(memberBPN, editOf("M", text("meet at 7")))}, "meet at 7||edited"},
+		{"edit by someone else", []func(*MessageStore){live(memberA, editOf("M", text("meet at 7")))}, "meet at 5||"},
+		{"second edit", []func(*MessageStore){live(memberB, editOf("M", text("meet at 7"))), live(memberB, editOf("M", text("meet at 8")))}, "meet at 8||edited"},
+		{"edit, then the original again", []func(*MessageStore){live(memberB, editOf("M", text("meet at 7"))), resync}, "meet at 7||edited"},
+		{"deletion", []func(*MessageStore){live(memberB, revokeOf("M", memberB))}, "meet at 5||deleted"},
+		{"deletion by someone else", []func(*MessageStore){live(memberA, revokeOf("M", memberB))}, "meet at 5||"},
+		{"deletion by an admin", []func(*MessageStore){func(s *MessageStore) { handleMessage(client, s, adminRevoke("M", memberB), waLog.Noop) }}, "meet at 5||deleted"},
+		{"an admin deletes another message with this id", []func(*MessageStore){func(s *MessageStore) { handleMessage(client, s, adminRevoke("M", memberA), waLog.Noop) }}, "meet at 5||"},
+		{"deletion, then the original again", []func(*MessageStore){live(memberB, revokeOf("M", memberB)), resync}, "meet at 5||deleted"},
+		{"deletion, then an edit", []func(*MessageStore){live(memberB, revokeOf("M", memberB)), live(memberB, editOf("M", text("meet at 7")))}, "meet at 5||deleted"},
+		{"edit, then deletion", []func(*MessageStore){live(memberB, editOf("M", text("meet at 7"))), live(memberB, revokeOf("M", memberB))}, "meet at 7||deleted"},
+		{"reaction", []func(*MessageStore){live(memberB, &waProto.Message{ReactionMessage: &waProto.ReactionMessage{Text: proto.String("+1")}})}, "meet at 5||"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := newTestStore(t)
+			handleMessage(client, store, liveEvent("M", testGroup, memberB, original), waLog.Noop)
+			for _, step := range c.steps {
+				step(store)
+			}
+			wantStored(t, store, "M", memberB.User+"|"+c.want)
+			wantStored(t, store, "E", "") // the edit or deletion is no message of its own
+			var at time.Time
+			if err := store.db.QueryRow("SELECT timestamp FROM messages WHERE id = 'M'").Scan(&at); err != nil || !at.Equal(sentAt) {
+				t.Errorf("time = %v, %v, want %v", at, err, sentAt)
+			}
+		})
+	}
+}
+
+func TestEditKeepsMediaAndTime(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	handleMessage(client, store, liveEvent("IMG", sentChat, sentChat, &waProto.Message{ImageMessage: &waProto.ImageMessage{
+		Caption: proto.String("befor"), DirectPath: proto.String("/v/i"), MediaKey: []byte("key"), FileLength: proto.Uint64(5)}}), waLog.Noop)
+	edit := liveEvent("E", sentChat, sentChat, editOf("IMG", &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("before")}}))
+	edit.Info.Timestamp = sentAt.Add(time.Minute)
+	handleMessage(client, store, edit, waLog.Noop)
+
+	wantStored(t, store, "IMG", sentChat.User+"|before|image|edited")
+	var path string
+	var at time.Time
+	if err := store.db.QueryRow("SELECT direct_path, timestamp FROM messages WHERE id = 'IMG'").Scan(&path, &at); err != nil || path != "/v/i" || !at.Equal(sentAt) {
+		t.Errorf("after the edit: path %q, time %v, %v", path, at, err)
+	}
+
+	// The original came before this device was linked.
+	handleMessage(client, store, liveEvent("E2", sentChat, sentChat, editOf("NEVERSEEN", text("the only version here"))), waLog.Noop)
+	wantStored(t, store, "NEVERSEEN", sentChat.User+"|the only version here||edited")
+}
+
+// WhatsApp also sends edits encrypted with a key that came with the original.
+func TestEncryptedEdit(t *testing.T) {
+	key := &waCommon.MessageKey{ID: proto.String("M"), RemoteJID: proto.String(sentChat.String()), FromMe: proto.Bool(true)}
+	for name, content := range map[string]*waProto.Message{
+		"bare": text("meet at 7"),
+		"wrapped": {ProtocolMessage: &waProto.ProtocolMessage{
+			Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key, EditedMessage: text("meet at 7")}},
+	} {
+		store, client := newTestStore(t), newTestClient(t)
+		handleMessage(client, store, liveEvent("M", sentChat, sentChat, text("meet at 5")), waLog.Noop)
+		secret, iv := make([]byte, 32), make([]byte, 12)
+		if err := client.Store.MsgSecrets.PutMessageSecret(context.Background(), sentChat, sentChat, "M", secret); err != nil {
+			t.Fatal(err)
+		}
+		plain, err := proto.Marshal(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		editKey, err := hkdf.Key(sha256.New, secret, nil, "M"+sentChat.String()+sentChat.String()+"Message Edit", 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, _ := aes.NewCipher(editKey)
+		gcm, _ := cipher.NewGCM(block)
+		handleMessage(client, store, liveEvent("E", sentChat, sentChat, &waProto.Message{SecretEncryptedMessage: &waProto.SecretEncryptedMessage{
+			TargetMessageKey: key, SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(),
+			EncIV: iv, EncPayload: gcm.Seal(nil, iv, plain, nil)}}), waLog.Noop)
+		if got, want := storedMessage(t, store, "M"), sentChat.User+"|meet at 7||edited"; got != want {
+			t.Errorf("%s: stored as %q, want %q", name, got, want)
+		}
+	}
+}
+
+// Whoever sends a message chooses its id.
+func TestAnotherSenderCannotReplaceAMessage(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	mine := liveEvent("MINE", testGroup, sentByMe, text("I never agreed to that"))
+	mine.Info.IsFromMe = true
+	handleMessage(client, store, mine, waLog.Noop)
+	handleMessage(client, store, liveEvent("THEIRS", testGroup, memberA, text("I will pay you on Friday")), waLog.Noop)
+	for _, id := range []string{"MINE", "THEIRS"} {
+		handleMessage(client, store, liveEvent(id, testGroup, memberB, text("hi")), waLog.Noop)
+		handleMessage(client, store, liveEvent("E", testGroup, memberB, editOf(id, text("hi"))), waLog.Noop)
+		syncHistory(client, store, testGroup, historyItem(id, memberB, text("hi")))
+	}
+	wantStored(t, store, "MINE", sentByMe.User+"|I never agreed to that||")
+	wantStored(t, store, "THEIRS", memberA.User+"|I will pay you on Friday||")
+
+	// The same person again, under the other id: the newer media address is taken.
+	if err := client.Store.LIDs.PutLIDMapping(context.Background(), memberB, memberBPN); err != nil {
+		t.Fatal(err)
+	}
+	photo := func(path string) *waProto.Message {
+		return &waProto.Message{ImageMessage: &waProto.ImageMessage{DirectPath: proto.String(path)}}
+	}
+	handleMessage(client, store, liveEvent("PHOTO", testGroup, memberBPN, photo("/v/old")), waLog.Noop)
+	syncHistory(client, store, testGroup, historyItem("PHOTO", memberB, photo("/v/new")))
+	var path string
+	if err := store.db.QueryRow("SELECT direct_path FROM messages WHERE id = 'PHOTO'").Scan(&path); err != nil || path != "/v/new" {
+		t.Errorf("direct path = %q, %v, want the newer /v/new", path, err)
+	}
+}
+
+// A second copy of a message by the same person, whose id the bridge cannot
+// always tell: the older copy is refreshed instead of refused.
+func TestTheSamePersonUnderAnotherID(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	photo := func(path, key string) *waProto.Message {
+		return &waProto.Message{ImageMessage: &waProto.ImageMessage{DirectPath: proto.String(path), MediaKey: []byte(key), FileSHA256: []byte("sum")}}
+	}
+	wantPath := func(id, want string) {
+		t.Helper()
+		var path string
+		if err := store.db.QueryRow("SELECT direct_path FROM messages WHERE id = ?", id).Scan(&path); err != nil || path != want {
+			t.Errorf("%s: direct path = %q, %v, want %q", id, path, err, want)
+		}
+	}
+
+	// My other id is not known to be mine.
+	mine := liveEvent("MINE", testGroup, sentByMe, photo("/v/old", "key"))
+	mine.Info.IsFromMe = true
+	handleMessage(client, store, mine, waLog.Noop)
+	again := historyItem("MINE", types.EmptyJID, photo("/v/new", "key"))
+	again.Message.Key.FromMe = proto.Bool(true)
+	syncHistory(client, store, testGroup, again)
+	wantPath("MINE", "/v/new")
+	edit := historyItem("E", types.EmptyJID, editOf("MINE", photo("", "key")))
+	edit.Message.Message.EditedMessage.Message.ProtocolMessage.EditedMessage.ImageMessage.Caption = proto.String("my caption")
+	edit.Message.Key.FromMe = proto.Bool(true)
+	syncHistory(client, store, testGroup, edit)
+	wantStored(t, store, "MINE", sentByMe.User+"|my caption|image|edited")
+
+	// Nobody has said yet that these two ids are one person, but it is the same file.
+	handleMessage(client, store, liveEvent("FILE", testGroup, memberB, photo("/v/old", "key")), waLog.Noop)
+	syncHistory(client, store, testGroup, historyItem("FILE", memberBPN, photo("/v/new", "key")))
+	wantPath("FILE", "/v/new")
+	wantStored(t, store, "FILE", memberB.User+"||image|")
+	handleMessage(client, store, liveEvent("FILE", testGroup, memberA, photo("/v/other", "other")), waLog.Noop)
+	wantPath("FILE", "/v/new")
+}
+
+// Older versions also wrote the server or the device into the sender column.
+func TestOlderSendersAreShortened(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	for id, sender := range map[string]string{"SERVER": memberA.String(), "DEVICE": memberA.User + ":12", "BOTH": memberA.User + ":12@lid"} {
+		handleMessage(client, store, liveEvent(id, testGroup, memberA, text("old")), waLog.Noop)
+		if _, err := store.db.Exec("UPDATE messages SET sender = ? WHERE id = ?", sender, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Close()
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, id := range []string{"SERVER", "DEVICE", "BOTH"} {
+		wantStored(t, store, id, memberA.User+"|old||")
+	}
+}
+
+// Rows that older versions left without an author, under the group's own id.
+func TestEditsAndDeletionsOfMessagesWithoutAnAuthor(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	photo := func(caption, path string) *waProto.Message {
+		return &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String(caption), DirectPath: proto.String(path)}}
+	}
+	syncHistory(client, store, testGroup, historyItem("EDITED", types.EmptyJID, photo("befor", "/v/good")),
+		historyItem("DELETED", types.EmptyJID, text("gone")))
+	handleMessage(client, store, liveEvent("E", testGroup, memberA, editOf("EDITED", photo("before", ""))), waLog.Noop)
+	handleMessage(client, store, liveEvent("R", testGroup, memberA, revokeOf("DELETED", memberA)), waLog.Noop)
+
+	wantStored(t, store, "EDITED", memberA.User+"|before|image|edited")
+	wantStored(t, store, "DELETED", memberA.User+"|gone||deleted")
+	var path string
+	if err := store.db.QueryRow("SELECT direct_path FROM messages WHERE id = 'EDITED'").Scan(&path); err != nil || path != "/v/good" {
+		t.Errorf("after the edit the direct path is %q, %v", path, err)
+	}
+}
+
+func TestMessagesWithoutTextLeaveAPlaceholder(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	poll := &waProto.PollCreationMessage{Name: proto.String("Lunch?")}
+	cases := map[string]struct {
+		msg  *waProto.Message
+		want string
+	}{
+		"LOCATION": {&waProto.Message{LocationMessage: &waProto.LocationMessage{Name: proto.String("Cafe"), Address: proto.String("1 Test Street")}}, "[location: Cafe]|"},
+		"ADDRESS":  {&waProto.Message{LocationMessage: &waProto.LocationMessage{Address: proto.String("1 Test Street")}}, "[location: 1 Test Street]|"},
+		"PIN":      {&waProto.Message{LocationMessage: &waProto.LocationMessage{DegreesLatitude: proto.Float64(40.4), DegreesLongitude: proto.Float64(-49.123456)}}, "[location: 40.40000, -49.12346]|"},
+		"LIVE":     {&waProto.Message{LiveLocationMessage: &waProto.LiveLocationMessage{Caption: proto.String("on my way")}}, "[live location: on my way]|"},
+		"LIVEBARE": {&waProto.Message{LiveLocationMessage: &waProto.LiveLocationMessage{}}, "[live location]|"},
+		"CONTACT":  {&waProto.Message{ContactMessage: &waProto.ContactMessage{DisplayName: proto.String("Test Plumber"), Vcard: proto.String("BEGIN:VCARD")}}, "[contact: Test Plumber]|"},
+		"CONTACTS": {&waProto.Message{ContactsArrayMessage: &waProto.ContactsArrayMessage{Contacts: []*waProto.ContactMessage{{DisplayName: proto.String("Test A")}, {DisplayName: proto.String("Test B")}}}}, "[contacts: Test A, Test B]|"},
+		"POLL1":    {&waProto.Message{PollCreationMessage: poll}, "[poll: Lunch?]|"},
+		"POLL2":    {&waProto.Message{PollCreationMessageV2: poll}, "[poll: Lunch?]|"},
+		"POLL3":    {&waProto.Message{PollCreationMessageV3: poll}, "[poll: Lunch?]|"},
+		"POLL4":    {&waProto.Message{PollCreationMessageV4: wrapped(&waProto.Message{PollCreationMessage: poll})}, "[poll: Lunch?]|"},
+		"POLL5":    {&waProto.Message{PollCreationMessageV5: poll}, "[poll: Lunch?]|"},
+		"POLL6":    {&waProto.Message{PollCreationMessageV6: poll}, "[poll: Lunch?]|"},
+		"EVENT":    {&waProto.Message{EventMessage: &waProto.EventMessage{Name: proto.String("Party")}}, "[event: Party]|"},
+		"INVITE":   {&waProto.Message{GroupInviteMessage: &waProto.GroupInviteMessage{GroupName: proto.String("Test Group")}}, "[group invite: Test Group]|"},
+		"BUTTONS":  {&waProto.Message{ButtonsMessage: &waProto.ButtonsMessage{ContentText: proto.String("Your code is 000")}}, "[message with buttons: Your code is 000]|"},
+		"TEMPLATE": {&waProto.Message{TemplateMessage: &waProto.TemplateMessage{HydratedTemplate: &waProto.TemplateMessage_HydratedFourRowTemplate{HydratedContentText: proto.String("Your order shipped")}}}, "[message with buttons: Your order shipped]|"},
+		"TEMPLFMT": {&waProto.Message{TemplateMessage: &waProto.TemplateMessage{Format: &waProto.TemplateMessage_HydratedFourRowTemplate_{HydratedFourRowTemplate: &waProto.TemplateMessage_HydratedFourRowTemplate{HydratedContentText: proto.String("Your order shipped")}}}}, "[message with buttons: Your order shipped]|"},
+		"INTERACT": {&waProto.Message{InteractiveMessage: &waProto.InteractiveMessage{Body: &waProto.InteractiveMessage_Body{Text: proto.String("Your booking")}}}, "[message with buttons: Your booking]|"},
+		"TEMPLINT": {&waProto.Message{TemplateMessage: &waProto.TemplateMessage{Format: &waProto.TemplateMessage_InteractiveMessageTemplate{InteractiveMessageTemplate: &waProto.InteractiveMessage{Body: &waProto.InteractiveMessage_Body{Text: proto.String("Your booking")}}}}}, "[message with buttons: Your booking]|"},
+		"LIST":     {&waProto.Message{ListMessage: &waProto.ListMessage{Title: proto.String("Menu"), Description: proto.String("Pick one")}}, "[message with buttons: Pick one]|"},
+		"PRODUCT":  {&waProto.Message{ProductMessage: &waProto.ProductMessage{Product: &waProto.ProductMessage_ProductSnapshot{Title: proto.String("Blue mug")}}}, "[product: Blue mug]|"},
+		"ORDER":    {&waProto.Message{OrderMessage: &waProto.OrderMessage{OrderTitle: proto.String("Two mugs")}}, "[order: Two mugs]|"},
+		"INVOICE":  {&waProto.Message{InvoiceMessage: &waProto.InvoiceMessage{Note: proto.String("For the mugs")}}, "[invoice: For the mugs]|"},
+		"REQUEST":  {&waProto.Message{RequestPaymentMessage: &waProto.RequestPaymentMessage{NoteMessage: text("Lunch")}}, "[payment request: Lunch]|"},
+		"PAYMENT":  {&waProto.Message{SendPaymentMessage: &waProto.SendPaymentMessage{NoteMessage: text("Lunch")}}, "[payment: Lunch]|"},
+		"STICKERS": {&waProto.Message{StickerPackMessage: &waE2E.StickerPackMessage{Name: proto.String("Cats")}}, "[sticker pack: Cats]|"},
+		"CALL":     {&waProto.Message{CallLogMesssage: &waProto.CallLogMessage{}}, "[call]|"},
+		"PLANNED":  {&waProto.Message{ScheduledCallCreationMessage: &waProto.ScheduledCallCreationMessage{Title: proto.String("Standup")}}, "[planned call: Standup]|"},
+		"BUSINESS": {&waProto.Message{HighlyStructuredMessage: &waProto.HighlyStructuredMessage{}}, "[business message]|"},
+		"AIANSWER": {&waProto.Message{RichResponseMessage: &waE2E.AIRichResponseMessage{}}, "[AI answer]|"},
+		"TAPPED":   {&waProto.Message{ButtonsResponseMessage: &waProto.ButtonsResponseMessage{Response: &waProto.ButtonsResponseMessage_SelectedDisplayText{SelectedDisplayText: "Yes"}}}, "[chose: Yes]|"},
+		"TAPTEMPL": {&waProto.Message{TemplateButtonReplyMessage: &waProto.TemplateButtonReplyMessage{SelectedDisplayText: proto.String("Yes")}}, "[chose: Yes]|"},
+		"PICKED":   {&waProto.Message{ListResponseMessage: &waProto.ListResponseMessage{Title: proto.String("Tuesday")}}, "[chose: Tuesday]|"},
+		"ANSWERED": {&waProto.Message{InteractiveResponseMessage: &waProto.InteractiveResponseMessage{Body: &waProto.InteractiveResponseMessage_Body{Text: proto.String("Booked")}}}, "[chose: Booked]|"},
+		"ROUND":    {&waProto.Message{PtvMessage: &waProto.VideoMessage{DirectPath: proto.String("/v/x"), FileLength: proto.Uint64(9)}}, "|video"},
+	}
+	for id, c := range cases {
+		handleMessage(client, store, liveEvent(id, sentChat, sentChat, c.msg), waLog.Noop)
+		wantStored(t, store, id, sentChat.User+"|"+c.want+"|")
+	}
+	handleMessage(client, store, liveEvent("REACTION", sentChat, sentChat, &waProto.Message{ReactionMessage: &waProto.ReactionMessage{Text: proto.String("+1")}}), waLog.Noop)
+	wantStored(t, store, "REACTION", "")
+}
+
+func TestGroupNamesFollowTheGroup(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	jid := testGroup.String()
+	if err := store.StoreChat(jid, "Group "+testGroup.User, sentAt); err != nil {
+		t.Fatal(err)
+	}
+	conversation := &waHistorySync.Conversation{ID: proto.String(jid), Name: proto.String("Test Family")}
+	if got := GetChatName(client, store, testGroup, jid, conversation, "", waLog.Noop); got != "Test Family" {
+		t.Errorf("a group stored without its name is still called %q", got)
+	}
+	if got := GetChatName(client, store, testGroup, jid, nil, "", waLog.Noop); got != "Group "+testGroup.User {
+		t.Errorf("name = %q while WhatsApp cannot be asked, want the placeholder", got)
+	}
+}
+
+// A busy group without a name would otherwise ask WhatsApp once per message.
+func TestGroupNamesAreAskedForOncePerHour(t *testing.T) {
+	store := newTestStore(t)
+	asked, answer := 0, ""
+	name := func(at time.Time) string {
+		return store.groupName(testGroup, at, func() string { asked++; return answer })
+	}
+	for minute := range 59 {
+		if got := name(sentAt.Add(time.Duration(minute) * time.Minute)); got != "" {
+			t.Errorf("name = %q, want none", got)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("asked %d times within an hour, want once", asked)
+	}
+	answer = "Test Family"
+	if got := name(sentAt.Add(61 * time.Minute)); got != "Test Family" || asked != 2 {
+		t.Errorf("an hour later: name = %q after %d questions, want the new one", got, asked)
+	}
+}
+
+func TestPrintedNamesHaveNoControlCharacters(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	const evil = "\x1b]52;c;ZXZpbA==\x07\u009b2J\r\n"
+	if _, _, err := client.Store.Contacts.PutPushName(context.Background(), sentChat, "Test"+evil+"Name"); err != nil {
+		t.Fatal(err)
+	}
+	said := captureStdout(t, func() {
+		logger := safeLogger{waLog.Stdout("Client", "INFO", false)}
+		logger.Sub("Lib").Warnf("Test node %s", "\x1b[2J\u009b2J") // as whatsmeow prints what it does not know
+		handleMessage(client, store, liveEvent("A"+evil, sentChat, sentChat, text("x")), logger)
+		handleMessage(client, store, liveEvent("B", sentChat, sentChat, text("x")), logger)
+		conversation := &waHistorySync.Conversation{Name: proto.String("Test" + evil + "Group")}
+		GetChatName(client, store, testGroup, testGroup.String(), conversation, "", logger)
+		postTo(t, restHandler(client, store, testToken), "/api/send", `{"recipient":"15550100\u001b[2J","media_path":"/tmp/\u001b[2J"}`)
+	})
+	if !strings.Contains(said, "Test") {
+		t.Fatalf("the names were not printed: %q", said)
+	}
+	for _, line := range strings.Split(said, "\n") {
+		if strings.ContainsFunc(line, unicode.IsControl) || strings.HasPrefix(line, "Name") || strings.HasPrefix(line, "Group") {
+			t.Errorf("control characters in the output: %q", line)
+		}
+	}
+}
+
+// The sender declares the size; SQLite holds no number above 2^63-1.
+func TestImpossibleSizeDoesNotLoseTheMessage(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	handleMessage(client, store, liveEvent("HUGE", sentChat, sentChat, &waProto.Message{DocumentMessage: &waProto.DocumentMessage{
+		FileName: proto.String("a.pdf"), Caption: proto.String("the caption"), FileLength: proto.Uint64(1 << 63)}}), waLog.Noop)
+	wantStored(t, store, "HUGE", sentChat.User+"|the caption|document|")
+}
+
+func TestCutOffOggDoesNotCrash(t *testing.T) {
+	page := func(sequence byte, granule uint16, payload []byte) []byte {
+		header := make([]byte, 27)
+		copy(header, "OggS")
+		binary.LittleEndian.PutUint16(header[6:], granule)
+		header[18], header[26] = sequence, 1
+		return append(append(header, byte(len(payload))), payload...)
+	}
+	head := append([]byte("OpusHead\x01\x01\x38\x01\x80\xbb\x00\x00\x00\x00\x00"), make([]byte, 5)...)
+	file := append(page(0, 0, head), page(1, 48000, make([]byte, 200))...)
+	for length := 4; length <= len(file); length++ {
+		if _, _, err := analyzeOggOpus(file[:length:length]); err != nil {
+			t.Errorf("cut to %d bytes: %v", length, err)
+		}
+	}
+}
+
+func TestHistorySyncReportsProgress(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	said := captureStdout(t, func() {
+		syncHistory(client, store, sentChat, historyItem("H1", types.EmptyJID, text("a")), historyItem("H2", types.EmptyJID, text("b")),
+			historyItem("H3", types.EmptyJID, &waProto.Message{ReactionMessage: &waProto.ReactionMessage{Text: proto.String("+1")}}))
+	})
+	if want := "History sync: 2 messages stored, 40% done"; !strings.Contains(said, want) {
+		t.Errorf("no line %q in %q", want, said)
+	}
+}
+
+func TestAPINeedsTheToken(t *testing.T) {
+	client, store := newTestClient(t), newTestStore(t)
+	token, err := apiToken()
+	if err != nil || len(token) != 64 {
+		t.Fatalf("apiToken = %d characters, %v, want 64", len(token), err)
+	}
+	path := filepath.Join("store", "api-token")
+	kept, err := os.ReadFile(path)
+	if err != nil || string(kept) != token {
+		t.Errorf("the file holds %q, %v, want the token", kept, err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := apiToken(); err != nil || again != token {
+		t.Errorf("the token changed on the next start: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("mode of %s: %v, %v, want 600", path, info.Mode(), err)
+	}
+
+	handler := restHandler(client, store, token)
+	for _, endpoint := range []string{"/api/status", "/api/send", "/api/download", "/api/media-retry", "/api/resync-history", "/"} {
+		for _, header := range []string{"", "Bearer", "Bearer ", token, "Bearer " + token[:63], "Bearer " + token + "0", "Basic " + token} {
+			r := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader("{}"))
+			r.Host = "127.0.0.1:8090"
+			if header != "" {
+				r.Header.Set("Authorization", header)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "api-token") {
+				t.Errorf("%s with Authorization %q: %d %q, want 401 naming the file", endpoint, header, w.Code, w.Body)
+			}
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	r.Host = "127.0.0.1:8090"
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	if handler.ServeHTTP(w, r); w.Code != http.StatusOK {
+		t.Errorf("with the token: %d, want 200", w.Code)
+	}
+
+	big := `{"recipient":"15550100","message":"` + strings.Repeat("a", 1<<20) + `"}`
+	if code, _ := postTo(t, restHandler(client, store, testToken), "/api/send", big); code != http.StatusBadRequest {
+		t.Errorf("a body over 1 MB: %d, want 400", code)
+	}
+}
+
+func TestFilesOfTheStoreCannotBeSent(t *testing.T) {
+	newTestStore(t)
+	outside := t.TempDir()
+	secret := filepath.Join("store", "whatsapp.db")
+	photo := filepath.Join("store", "15550001@s.whatsapp.net", "photo.jpg")
+	other := filepath.Join(outside, "notes.txt")
+	if err := os.MkdirAll(filepath.Dir(photo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{secret, photo, other} {
+		if err := os.WriteFile(path, []byte("synthetic"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	absolute := func(path string) string {
+		path, err := filepath.Abs(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	refused := []string{secret, absolute(secret), absolute(filepath.Dir(photo)) + "/../whatsapp.db", filepath.Join("store", "messages.db")}
+	allowed := []string{photo, absolute(photo), other}
+	link := filepath.Join(outside, "link.jpg")
+	if os.Symlink(absolute(secret), link) == nil {
+		refused = append(refused, link)
+	}
+	folder := filepath.Join(outside, "folder")
+	if os.Symlink(absolute("store"), folder) == nil {
+		refused = append(refused, filepath.Join(folder, "whatsapp.db"))
+		allowed = append(allowed, filepath.Join(folder, "15550001@s.whatsapp.net", "photo.jpg"))
+	}
+	twin := filepath.Join(outside, "twin.jpg")
+	if os.Link(secret, twin) == nil {
+		refused = append(refused, twin)
+	}
+	for _, path := range refused {
+		if data, err := readFileToSend(path); err == nil || len(data) > 0 {
+			t.Errorf("%s would be sent", path)
+		}
+	}
+	for _, path := range allowed {
+		if data, err := readFileToSend(path); err != nil || string(data) != "synthetic" {
+			t.Errorf("%s: %q, %v, want its content", path, data, err)
+		}
+	}
+	if _, err := readFileToSend(filepath.Join(outside, "missing")); err == nil {
+		t.Error("a missing file was read")
+	}
+}
+
+func TestDocumentsKeepNameAndType(t *testing.T) {
+	for path, want := range map[string][2]string{
+		"/tmp/test/offer.pdf":               {"offer.pdf", "application/pdf"},
+		`C:\Users\test\Documents\offer.PDF`: {"offer.PDF", "application/pdf"},
+		"report.unknown-kind":               {"report.unknown-kind", "application/octet-stream"},
+		"/tmp/README":                       {"README", "application/octet-stream"},
+	} {
+		doc := documentToSend(path, "caption", whatsmeow.UploadResponse{FileLength: 5})
+		if doc.GetFileName() != want[0] || doc.GetTitle() != want[0] || doc.GetMimetype() != want[1] || doc.GetCaption() != "caption" || doc.GetFileLength() != 5 {
+			t.Errorf("%s is sent as %v, want name and title %q, type %q", path, doc, want[0], want[1])
+		}
+	}
+}
+
+func TestDownloadsStopAtTheByteLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush() // no Content-Length
+		}
+		w.Write(make([]byte, 5000))
+	}))
+	defer server.Close()
+	client := mediaHTTPClient(http.DefaultTransport)
+	fetch := func(ctx context.Context, path string) (int, error) {
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		return len(data), err
+	}
+	for _, path := range []string{"/", "/chunked"} {
+		var tooLarge *http.MaxBytesError
+		if n, err := fetch(withByteLimit(context.Background(), 1000), path); n > 1000 || !errors.As(err, &tooLarge) {
+			t.Errorf("%s: read %d bytes, %v, want at most 1000 and an error", path, n, err)
+		}
+		if n, err := fetch(withByteLimit(context.Background(), 5000), path); n != 5000 || err != nil {
+			t.Errorf("%s: read %d bytes, %v, want all 5000", path, n, err)
+		}
+		if n, err := fetch(context.Background(), path); n != 5000 || err != nil {
+			t.Errorf("%s, asked for by the user: read %d bytes, %v, want all 5000", path, n, err)
+		}
+	}
+}
+
+// fakeMedia stands in for WhatsApp's media server.
+type fakeMedia struct {
+	now, most, done atomic.Int32
+	release         chan struct{}
+	limit           atomic.Int64
+	err             error
+}
+
+func (f *fakeMedia) Download(ctx context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+	f.limit.Store(byteLimit(ctx))
+	for now := f.now.Add(1); ; {
+		most := f.most.Load()
+		if now <= most || f.most.CompareAndSwap(most, now) {
+			break
+		}
+	}
+	<-f.release
+	f.now.Add(-1)
+	f.done.Add(1)
+	return []byte("synthetic"), f.err
+}
+
+func storeTestFile(t *testing.T, store *MessageStore, id string) {
+	t.Helper()
+	if err := store.StoreChat(sentChat.String(), "c", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreMessage(id, sentChat.String(), sentChat.User, "", sentAt, false, "document", id+"_a.pdf", "", "/v/p",
+		[]byte("k"), []byte("h"), []byte("e"), 9); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutomaticDownloadsAreLimited(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_MAX_MB", "7")
+	store := newTestStore(t)
+	media := &fakeMedia{release: make(chan struct{})}
+	for i := range 20 {
+		id := "M" + strconv.Itoa(i)
+		storeTestFile(t, store, id)
+		downloadAutomatically(media, store, id, sentChat.String(), waLog.Noop) // must not block
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := media.now.Load(); n != 3 {
+		t.Errorf("%d downloads run at once, want 3", n)
+	}
+	close(media.release)
+	for deadline := time.Now().Add(10 * time.Second); media.done.Load() < 20 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if done, most := media.done.Load(), media.most.Load(); done != 20 || most > 3 {
+		t.Errorf("%d of 20 files fetched, up to %d at once", done, most)
+	}
+	if got := media.limit.Load(); got != 7<<20 {
+		t.Errorf("an automatic download may take %d bytes, want 7 MB", got)
+	}
+	for len(automaticDownloads) > 0 { // the last ones are still writing
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestWhatIsDownloadedAutomatically(t *testing.T) {
+	image := func(size uint64, viewOnce bool) *waProto.Message {
+		return &waProto.Message{ImageMessage: &waProto.ImageMessage{FileLength: proto.Uint64(size), ViewOnce: proto.Bool(viewOnce)}}
+	}
+	channel := types.NewJID("120363000000000009", types.NewsletterServer)
+	for _, c := range []struct {
+		name string
+		evt  *events.Message
+		size uint64
+		want bool
+	}{
+		{"photo", liveEvent("A", sentChat, sentChat, image(9, false)), 9, true},
+		{"no file", liveEvent("A", sentChat, sentChat, text("x")), 0, false},
+		{"too large", liveEvent("A", sentChat, sentChat, image(200<<20, false)), 200 << 20, false},
+		{"view once", liveEvent("A", sentChat, sentChat, image(9, true)), 9, false},
+		{"view once, wrapped", liveEvent("A", sentChat, sentChat, &waProto.Message{ViewOnceMessageV2: wrapped(image(9, false))}), 9, false},
+		{"view-once voice note", liveEvent("A", sentChat, sentChat, &waProto.Message{AudioMessage: &waProto.AudioMessage{ViewOnce: proto.Bool(true)}}), 9, false},
+		{"channel", liveEvent("A", channel, channel, image(9, false)), 9, false},
+	} {
+		if got := wantsAutomaticDownload(c.evt, c.size); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	if wantsAutomaticDownload(liveEvent("A", sentChat, sentChat, image(9, false)), 9) {
+		t.Error("downloads although WHATSAPP_EAGER_DOWNLOAD is false")
+	}
+}
+
+// A file that exists counts as downloaded, so half of one must never be left.
+func TestOnlyWholeFilesAreKept(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.ogg")
+	diskFull := errors.New("disk full")
+	if err := saveWhole(path, io.MultiReader(strings.NewReader("half"), iotest.ErrReader(diskFull))); !errors.Is(err, diskFull) {
+		t.Errorf("err = %v, want %v", err, diskFull)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Errorf("a failed download left %v", left)
+	}
+	if err := saveWhole(path, strings.NewReader("whole")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if left, _ := os.ReadDir(dir); err != nil || string(data) != "whole" || len(left) != 1 {
+		t.Errorf("saved %q, %v, folder %v", data, err, left)
+	}
+
+	store := newTestStore(t)
+	storeTestFile(t, store, "DOC")
+	media := &fakeMedia{release: make(chan struct{})}
+	close(media.release)
+	ok, _, _, path, err := downloadMedia(context.Background(), media, store, "DOC", sentChat.String())
+	if data, _ := os.ReadFile(path); !ok || err != nil || string(data) != "synthetic" {
+		t.Errorf("downloadMedia = %v, %v, file %q", ok, err, data)
+	}
+	if got := media.limit.Load(); got != 2<<30 {
+		t.Errorf("a download the user asked for may take %d bytes, want 2 GB", got)
+	}
+}
+
+func TestGroupRenameIsStored(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := store.StoreChat(testGroup.String(), "Old Name", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	handle := eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), make(chan ending, 1))
+	handle(&events.GroupInfo{JID: testGroup, Topic: &types.GroupTopic{Topic: "x"}})
+	handle(&events.GroupInfo{JID: testGroup, Name: &types.GroupName{Name: "New Name"}})
+	if got := GetChatName(client, store, testGroup, testGroup.String(), nil, "", waLog.Noop); got != "New Name" {
+		t.Errorf("after a rename the group is called %q", got)
+	}
+}
+
+// Without this the next start finds the dead session, is logged out again and
+// never shows a QR code. whatsmeow deletes it too, but only after telling us.
+func TestLogoutForgetsTheSession(t *testing.T) {
+	ctx := context.Background()
+	store, client := newTestStore(t), newTestClient(t)
+	container, err := openSession(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	device := container.NewDevice()
+	device.ID, device.LID, device.Account = client.Store.ID, client.Store.LID, client.Store.Account
+	if err := container.PutDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	endings := make(chan ending, 1)
+	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.LoggedOut{})
+	if code := waitForEnd(waLog.Noop, nil, nil, endings, nil, nil); code != exitNeedsLink {
+		t.Errorf("exit code %d, want %d", code, exitNeedsLink)
+	}
+	if next, err := container.GetFirstDevice(ctx); err != nil || next.ID != nil {
+		t.Errorf("the next start finds session %v, %v, want none", next.ID, err)
+	}
+}
+
+func TestWaitForEnd(t *testing.T) {
+	usual := connectTimeout
+	defer func() { connectTimeout = usual }()
+	code := whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "synthetic-code"}
+	item := func(event string) whatsmeow.QRChannelItem { return whatsmeow.QRChannelItem{Event: event} }
+	soon := 30 * time.Millisecond
+	cases := []struct {
+		name      string
+		qr        []whatsmeow.QRChannelItem // nil: linked before
+		connected bool
+		ending    *ending
+		stop      bool
+		timeout   time.Duration
+		want      int
+		says      string
+	}{
+		{name: "linked, connected, Ctrl+C", connected: true, stop: true, want: 0, says: "connected!"},
+		{name: "linked, never connected", timeout: soon, want: 1, says: "did not answer"},
+		{name: "scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelSuccess}, connected: true, stop: true, want: 0, says: "connected!"},
+		{name: "scanned, never connected", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelSuccess}, timeout: soon, want: 1, says: "did not answer"},
+		{name: "nobody scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelTimeout}, want: 1, says: "Start the bridge again"},
+		{name: "phone too old, then nobody scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelScannedWithoutMultidevice, whatsmeow.QRChannelTimeout}, want: 1, says: "Update WhatsApp on your phone"},
+		{name: "pairing failed", qr: []whatsmeow.QRChannelItem{code, {Event: whatsmeow.QRChannelEventError, Error: errors.New("synthetic reason")}}, want: 1, says: "synthetic reason"},
+		{name: "passkey asked for", qr: []whatsmeow.QRChannelItem{code, item(whatsmeow.QRChannelEventPasskeyRequest)}, want: 1, says: "passkey"},
+		{name: "passkey to confirm", qr: []whatsmeow.QRChannelItem{code, item(whatsmeow.QRChannelEventPasskeyResponse)}, want: 1, says: "passkey"},
+		{name: "outdated", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelClientOutdated}, want: exitOutdated, says: "outdated"},
+		{name: "unexpected", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelErrUnexpectedEvent}, want: 1, says: "Start the bridge again"},
+		{name: "new kind of event", qr: []whatsmeow.QRChannelItem{item("brand-new")}, want: 1, says: "brand-new"},
+		{name: "codes stop without a word", qr: []whatsmeow.QRChannelItem{code}, want: 1, says: "Start the bridge again"},
+		{name: "logged out", ending: &ending{code: 3, reason: "test reason"}, want: 3, says: "test reason"},
+		{name: "refused, after a wait", ending: &ending{code: 1, reason: "test reason", wait: soon}, timeout: soon / 3, want: 1, says: "test reason"},
+		{name: "refused while pairing", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelErrUnexpectedEvent}, ending: &ending{code: 3, reason: "test reason"}, want: 3, says: "test reason"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			connectTimeout = 10 * time.Second
+			if c.timeout > 0 {
+				connectTimeout = c.timeout
+			}
+			var qr chan whatsmeow.QRChannelItem
+			if c.qr != nil {
+				qr = make(chan whatsmeow.QRChannelItem, len(c.qr))
+				for _, i := range c.qr {
+					qr <- i
+				}
+				close(qr)
+			}
+			connected, endings, stop := make(chan struct{}, 1), make(chan ending, 1), make(chan os.Signal, 1)
+			if c.connected {
+				connected <- struct{}{}
+			}
+			if c.ending != nil {
+				endings <- *c.ending
+			}
+			start, got := time.Now(), -1
+			said := captureStdout(t, func() {
+				got = waitForEnd(waLog.Stdout("Client", "INFO", false), qr, connected, endings, stop, func() {
+					os.Stdout.WriteString("connected!")
+					if c.stop {
+						stop <- os.Interrupt
+					}
+				})
+			})
+			if got != c.want || !strings.Contains(said, c.says) {
+				t.Errorf("exit code %d, want %d; said %q, want %q", got, c.want, said, c.says)
+			}
+			if c.ending != nil && time.Since(start) < c.ending.wait {
+				t.Errorf("left after %v, want to wait %v", time.Since(start), c.ending.wait)
+			}
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("took %v", took)
+			}
+		})
+	}
+}
+
+// startBridge runs the program on its own store. Its only way out is a proxy that
+// does not exist, so it cannot reach WhatsApp.
+func startBridge(t *testing.T, env ...string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
+	cmd.Dir = t.TempDir()
+	const nowhere = "http://127.0.0.1:1"
+	cmd.Env = append(os.Environ(), "BRIDGE_TEST_RUN=1", "WHATSAPP_STORE="+filepath.Join(cmd.Dir, "store"), "WHATSAPP_BRIDGE_PORT="+freePort(t),
+		"HTTPS_PROXY="+nowhere, "HTTP_PROXY="+nowhere, "NO_PROXY=", "https_proxy="+nowhere, "http_proxy="+nowhere, "no_proxy=")
+	cmd.Env = append(cmd.Env, env...)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil {
+		t.Fatalf("cannot start the bridge: %v", err)
+	}
+	return cmd.ProcessState.ExitCode(), string(out)
+}
+
+func freePort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	return port
+}
+
+func TestFailedStartsSayWhyAndDoNotLookLikeSuccess(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	_, takenPort, _ := net.SplitHostPort(taken.Addr().String())
+
+	linked := t.TempDir()
+	t.Setenv("WHATSAPP_STORE", linked)
+	container, err := openSession(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := newTestClient(t).Store
+	device := container.NewDevice()
+	device.ID, device.LID, device.Account = account.ID, account.LID, account.Account
+	if err := container.PutDevice(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	container.Close()
+	notAFolder := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notAFolder, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name string
+		env  []string
+		want int
+		says string
+	}{
+		{"port taken", []string{"WHATSAPP_BRIDGE_PORT=" + takenPort}, 1, "WHATSAPP_BRIDGE_PORT"},
+		{"port taken, linked", []string{"WHATSAPP_BRIDGE_PORT=" + takenPort, "WHATSAPP_STORE=" + linked}, 1, "WHATSAPP_BRIDGE_PORT"},
+		{"store not absolute", []string{"WHATSAPP_STORE=my-store"}, 1, "WHATSAPP_STORE"},
+		{"store not a folder", []string{"WHATSAPP_STORE=" + notAFolder}, 1, "store"},
+		{"not linked, no terminal", nil, exitNeedsLink, "scan the QR code"},
+		{"linked, no network", []string{"WHATSAPP_STORE=" + linked}, 1, "Failed to connect"},
+	} {
+		if code, out := startBridge(t, c.env...); code != c.want || !strings.Contains(out, c.says) {
+			t.Errorf("%s: exit code %d, want %d, and %q in the output:\n%s", c.name, code, c.want, c.says, out)
+		}
+	}
+}
+
+func TestUpdateScript(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs bash")
+	}
+	script, err := os.ReadFile("update.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const goStub = `case "$1" in
+env) ;;
+build) echo new > "$3" ;;
+test) exit ${TESTS:-0} ;;
+get) echo changed > go.mod ;;
+esac
+`
+	for _, c := range []struct {
+		name, systemctl, tests string
+		ok                     bool
+		says, program          string
+	}{
+		{"no systemd", "", "0", true, "start it again", "new"},
+		{"no such unit", "exit 1", "0", true, "start it again", "new"},
+		{"service", `echo "$@" >> calls`, "0", true, "restarted", "new"},
+		{"tests fail", "exit 1", "1", false, "restored", "old"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, bin := t.TempDir(), t.TempDir()
+			write := func(path, content string) {
+				if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, content := range map[string]string{"update.sh": string(script), "go.mod": "old\n", "go.sum": "old\n", "whatsapp-bridge": "old\n"} {
+				write(filepath.Join(dir, name), content)
+			}
+			write(filepath.Join(bin, "go"), "#!"+bash+"\n"+goStub)
+			for _, tool := range []string{"dirname", "cp", "mv", "rm"} { // not the real systemctl
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skip(err)
+				}
+				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.systemctl != "" {
+				write(filepath.Join(bin, "systemctl"), "#!"+bash+"\n"+c.systemctl+"\n")
+			}
+			cmd := exec.Command(bash, filepath.Join(dir, "update.sh"))
+			cmd.Env = []string{"PATH=" + bin, "TESTS=" + c.tests}
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != c.ok || !strings.Contains(string(out), c.says) {
+				t.Errorf("%v, want success %v, and %q in: %s", err, c.ok, c.says, out)
+			}
+			if program, _ := os.ReadFile(filepath.Join(dir, "whatsapp-bridge")); strings.TrimSpace(string(program)) != c.program {
+				t.Errorf("the program is the %s one, want the %s one", program, c.program)
+			}
+			if calls, _ := os.ReadFile(filepath.Join(dir, "calls")); c.name == "service" && !strings.Contains(string(calls), "--user restart whatsapp-bridge.service") {
+				t.Errorf("the service was not restarted: %s", calls)
+			}
+		})
+	}
+}
+
+func TestOlderDatabasesGetTheNewColumns(t *testing.T) {
+	store := newTestStore(t)
+	storeTestFile(t, store, "OLD")
+	for _, column := range []string{"status", "direct_path"} {
+		if _, err := store.db.Exec("ALTER TABLE messages DROP COLUMN " + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Close()
+
+	for range 2 { // and the start after that
+		store, err := NewMessageStore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		wantStored(t, store, "OLD", sentChat.User+"||document|")
+	}
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if found, err := store.MarkDeleted("OLD", sentChat.String(), sentChat.User); !found || err != nil {
+		t.Errorf("MarkDeleted = %v, %v", found, err)
+	}
+	wantStored(t, store, "OLD", sentChat.User+"||document|deleted")
+}
+
+func TestLoggerKeepsLinesButNoControlCharacters(t *testing.T) {
+	said := captureStdout(t, func() {
+		safeLogger{waLog.Stdout("Client", "INFO", false)}.Errorf("panic: %s\n%s", "\x1b[2Jboom", "main.go:1\n\tmain.go:2")
+	})
+	if _, text, _ := strings.Cut(said, "] "); text != "panic: [2Jboom\nmain.go:1\n    main.go:2\n" {
+		t.Errorf("logged %q", text)
 	}
 }
