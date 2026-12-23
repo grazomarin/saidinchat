@@ -164,7 +164,23 @@ class SeveralChatsTest(unittest.TestCase):
         results = self.ask_together(*[lambda: transcribe.transcribe_chat(CHAT)] * 3)
         self.assertEqual(sorted(self.runs), ["n0.ogg", "n1.ogg", "n2.ogg", "n3.ogg"])
         self.assertEqual(sum(result["transcribed"] for result in results), 4)
-        self.assertEqual([result["notes"] for result in results], [[], [], []])
+        for result in results:  # a call that found its notes done says so
+            others = result["pending_found"] - result["transcribed"]
+            self.assertEqual(result["notes"], [f"{others} voice note(s) were transcribed by another call meanwhile"] if others else [])
+
+    def test_a_note_whisper_has_just_done_is_not_done_again(self):
+        def slow_whisper(paths, language, on_text):
+            self.runs.extend(paths)
+            time.sleep(.2)
+            for path in paths:
+                on_text(path, "salam")
+
+        transcribe.transcribe_messages([])  # adds the columns
+        self.store.message("n1", CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "gigaam_blocker", lambda: "low memory"), mock.patch.object(asr, "_whisper", slow_whisper):
+            self.ask_together(*[lambda: transcribe.transcribe_chat(CHAT)] * 2)
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.store.transcript("n1"), ("salam", "whisper"))
 
     def test_a_forced_one_is_done_again(self):
         self.store.message("n1", CHAT, media_type="audio", audio=True)

@@ -187,7 +187,7 @@ claude mcp add --scope user --transport http whatsapp http://127.0.0.1:18083/mcp
 
 The transcription settings (`WHATSAPP_ASR_BACKEND` and so on) now belong where you start the server, not in a client's configuration. To keep it running with systemd, use a user service with `Restart=always`, `KillMode=mixed` and the token in an `EnvironmentFile`.
 
-Open sessions carry on after the server restarts. A transcription that was running stops, and asking again picks up where it ended.
+Open sessions carry on after the server restarts. If that cut a transcription short, asking again picks up where it ended.
 
 ### Media Handling Features
 

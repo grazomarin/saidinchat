@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 import json
 import audio
 
@@ -804,10 +805,10 @@ def _send(payload, seconds) -> Tuple[bool, str]:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
         return False, f"Error: HTTP {response.status_code} - {response.text}"
-    except requests.ReadTimeout:
-        return False, (f"No answer from the bridge after {seconds // 60} minutes. The message may still have been sent, "
-                       "so check the chat before sending it again.")
     except requests.RequestException as e:
+        # These two happen after the bridge was reached, so it may have passed the message on.
+        if e.args and isinstance(e.args[0], (ReadTimeoutError, ProtocolError)):
+            return False, "The bridge did not answer. The message may still have been sent, so check the chat before sending it again."
         return False, f"Request error: {str(e)}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"

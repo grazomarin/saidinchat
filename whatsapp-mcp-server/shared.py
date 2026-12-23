@@ -101,4 +101,5 @@ def serve(mcp):
         sys.exit("Set WHATSAPP_MCP_TOKEN to a long random text. Every client has to send it.")
     # Stateless, so that open chats go on after a restart. The SDK refuses foreign Host and Origin headers.
     app = mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
-    Server(uvicorn.Config(require_token(app, token), host="127.0.0.1", port=port, log_level="warning")).run()
+    with contextlib.suppress(KeyboardInterrupt):
+        Server(uvicorn.Config(require_token(app, token), host="127.0.0.1", port=port, log_level="warning")).run()

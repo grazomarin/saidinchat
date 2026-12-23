@@ -73,12 +73,15 @@ def transcribe_messages(keys, language=None, force=False):
             owner[path] = (message_id, chat_jid)
             (upgrade if done else fresh).append(path)
 
-        models = []
+        models, done_elsewhere = [], []
 
         def wanted(path):
             text, model = con.execute("SELECT transcription, transcription_model FROM messages WHERE id=? AND chat_jid=?",
                                       owner[path]).fetchone()
-            return force or model != "gigaam" and (path in upgrade or not text and model is None)
+            if force or model != "gigaam" and (path in upgrade or not text and model is None):
+                return True
+            done_elsewhere.append(path)
+            return False
 
         def save(path, text, model):
             con.execute("UPDATE messages SET transcription=?, transcription_model=? WHERE id=? AND chat_jid=?",
@@ -87,6 +90,8 @@ def transcribe_messages(keys, language=None, force=False):
             models.append(model)
 
         notes = asr.transcribe(fresh, save, language=language, upgrade=upgrade, wanted=wanted) if owner else []
+        if done_elsewhere:
+            notes.append(f"{len(done_elsewhere)} voice note(s) were transcribed by another call meanwhile")
         return {"transcribed": len(models), "unavailable": unavailable, "models": sorted(set(models)), "notes": notes}
     finally:
         con.close()

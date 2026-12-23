@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -159,6 +160,13 @@ class SharedServerTest(unittest.IsolatedAsyncioTestCase):
         server.process.wait(20)
         self.assertLess(time.monotonic() - started, 8)
         asking.join(5)
+        self.assertEqual(server.said(), "")
+
+    def test_control_c_is_an_ordinary_stop(self):
+        server = Server(self)
+        server.process.send_signal(signal.SIGINT)
+        server.process.wait(10)
+        self.assertEqual(server.said(), "")
 
     def test_who_gets_in(self):
         server, key = Server(self), {"Authorization": f"Bearer {TOKEN}"}
