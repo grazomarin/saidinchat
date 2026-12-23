@@ -1,8 +1,7 @@
 [project]
 name = "whatsapp-mcp-server"
 version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+description = "Lets an AI assistant read your own WhatsApp chats, with voice notes turned into text"
 requires-python = ">=3.11"
 dependencies = [
     # Its packages have no build for Intel Macs and for Windows on ARM. Everything but Whisper works there.

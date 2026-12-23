@@ -8,9 +8,11 @@ The bridge ends with an exit code that says whether a restart can help:
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 1 | Something went wrong | Start it again. The last lines of its output say why |
+| 1 | Something went wrong | The last lines of its output say what. Then start it again |
 | 3 | Not linked, or logged out by WhatsApp | Start it in a terminal and scan the QR code |
 | 4 | WhatsApp no longer accepts this version | Update it, see below |
+
+If WhatsApp bans the account for a time, the bridge stays offline until the ban is over and says until when. Do not restart it during that time.
 
 ## Linux
 
@@ -68,9 +70,9 @@ git pull
 cd whatsapp-bridge && go build -o whatsapp-bridge .
 ```
 
-Then restart the bridge and your assistant.
+Then restart the bridge and your assistant, always both: they have to be of the same version.
 
-WhatsApp turns away versions that are too old. If the newest version of this project is refused too, run `whatsapp-bridge/update.sh` (Linux and macOS). It fetches the newest [whatsmeow](https://github.com/tulir/whatsmeow), the library that talks to WhatsApp, and keeps it only if the tests pass.
+WhatsApp turns away versions that are too old. If the newest version of this project is refused too, run `whatsapp-bridge/update.sh` (Linux and macOS). It fetches the newest [whatsmeow](https://github.com/tulir/whatsmeow), the library that talks to WhatsApp, and keeps it only if the tests pass. If `git pull` later complains about `go.mod` and `go.sum`, run `git checkout go.mod go.sum` first.
 
 ## Back up, or start over
 

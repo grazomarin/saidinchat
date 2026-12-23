@@ -10,7 +10,7 @@ This is a project by one person. Expect a first answer within a week.
 
 Everything stays in the store folder on your computer (`whatsapp-bridge/store/`, or the folder in `WHATSAPP_STORE`):
 
-- `messages.db`: your messages and the transcripts of voice notes, unencrypted. Messages that disappeared or were deleted in WhatsApp stay here.
+- `messages.db`: your messages and the transcripts of voice notes, unencrypted. Messages that disappeared or were deleted in WhatsApp stay here; deleted ones are marked. When someone edits a message, the new text replaces the old one.
 - `whatsapp.db`: the login of the linked device. Whoever has this file can read and send as you, until you remove the device in WhatsApp under **Linked devices**.
 - `api-token`: the password for the bridge's local interface.
 - One folder per chat with its photos, voice notes and documents.
@@ -22,6 +22,7 @@ On Linux and macOS, only your own user can open the folder. On Windows it has th
 - The bridge talks to WhatsApp's servers, like any linked device.
 - Whatever a tool returns goes to the AI assistant that asked for it, and so to the company that runs its model. That is the point of the tool, but it includes other people's messages.
 - Voice notes are transcribed on your computer. The speech model is downloaded from Hugging Face once.
+- If you set `WHATSAPP_ASR_ENDPOINT`, voice notes go to that address.
 - There is no telemetry.
 
 ## The main risk: messages that give orders
@@ -30,7 +31,7 @@ Anyone who can write to you can write text that tries to steer your assistant ("
 
 - **Turn sending off** if you only want to read: set `WHATSAPP_READ_ONLY=1` for the bridge and for the MCP server.
 - Let your assistant ask before it uses `send_message`, `send_file` or `send_audio_message`. The tools are marked so that it can tell them apart.
-- `send_file` can send any file you can read, except the databases, the login and the token.
+- `send_file` can send any file you can read, except the databases, the login and the token in the store folder. A copy of that folder, such as a backup, is not protected this way.
 
 ## Who can reach the local interfaces
 

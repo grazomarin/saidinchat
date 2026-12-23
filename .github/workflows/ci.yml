@@ -29,7 +29,7 @@ jobs:
       run:
         working-directory: whatsapp-bridge
     env:
-      CGO_ENABLED: "1"
+      CGO_ENABLED: "0" # as for people without a C compiler
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -59,6 +59,14 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: uv run --locked python -m unittest discover -s tests -t .
+      - name: Every package has a build for the other platforms
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          for platform in x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            uv sync --frozen --dry-run --python-platform "$platform"
+          done
 
   latest-whatsmeow:
     name: Bridge against the newest whatsmeow
