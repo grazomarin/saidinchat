@@ -5,7 +5,6 @@
 The first line says whether the bridge is receiving and how fresh the stored messages are.
 """
 import argparse
-import sqlite3
 import subprocess
 import sys
 from datetime import date, datetime, time, timedelta
@@ -22,12 +21,14 @@ EXIT_ADVICE = {
     4: "WhatsApp rejected the build as outdated. Run whatsapp-bridge/update.sh",
 }
 EPOCH = "CAST(strftime('%s', timestamp) AS INTEGER)"
+TRANSCRIPT_ROOM = 1000  # characters kept free for a note not transcribed yet, about a minute of speech
 
 
 def _rows(sql, params=()):
-    con = sqlite3.connect(whatsapp.MESSAGES_DB_PATH, timeout=10)
+    """Rows of the store. "{status}" in the query stands for that column, or for NULL in an older store."""
+    con = whatsapp.connect(timeout=10)
     try:
-        return con.execute(sql, params).fetchall()
+        return con.execute(sql.replace("{status}", whatsapp.status_column(con, "messages")), params).fetchall()
     finally:
         con.close()
 
@@ -55,12 +56,15 @@ def _service():
 def bridge_status():
     """One line: whether the bridge is receiving, and when the last message was stored."""
     try:
-        reply = requests.get(f"{whatsapp.WHATSAPP_API_BASE_URL}/status", timeout=2).json()
-        if reply.get("connected") and reply.get("logged_in"):
+        response = whatsapp.direct("GET", f"{whatsapp.WHATSAPP_API_BASE_URL}/status", headers=whatsapp.bridge_headers(), timeout=2)
+        reply = {} if response.status_code == 401 else response.json()
+        if response.status_code == 401:
+            state = f"running, but it refuses this server: {whatsapp.other_store()}."
+        elif reply.get("connected") and reply.get("logged_in"):
             state = "connected."
         else:
-            how = "systemctl --user restart whatsapp-bridge" if _service() else "stop the bridge and start it again"
-            state = f"running but NOT connected to WhatsApp. Try: {how}."
+            log = "journalctl --user -u whatsapp-bridge -n 20" if _service() else "its terminal"
+            state = f"running but NOT connected to WhatsApp. It may be connecting. If this lasts, the reason is in {log}."
     except (requests.RequestException, ValueError):
         unit = _service()
         active = unit.get("ActiveState", "unknown")
@@ -84,11 +88,11 @@ def resolve_chat(query):
     if "@" in query:
         matches = [c for c in chats if c[0] == query] or [(query, query)]
     else:
-        wanted = query.strip().casefold()
+        wanted, number = whatsapp._fold(query.strip()), whatsapp.bare_number(query.strip())
         if not wanted:
             raise LookupError("Give a chat name or JID.")
-        matches = [c for c in chats if wanted in (c[1] or "").casefold()]
-        matches = [c for c in matches if c[1].casefold() == wanted] or matches
+        matches = [c for c in chats if wanted in whatsapp._fold(c[1]) or number in (c[1] or "")]
+        matches = [c for c in matches if whatsapp._fold(c[1]) == wanted] or matches
     found = {}
     for jid, name in matches:
         twin = whatsapp.twin_jid(jid)
@@ -96,7 +100,7 @@ def resolve_chat(query):
     if not found:
         raise LookupError(f"No chat matches {query!r}.")
     if len(found) > 1:
-        listing = "\n".join(f"  {name} ({jids[0]})" for name, jids in list(found.values())[:15])
+        listing = "\n".join(whatsapp.inline(f"  {name} ({jids[0]})") for name, jids in list(found.values())[:15])
         raise LookupError(f"Several chats match {query!r}. Pass the JID of one:\n{listing}")
     return next(iter(found.values()))
 
@@ -117,35 +121,62 @@ def time_range(day="today", since=None, until=None):
     return int(start), int(end), wanted.isoformat()
 
 
+def _fitting(messages, transcribe_voice):
+    """The lines of the messages that fit in one answer. Those of one second stay together, even
+    when they alone are too long, because `since` can only go on at a full second."""
+    lines, used, second = [], 0, 0  # second: where the messages of the current second begin
+    for i, message in enumerate(messages):
+        if message.timestamp != messages[second].timestamp:
+            second = i
+        lines.append(whatsapp.format_message(message, show_chat_info=False).rstrip("\n"))
+        used += len(lines[-1]) + 1
+        if transcribe_voice and message.media_type == "audio" \
+                and not whatsapp._get_transcription(message.id, message.chat_jid):
+            used += TRANSCRIPT_ROOM
+        if second and used > whatsapp.ANSWER_LIMIT:
+            return lines[:second]
+    return lines
+
+
 def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
     status = bridge_status()
     name, jids = resolve_chat(chat)
     start, end, label = time_range(day, since, until)
     copies, copy_params = whatsapp.not_a_copy(jids)
     rows = _rows(
-        f"SELECT timestamp, sender, content, is_from_me, chat_jid, id, media_type FROM messages "
+        f"SELECT timestamp, sender, content, is_from_me, chat_jid, id, media_type, {{status}} FROM messages "
         f"WHERE chat_jid IN ({','.join('?' * len(jids))}) AND {EPOCH} >= ? AND {EPOCH} < ? "
         f"AND {copies} "
         f"ORDER BY {EPOCH}, id",
         (*jids, start, end, *copy_params),
     )
-    voice = [(row[5], row[4]) for row in rows if row[6] == "audio"]
-    summary, notes = f"{len(rows)} messages", []
-    if voice:
-        summary += f", {len(voice)} voice notes"
+    messages = [whatsapp.Message(datetime.fromisoformat(timestamp), *rest[:5], media_type=rest[5], status=rest[6])
+                for timestamp, *rest in rows]
+    lines, result, notes = _fitting(messages, transcribe_voice), None, []
+    voice = [(m.id, m.chat_jid) for m in messages[:len(lines)] if m.media_type == "audio"]
     if voice and transcribe_voice:
         result = transcribe.transcribe_messages(voice)
         notes = result["notes"]
+        lines = _fitting(messages[:len(lines)], False)
+        voice = [m for m in messages[:len(lines)] if m.media_type == "audio"]
+    summary = f"{len(messages)} messages"
+    if len(lines) < len(messages):
+        summary += f", first {len(lines)} shown"
+    if voice:
+        summary += f", {len(voice)} voice notes"
+    if result:
         if result["transcribed"]:
             summary += f", {result['transcribed']} transcribed now ({', '.join(result['models'])})"
         if result["unavailable"]:
             summary += f", {result['unavailable']} with no audio available"
-    lines = [status, f"Chat: {name} | {label} | {summary}"] + [f"Note: {note}" for note in notes]
-    for timestamp, sender, content, is_from_me, chat_jid, message_id, media_type in rows:
-        message = whatsapp.Message(datetime.fromisoformat(timestamp), sender, content, is_from_me,
-                                   chat_jid, message_id, media_type=media_type)
-        lines.append(whatsapp.format_message(message, show_chat_info=False).rstrip("\n"))
-    return "\n".join(lines if rows else lines + ["No messages in this range."])
+    head = [status, f"Chat: {name} | {label} | {summary}"] + [f"Note: {note}" for note in notes]
+    tail = [] if rows else ["No messages in this range."]
+    if len(lines) < len(messages):
+        rest = f"since={messages[len(lines)].timestamp.astimezone().isoformat()}"
+        if until or not since:
+            rest += f" until={until or datetime.fromtimestamp(end).astimezone().isoformat()}"
+        tail = [f"Left out: {len(messages) - len(lines)} later messages. Continue with {rest}"]
+    return "\n".join([whatsapp.inline(line) for line in head] + lines + tail)
 
 
 def main():
@@ -156,6 +187,7 @@ def main():
     parser.add_argument("--until", help="ISO-8601 end time")
     parser.add_argument("--no-transcribe", action="store_true", help="show cached transcripts only")
     args = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows has a narrower one for pipes and files
     try:
         print(read_chat(args.chat, args.day, args.since, args.until, not args.no_transcribe))
     except LookupError as error:

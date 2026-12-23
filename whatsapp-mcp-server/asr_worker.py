@@ -1,4 +1,4 @@
-"""Worker started by asr.py: transcribe a batch of files, one JSON line per finished note.
+"""Worker started by asr.py: transcribe a batch of files, one JSON line per note, with its text or its error.
 
 Runs under the MCP server's interpreter for Whisper and under gigaam/.venv for GigaAM.
 
@@ -76,20 +76,21 @@ def gigaam(model_dir):
 
 
 def main():
-    out = os.fdopen(os.dup(1), "w")
+    # Not the encoding of the system, which on Windows cannot write most alphabets.
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)  # asr.py parses stdout, so library prints go to stderr
-    request = json.load(sys.stdin)
+    request = json.load(sys.stdin.buffer)
     if hasattr(os, "nice"):  # not on Windows
         os.nice(10)
     run = gigaam(sys.argv[2]) if sys.argv[1] == "gigaam" else whisper(request.get("language"))
     print(json.dumps({"ready": True}), file=out, flush=True)
     for path in request["paths"]:
         try:
-            text = run(path)
+            done = {"text": run(path)}
         except Exception as e:
             print(f"{path}: {e!r}", file=sys.stderr)
-            continue
-        print(json.dumps({"path": path, "text": text}, ensure_ascii=False), file=out, flush=True)
+            done = {"error": " ".join(f"{type(e).__name__}: {e}".split())[:200]}
+        print(json.dumps({"path": path, **done}, ensure_ascii=False), file=out, flush=True)
 
 
 if __name__ == "__main__":

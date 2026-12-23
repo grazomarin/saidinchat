@@ -162,6 +162,7 @@ class SharedServerTest(unittest.IsolatedAsyncioTestCase):
         asking.join(5)
         self.assertEqual(server.said(), "")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows cannot send Ctrl+C to one child")
     def test_control_c_is_an_ordinary_stop(self):
         server = Server(self)
         server.process.send_signal(signal.SIGINT)
@@ -197,6 +198,7 @@ class KeepAliveTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PlainToolTest(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "Windows has no TZ setting")
     async def test_follows_the_computer_into_another_time_zone(self):
         mcp = MCPServer("test")
 

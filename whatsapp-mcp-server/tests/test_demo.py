@@ -1,5 +1,6 @@
 """The demo people run before they link an account: a store the tools can read, with nothing real in it."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,15 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("From: Me: Great", out)
         self.assertIn('From: Luc\u00eda: [audio', out)
         self.assertIn('"nina-1.ogg"', out)
+
+    def test_prints_every_alphabet_into_a_pipe(self):
+        """On Windows a pipe or a file gets an encoding that has neither emoji nor most alphabets."""
+        with tempfile.TemporaryDirectory() as folder:
+            demo.build(folder)
+            run = subprocess.run([sys.executable, os.path.join(HERE, "read_chat.py"), "lisbon", "--day", "yesterday", "--no-transcribe"],
+                                 capture_output=True, env=os.environ | {"WHATSAPP_STORE": folder, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("at 14:05 \u2708", run.stdout.decode("utf-8"))
 
     async def test_serves_the_chat_without_the_tools_that_send(self):
         from mcp import Client

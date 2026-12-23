@@ -71,6 +71,7 @@ def main():
             import main as server
             server.mcp.run(transport="stdio")
         else:
+            sys.stdout.reconfigure(encoding="utf-8")  # Windows has a narrower one for pipes and files
             print("Transcribing three voice notes. The first run downloads the speech model (1.6 GB).", file=sys.stderr)
             print(read_chat.read_chat("Lisbon trip", day="yesterday"))
 

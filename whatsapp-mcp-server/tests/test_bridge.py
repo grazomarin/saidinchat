@@ -1,0 +1,172 @@
+"""What the server sends to the bridge, and what it makes of the answers. A stand-in bridge answers."""
+import json
+import os
+import socket
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
+from unittest import mock
+
+import main
+import read_chat
+import whatsapp
+from tests.store import Store
+
+
+class FakeBridge:
+    """Answers every call with `status` and `body`, and keeps the Authorization header of each."""
+
+    def __init__(self, test):
+        self.seen, self.status, self.body = [], 200, {"success": True, "message": "ok", "path": "/some/file"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(handler):
+                handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+                self.seen.append(handler.headers.get("Authorization"))
+                body = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
+                handler.send_response(self.status)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(handler, *args):
+                pass
+
+        server = TCPServer(("127.0.0.1", 0), Handler)
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05})
+        serving.start()
+        for stop in (server.server_close, serving.join, server.shutdown):
+            test.addCleanup(stop)
+        patcher = mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}/api")
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+class TokenTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(self)
+        self.bridge = FakeBridge(self)
+        self.address = whatsapp.WHATSAPP_API_BASE_URL
+        patcher = mock.patch.object(read_chat, "_service", dict)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.file = self.store.message("n1", "15550001@s.whatsapp.net", media_type="audio", audio=True)
+
+    def token(self, text):
+        with open(os.path.join(self.store.dir, "api-token"), "w") as f:
+            f.write(text)
+
+    def calls(self):
+        return {
+            "text": lambda: whatsapp.send_message("15550001", "hello")[1],
+            "file": lambda: whatsapp.send_file("15550001", self.file)[1],
+            "voice": lambda: whatsapp.send_audio_message("15550001", self.file)[1],
+            "download": lambda: main.download_media("n1", "15550001@s.whatsapp.net")["message"],
+            "status": read_chat.bridge_status,
+        }
+
+    def test_an_unreadable_token_is_no_token(self):
+        with open(os.path.join(self.store.dir, "api-token"), "wb") as f:
+            f.write(b"\xff\xfe\x00")
+        whatsapp.send_message("15550001", "hello")
+        self.assertEqual(self.bridge.seen, [None])
+
+    def test_every_call_carries_the_token_that_is_in_the_store_now(self):
+        for name, call in self.calls().items():
+            with self.subTest(name):
+                self.bridge.seen.clear()
+                self.token("first\n")
+                call()
+                self.token("second")
+                call()
+                os.remove(os.path.join(self.store.dir, "api-token"))
+                call()
+                self.token("")
+                call()
+                self.assertEqual(self.bridge.seen, ["Bearer first", "Bearer second", None, None])
+
+    def test_neither_a_proxy_nor_a_netrc_file_comes_between(self):
+        proxy = FakeBridge(self)  # last, so it holds the address of the "bridge"; the real one goes back below
+        address = whatsapp.WHATSAPP_API_BASE_URL.removesuffix("/api")
+        netrc = os.path.join(self.store.dir, "netrc")
+        with open(netrc, "w") as f:
+            f.write("default login someone password something\n")
+        self.token("first")
+        environment = {name: address for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+        with mock.patch.dict(os.environ, environment | {"NETRC": netrc, "no_proxy": "", "NO_PROXY": ""}), \
+                mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", self.address):
+            for name, call in self.calls().items():
+                with self.subTest(name):
+                    self.bridge.seen.clear()
+                    call()
+                    self.assertEqual((self.bridge.seen, proxy.seen), (["Bearer first"], []))
+
+    def test_a_refusal_says_that_the_two_use_different_store_folders(self):
+        self.bridge.status, self.bridge.body = 401, b"Unauthorized\n"
+        for name, call in self.calls().items():
+            with self.subTest(name):
+                said = call()
+                self.assertIn("do not share the same store folder", said)
+                self.assertIn("WHATSAPP_STORE", said)
+                self.assertNotIn("DOWN", said)
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(self)
+
+    def said(self):
+        reply = main.download_media("n1", "15550001@s.whatsapp.net")
+        self.assertFalse(reply["success"])
+        return reply["message"]
+
+    def test_gives_the_path(self):
+        FakeBridge(self)
+        self.assertEqual(main.download_media("n1", "15550001@s.whatsapp.net"),
+                         {"success": True, "message": "Media downloaded successfully", "file_path": "/some/file"})
+
+    def test_expired_only_when_whatsapp_says_that_the_file_is_gone(self):
+        bridge = FakeBridge(self)
+        bridge.status = 500
+        for code, gone in ((403, True), (404, True), (410, True), (500, False), (429, False)):
+            bridge.body = {"success": False, "message": "Failed to download media: failed to download media: "
+                                                        f"download failed with status code {code}"}
+            said = self.said()
+            self.assertEqual("expired" in said, gone, said)
+            self.assertIn(str(code), said)
+
+    def test_passes_on_any_other_reason(self):
+        bridge = FakeBridge(self)
+        bridge.status, bridge.body = 500, {"success": False, "message": "Failed to download media: not a media message"}
+        self.assertEqual(self.said(), "Failed to download media: not a media message")
+        bridge.body = b"<html>something else on this port</html>"
+        self.assertIn("HTTP 500", self.said())
+        bridge.status = 200
+        self.assertIn("something else on this port", self.said())
+
+    def test_a_network_error_comes_without_the_address_of_the_file(self):
+        bridge = FakeBridge(self)
+        bridge.status, bridge.body = 500, {"success": False, "message": (
+            'Failed to download media: failed to download media: Get "https://mmg.example/v/t62.7117-24/1_n.enc?ccb=11-4&oh=01_Q5": '
+            "dial tcp: lookup mmg.example: no such host")}
+        self.assertEqual(self.said(), "Failed to download media: failed to download media: dial tcp: lookup mmg.example: no such host")
+
+    def test_a_bridge_that_is_not_running_or_not_answering(self):
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            direct = whatsapp.direct
+            with mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", url), \
+                    mock.patch.object(whatsapp, "direct", lambda *a, **k: direct(*a, **k | {"timeout": .3})):
+                said = self.said()
+                self.assertIn("did not answer in time", said)
+        with mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", url):
+            said = self.said()
+        self.assertIn("the bridge is not running", said)
+        self.assertNotIn("expired", said)
+
+
+if __name__ == "__main__":
+    unittest.main()

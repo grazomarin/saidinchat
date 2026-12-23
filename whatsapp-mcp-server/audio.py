@@ -53,7 +53,7 @@ def convert_to_opus_ogg(input_file, output_file=None, bitrate="32k", sample_rate
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8", errors="replace",  # not that of the system, which file names may not fit
             check=True
         )
         return output_file

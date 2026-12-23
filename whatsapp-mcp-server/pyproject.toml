@@ -5,8 +5,13 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "faster-whisper>=1.2.1",
-    "httpx>=0.28.1",
+    # Its packages have no build for Intel Macs and for Windows on ARM. Everything but Whisper works there.
+    "faster-whisper>=1.2.1; (sys_platform != 'darwin' or platform_machine == 'arm64') and (sys_platform != 'win32' or platform_machine != 'ARM64')",
     "mcp>=2.3,<3",
     "requests>=2.32.3",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
 ]

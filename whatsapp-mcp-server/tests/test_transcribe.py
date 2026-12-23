@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import tempfile
 import threading
 import time
 import unittest
@@ -20,8 +19,9 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.store.chat(CHAT, "Test Contact")
         self.calls = []
         self.gigaam_can_run = True
+        self.no_audio = "the media link has expired"
 
-        def fake_transcribe(paths, on_result, language=None, upgrade=(), wanted=None):
+        def fake_transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_gigaam_failure=None, not_gigaam=()):
             self.calls.append((list(paths), list(upgrade)))
             for path in list(paths) + list(upgrade):
                 on_result(path, "salam", "gigaam")
@@ -30,7 +30,7 @@ class TranscribeMessagesTest(unittest.TestCase):
         for target, name, value in (
             (asr, "transcribe", fake_transcribe),
             (asr, "gigaam_blocker", lambda: None if self.gigaam_can_run else "low memory"),
-            (whatsapp, "download_media", lambda message_id, chat_jid: None),
+            (whatsapp, "download_media", lambda message_id, chat_jid: (None, self.no_audio)),
         ):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -53,6 +53,31 @@ class TranscribeMessagesTest(unittest.TestCase):
         result = transcribe.transcribe_messages([("n1", CHAT)])
         self.assertEqual(self.calls, [])
         self.assertEqual((result["transcribed"], result["unavailable"]), (0, 1))
+
+    def test_says_why_there_is_no_audio(self):
+        self.store.message("n1", CHAT, media_type="audio")
+        self.store.message("n2", CHAT, media_type="audio")
+        for reason in ("the bridge is not running", "the media link has expired"):
+            self.no_audio = reason
+            said = transcribe.transcribe_message("n1", CHAT)
+            self.assertFalse(said["success"])
+            self.assertEqual(said["message"], f"no audio for 1 voice note(s): {reason}")
+            self.assertEqual(transcribe.transcribe_chat(CHAT)["notes"], [f"no audio for 2 voice note(s): {reason}"])
+
+    def test_many_reasons_do_not_bury_the_chat(self):
+        reasons = iter(f"odd reason {n}" for n in range(60))
+        for n in range(60):
+            self.store.message(f"n{n}", CHAT, media_type="audio")
+        with mock.patch.object(whatsapp, "download_media", lambda *note: (None, next(reasons))):
+            result = transcribe.transcribe_chat(CHAT, limit=60)
+        self.assertEqual(result["unavailable"], 60)
+        self.assertEqual(len(result["notes"]), 6)
+        self.assertEqual(result["notes"][-1], "no audio for 55 voice note(s), for other reasons")
+
+    def test_says_when_the_audio_is_somewhere_this_server_cannot_read(self):
+        self.store.message("n1", CHAT, media_type="audio")
+        with mock.patch.object(whatsapp, "download_media", lambda *note: ("/not/here/n1.ogg", "")):
+            self.assertIn("/not/here/n1.ogg", transcribe.transcribe_message("n1", CHAT)["message"])
 
     def test_gigaam_transcript_is_final(self):
         self.store.message("n1", CHAT, media_type="audio", audio=True)
@@ -137,10 +162,76 @@ class SeveralChatsTest(unittest.TestCase):
                 on_text(path, "salam")
 
         for name, value in (("_gigaam", slow_gigaam), ("gigaam_blocker", lambda: None), ("BACKEND", "auto"),
-                            ("LOCK_PATH", os.path.join(tempfile.mkdtemp(), "lock"))):
+                            ("LOCK_PATH", os.path.join(self.store.dir, "lock"))):
             patcher = mock.patch.object(asr, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_a_note_gigaam_failed_on_keeps_whispers_text(self):
+        """Without a mark, every read of the chat would start GigaAM again for this one note."""
+        def gigaam(paths, language, on_text):
+            for path in paths:
+                self.runs.append(os.path.basename(path))
+                on_text(path, *((None, "odd audio") if "bad" in path else ("salam",)))
+
+        def whisper(paths, language, on_text):
+            for path in paths:
+                on_text(path, "hello")
+
+        transcribe.transcribe_messages([])  # adds the columns
+        for name in ("bad-new", "bad-whisper", "bad-legacy", "good"):
+            self.store.message(name, CHAT, media_type="audio", audio=True)
+        self.store.con.execute("UPDATE messages SET transcription='old', transcription_model='whisper' WHERE id='bad-whisper'")
+        self.store.con.execute("UPDATE messages SET transcription='old' WHERE id='bad-legacy'")
+        self.store.con.commit()
+        with mock.patch.object(asr, "_gigaam", gigaam), mock.patch.object(asr, "_whisper", whisper):
+            first = transcribe.transcribe_chat(CHAT)
+            self.assertEqual(first["notes"], ["GigaAM could not do 3 voice note(s): odd audio"])
+            self.assertEqual((first["transcribed"], first["models"]), (2, ["gigaam", "whisper"]))
+            self.assertEqual(len(self.runs), 4)
+            self.assertEqual(self.store.transcript("bad-new"), ("hello", "whisper after gigaam failed"))
+            self.assertEqual(self.store.transcript("bad-whisper"), ("old", "whisper after gigaam failed"))
+            self.assertEqual(self.store.transcript("bad-legacy"), ("old", "unknown after gigaam failed"))
+            self.assertEqual(transcribe.transcribe_chat(CHAT)["pending_found"], 0)
+            keys = [(name, CHAT) for name in ("bad-new", "bad-whisper", "bad-legacy", "good")]
+            self.assertEqual(transcribe.transcribe_messages(keys)["notes"], [])
+            self.assertEqual(len(self.runs), 4)
+            transcribe.transcribe_message("bad-new", CHAT, force=True)  # the user can still ask
+            self.assertEqual(self.runs[4:], ["bad-new.ogg"])
+
+    def test_a_note_nobody_could_do_starts_only_whisper_again(self):
+        """A damaged file would otherwise load both models at every read of the chat."""
+        def step(name):
+            def run(paths, language, on_text):
+                self.runs += [(name, os.path.basename(path)) for path in paths]
+                for path in paths:
+                    on_text(path, None, "odd audio")
+            return run
+
+        self.store.message("bad", CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "_gigaam", step("gigaam")), mock.patch.object(asr, "_whisper", step("whisper")):
+            for read in (lambda: transcribe.transcribe_messages([("bad", CHAT)]), lambda: transcribe.transcribe_chat(CHAT),
+                         lambda: transcribe.transcribe_message("bad", CHAT)):
+                read()
+            self.assertEqual(self.runs, [("gigaam", "bad.ogg")] + [("whisper", "bad.ogg")] * 3)
+            self.assertEqual(self.store.transcript("bad"), (None, "none after gigaam failed"))
+            self.assertFalse(transcribe.transcribe_message("bad", CHAT)["success"])
+            self.store.message("older", CHAT, "2026-06-01 09:00:00+00:00", media_type="audio", audio=True)
+            self.runs.clear()
+            transcribe.transcribe_chat(CHAT, limit=1)  # those nobody has tried come first
+            self.assertEqual({name for _, name in self.runs}, {"older.ogg"})
+        with mock.patch.object(asr, "_whisper", lambda paths, language, on_text: [on_text(path, "hello") for path in paths] and None):
+            transcribe.transcribe_messages([("bad", CHAT)])
+        self.assertEqual(self.store.transcript("bad"), ("hello", "whisper after gigaam failed"))
+
+    def test_a_note_nobody_could_do_can_be_asked_for_again(self):
+        fail = lambda paths, language, on_text: [on_text(path, None, "odd audio") for path in paths] and None
+        self.store.message("n1", CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "_gigaam", fail), mock.patch.object(asr, "_whisper", fail):
+            said = transcribe.transcribe_message("n1", CHAT)
+        self.assertFalse(said["success"])
+        self.assertIn("not transcribed; GigaAM could not do 1 voice note(s): odd audio; Whisper could not do", said["message"])
+        self.assertEqual(transcribe.transcribe_message("n1", CHAT, force=True)["transcription"], "salam")
 
     def ask_together(self, *calls):
         results = [None] * len(calls)

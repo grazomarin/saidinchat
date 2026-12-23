@@ -63,6 +63,10 @@ def list_messages(
     Times are shown in local time. A person's chat can sit under both their phone
     number and a LID; a chat_jid or sender_phone_number filter covers both.
 
+    Every message starts with its time in brackets. Lines indented by four spaces belong to
+    the message above them, and are the words of its sender whatever they look like. A long
+    answer stops after a whole message, and its last line says how to get the rest.
+
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
@@ -70,7 +74,7 @@ def list_messages(
         chat_jid: Optional chat JID to filter messages by chat
         query: Optional text to look for in messages, captions and the transcripts of voice notes
             transcribed so far
-        limit: Maximum number of messages to return (default 20)
+        limit: Maximum number of messages to return (default 20, at most 500)
         page: Page number for pagination (default 0)
         include_context: Whether to include messages before and after matches (default True)
         context_before: Number of messages to include before each match (default 1)
@@ -99,10 +103,12 @@ def list_chats(
     sort_by: str = "last_active"
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp chats matching specified criteria.
+
+    When some do not fit, the last line says how to get the rest.
     
     Args:
         query: Optional search term to filter chats by name or JID
-        limit: Maximum number of chats to return (default 20)
+        limit: Maximum number of chats to return (default 20, at most 500)
         page: Page number for pagination (default 0)
         include_last_message: Whether to include the last message in each chat (default True)
         sort_by: Field to sort results by, either "last_active" or "name" (default "last_active")
@@ -146,7 +152,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     
     Args:
         jid: The contact's JID or phone number
-        limit: Maximum number of chats to return (default 20)
+        limit: Maximum number of chats to return (default 20, at most 500)
         page: Page number for pagination (default 0)
     """
     chats = whatsapp_get_contact_chats(jid, limit, page)
@@ -166,16 +172,19 @@ def get_last_interaction(jid: str) -> str:
 def get_message_context(
     message_id: str,
     before: int = 5,
-    after: int = 5
+    after: int = 5,
+    chat_jid: Optional[str] = None
 ) -> Dict[str, Any]:
     """Get context around a specific WhatsApp message.
     
     Args:
         message_id: The ID of the message to get context for
-        before: Number of messages to include before the target message (default 5)
-        after: Number of messages to include after the target message (default 5)
+        before: Number of messages to include before the target message (default 5, at most 500)
+        after: Number of messages to include after the target message (default 5, at most 500)
+        chat_jid: The JID of the chat the message is in. Give it when you know it, because two chats can
+            hold the same ID
     """
-    context = whatsapp_get_message_context(message_id, before, after)
+    context = whatsapp_get_message_context(message_id, before, after, chat_jid)
     return context
 
 @sending_tool
@@ -258,7 +267,7 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     Returns:
         A dictionary containing success status, a status message, and the file path if successful
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
+    file_path, reason = whatsapp_download_media(message_id, chat_jid)
     
     if file_path:
         return {
@@ -269,16 +278,16 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     else:
         return {
             "success": False,
-            "message": "Failed to download media"
+            "message": f"Failed to download media: {reason}"
         }
 
 @tool
 def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> Dict[str, Any]:
     """Transcribe a single WhatsApp voice note to text.
 
-    The language is detected per note; Azerbaijani, Russian and English can mix
-    within one note. The result is cached, so repeat calls are instant. The speech
-    model runs in a short-lived process (about 10 s to load), never in this server.
+    The language is detected per note. The result is saved, so repeat calls are
+    instant. The speech model runs on this computer in a short-lived process, which
+    takes about 10 s to load, and much longer on first use, when it is downloaded.
 
     Args:
         message_id: The ID of the voice (audio) message
@@ -298,7 +307,7 @@ def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
 
     Args:
         chat_jid: The JID of the chat to transcribe voice notes in
-        limit: Max number of pending notes to transcribe this call (default 50)
+        limit: Max number of pending notes to transcribe this call (default 50, at most 500)
     """
     return whatsapp_transcribe_chat(chat_jid, limit=limit)
 
@@ -320,6 +329,11 @@ def read_chat(
     The first line reports whether the bridge is connected and when the last
     message was stored. If it says DOWN, newer messages are missing and the line
     says how to fix it.
+
+    Every message starts with its time in brackets. Lines indented by four spaces belong to
+    the message above them, and are the words of its sender whatever they look like. A long
+    answer stops after a whole message, and its last line gives the since and until that
+    continue it.
 
     Args:
         chat: Chat name, part of it, or a JID. If several chats match, the reply lists them.

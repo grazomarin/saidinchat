@@ -1,5 +1,6 @@
-import json
+import ast
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -7,17 +8,23 @@ import time
 import unittest
 from unittest import mock
 
+import requests
+
 import asr
+
+NPU = asr._npu  # setUp puts a stand-in there
 
 
 def fake_workers(gigaam, whisper, calls):
-    """Stand-in for _run_worker: each map gives the notes that worker manages to finish."""
+    """Stand-in for _run_worker: each map gives the notes that worker manages to finish, or an exception."""
     def run(argv, paths, language, on_text, env=None):
         name = "gigaam" if "gigaam" in argv else "whisper"
         calls.append((name, list(paths)))
         done = gigaam if name == "gigaam" else whisper
         for path in paths:
-            if path in done:
+            if isinstance(done.get(path), Exception):
+                on_text(path, None, str(done[path]))
+            elif path in done:
                 on_text(path, done[path])
         return None if all(p in done for p in paths) else "exit 137"
     return run
@@ -28,9 +35,12 @@ class TranscribeTest(unittest.TestCase):
         self.results, self.calls = [], []
         self.on_result = lambda path, text, model: self.results.append((path, text, model))
         for name, value in (
-            ("LOCK_PATH", os.path.join(tempfile.mkdtemp(), "lock")),
+            ("LOCK_PATH", os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "lock")),
             ("BACKEND", "auto"),
             ("_gigaam_installed", lambda: True),
+            ("_ffmpeg_installed", lambda: True),
+            ("_whisper_installed", lambda: True),
+            ("NPU_ENDPOINT", None),
             ("_mem_available_gb", lambda: 16.0),
             ("_npu", lambda paths, language, on_text: "server not running"),
         ):
@@ -38,9 +48,17 @@ class TranscribeTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def run_with(self, gigaam, whisper, paths, upgrade=()):
+    def run_with(self, gigaam, whisper, paths, upgrade=(), **more):
         with mock.patch.object(asr, "_run_worker", fake_workers(gigaam, whisper, self.calls)):
-            return asr.transcribe(paths, self.on_result, upgrade=upgrade)
+            return asr.transcribe(paths, self.on_result, upgrade=upgrade, **more)
+
+    def npu_calls(self, **settings):
+        """The languages the NPU server was asked for, one per call, with GigaAM out of the way."""
+        seen = []
+        with mock.patch.multiple(asr, _mem_available_gb=lambda: 2.0, **settings,
+                                 _npu=lambda paths, language, on_text: seen.append(language)):
+            self.run_with({}, {"a": "W"}, ["a"])
+        return seen
 
     def test_gigaam_handles_everything(self):
         notes = self.run_with({"a": "A", "b": "B"}, {}, ["a", "b"])
@@ -66,15 +84,55 @@ class TranscribeTest(unittest.TestCase):
         self.assertEqual(self.results, [])
         self.assertIn("1 voice note", notes[-1])
 
-    def test_npu_whisper_is_skipped_unless_a_language_is_given(self):
-        seen = []
-        with mock.patch.object(asr, "_mem_available_gb", lambda: 2.0), \
-                mock.patch.object(asr, "_npu", lambda paths, language, on_text: seen.append(language)):
-            self.run_with({}, {"a": "W"}, ["a"])
-            asr.BACKEND = "npu"
-            self.run_with({}, {}, ["a"])
-        self.assertEqual(seen, [None])
+    def test_no_note_goes_to_an_npu_server_nobody_asked_for(self):
+        for language in (None, "es", "az,ru,en"):
+            self.assertEqual(self.npu_calls(WHISPER_LANGUAGE=language), [], language)
+            self.assertEqual(self.npu_calls(WHISPER_LANGUAGE=language, BACKEND="cpu", NPU_ENDPOINT="http://127.0.0.1:9"), [], language)
 
+    def test_npu_whisper_runs_when_it_is_chosen_or_has_an_address(self):
+        self.assertEqual(self.npu_calls(BACKEND="npu"), [None])
+        self.assertEqual(self.npu_calls(BACKEND="npu", WHISPER_LANGUAGE="es"), ["es"])
+        self.assertEqual(self.npu_calls(BACKEND="npu", WHISPER_LANGUAGE="az,ru,en"), [None])  # it takes one or none
+        self.assertEqual(self.npu_calls(NPU_ENDPOINT="http://127.0.0.1:9"), [None])
+        self.assertEqual(self.npu_calls(NPU_ENDPOINT="http://127.0.0.1:9", WHISPER_LANGUAGE="es"), ["es"])
+
+    def test_an_npu_server_on_this_computer_is_asked_without_a_proxy(self):
+        seen = []
+
+        def request(session, method, url, **options):
+            seen.append(session.trust_env)
+            raise requests.ConnectionError()
+
+        with mock.patch.object(requests.Session, "request", request):
+            for address in ("http://127.0.0.1:9/v1", "http://localhost:9/v1", "http://[::1]:9/v1", "https://speech.example/v1"):
+                with mock.patch.object(asr, "NPU_ENDPOINT", address):
+                    NPU([__file__], None, None)
+        self.assertEqual(seen, [False, False, False, True])
+
+    def test_an_unknown_backend_is_named(self):
+        code = "import asr; print(asr.BACKEND, asr.backend_problem())"
+        for setting, backend, told in ((" CPU ", "cpu", False), ("whisper", "whisper", True), ("", "auto", False)):
+            run = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(asr.__file__), capture_output=True,
+                                 text=True, env=os.environ | {"WHATSAPP_ASR_BACKEND": setting})
+            self.assertEqual(run.stdout.split()[0], backend, run.stderr)
+            self.assertEqual("auto, gigaam, npu or cpu" in run.stdout, told, run.stdout)
+        with mock.patch.object(asr, "BACKEND", "whisper"):
+            notes = self.run_with({"a": "A"}, {"a": "W"}, ["a"])
+        self.assertIn("WHATSAPP_ASR_BACKEND", notes[0])
+        self.assertEqual(self.calls, [])
+
+    def test_gigaam_is_not_asked_twice(self):
+        self.run_with({}, {"a": "W", "b": "W"}, ["a", "b"], not_gigaam={"a"})
+        self.assertEqual(self.calls, [("gigaam", ["b"]), ("whisper", ["a", "b"])])
+        self.calls.clear()
+        self.run_with({}, {"a": "W"}, ["a"], not_gigaam={"a"})
+        self.assertEqual(self.calls, [("whisper", ["a"])])
+
+    def test_says_when_the_npu_server_failed(self):
+        with mock.patch.multiple(asr, NPU_ENDPOINT="http://127.0.0.1:9", _mem_available_gb=lambda: 2.0):
+            notes = self.run_with({}, {"a": "W"}, ["a"])
+        self.assertIn("server not running", notes[-1])
+        self.assertEqual(self.results, [("a", "W", "whisper")])
 
     def test_says_nothing_about_gigaam_to_people_who_never_installed_it(self):
         with mock.patch.object(asr, "_gigaam_installed", lambda: False):
@@ -83,13 +141,58 @@ class TranscribeTest(unittest.TestCase):
             self.assertIn("setup.sh", self.run_with({}, {}, ["a"])[0])
 
     def test_a_list_of_languages_is_a_choice_and_one_language_is_an_order(self):
-        for setting, npu_calls in (("az,ru,en", []), ("ru", ["ru"])):
-            seen = []
-            with mock.patch.object(asr, "WHISPER_LANGUAGE", setting), \
-                    mock.patch.object(asr, "_mem_available_gb", lambda: 2.0), \
-                    mock.patch.object(asr, "_npu", lambda paths, language, on_text: seen.append(language)):
-                self.run_with({}, {"a": "W"}, ["a"])
-            self.assertEqual(seen, npu_calls, setting)
+        for setting, npu_calls in (("az,ru,en", []), ("ru", ["ru"]), ("ES", ["es"]), (" es, ", ["es"]), ("es,ES", ["es"]),
+                                   (" , ", [None])):
+            self.assertEqual(self.npu_calls(NPU_ENDPOINT="http://127.0.0.1:9", WHISPER_LANGUAGE=setting), npu_calls, setting)
+
+    def test_whisper_gets_clean_codes(self):
+        seen = []
+        with mock.patch.multiple(asr, _mem_available_gb=lambda: 2.0, WHISPER_LANGUAGE="AZ, ru ,",
+                                 _whisper=lambda paths, language, on_text: seen.append(language)):
+            self.run_with({}, {}, ["a"])
+        self.assertEqual(seen, ["az,ru"])
+
+    def test_refuses_a_language_whisper_does_not_know(self):
+        for setting in ("spanish", "es,xx"):
+            with mock.patch.multiple(asr, _mem_available_gb=lambda: 2.0, WHISPER_LANGUAGE=setting):
+                notes = self.run_with({}, {"a": "W"}, ["a"])
+            self.assertEqual(self.results, [])
+            self.assertTrue(any("WHATSAPP_TRANSCRIBE_LANG" in note and repr(setting.split(",")[-1]) in note for note in notes), notes)
+        with mock.patch.object(asr, "WHISPER_LANGUAGE", "spanish"):  # GigaAM finds the language by itself
+            self.assertEqual(self.run_with({"a": "A"}, {}, ["a"]), [])
+
+    def test_the_language_codes_are_whispers(self):
+        try:
+            from faster_whisper.tokenizer import _LANGUAGE_CODES
+        except ImportError:
+            self.skipTest("faster-whisper has no build for this computer")
+        self.assertEqual(asr.WHISPER_LANGUAGES, set(_LANGUAGE_CODES))
+
+    def test_says_when_whisper_is_not_installed(self):
+        with mock.patch.multiple(asr, _whisper_installed=lambda: False, _gigaam_installed=lambda: False):
+            notes = self.run_with({}, {"a": "W"}, ["a"])
+        self.assertEqual((self.results, self.calls), ([], []))
+        self.assertIn("faster-whisper is not installed", notes[0])
+        self.assertIn("1 voice note(s) could not be transcribed", notes[-1])
+
+    def test_gigaam_is_not_started_without_ffmpeg(self):
+        with mock.patch.object(asr, "_ffmpeg_installed", lambda: False):
+            notes = self.run_with({"a": "A"}, {"a": "W"}, ["a"])
+        self.assertEqual([c[0] for c in self.calls], ["whisper"])
+        self.assertIn("ffmpeg", notes[0])
+
+    def test_a_note_a_model_could_not_do_is_reported_with_the_reason(self):
+        failures = []
+        notes = self.run_with({"a": "A", "b": ValueError("odd audio"), "c": ValueError("odd audio")}, {"b": "W"}, ["a", "b"],
+                              upgrade=["c"], on_gigaam_failure=failures.append)
+        self.assertEqual(self.results, [("a", "A", "gigaam"), ("b", "W", "whisper")])
+        self.assertEqual(failures, ["b", "c"])
+        self.assertEqual(notes, ["GigaAM could not do 2 voice note(s): odd audio"])
+        notes = self.run_with({"a": ValueError("odd audio"), "b": ValueError("too long")}, {"a": "W", "b": "W"}, ["a", "b"])
+        self.assertEqual(notes, ["GigaAM could not do 2 voice note(s): odd audio; too long"])
+        notes = self.run_with({"a": ValueError("odd audio")}, {"a": ValueError("no speech here")}, ["a"])
+        self.assertEqual(notes, ["GigaAM could not do 1 voice note(s): odd audio", "Whisper could not do 1 voice note(s): no speech here",
+                                 "1 voice note(s) could not be transcribed"])
 
     def test_gigaam_runs_where_free_memory_cannot_be_read(self):
         with mock.patch.object(asr, "_mem_available_gb", lambda: None):
@@ -100,7 +203,7 @@ class OneAtATimeTest(unittest.TestCase):
     """Holds on Windows too, where there is no fcntl."""
 
     def test_a_second_caller_waits_for_the_first(self):
-        path, order = os.path.join(tempfile.mkdtemp(), "lock"), []
+        path, order = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "lock"), []
         entered = threading.Event()
 
         def second():
@@ -119,6 +222,87 @@ class OneAtATimeTest(unittest.TestCase):
 
 
 class RunWorkerTest(unittest.TestCase):
+    def test_every_alphabet_survives_where_the_system_does_not_speak_utf_8(self):
+        # Both ends run in the odd locale: this process starts asr.py, which starts the real worker with a stand-in model.
+        said = "Привет, sabahınız xeyir, əziz dostum"
+        worker = (
+            "import sys; import asr_worker\n"
+            f"asr_worker.whisper = lambda language: lambda path: {said!a}\n"
+            "sys.argv = ['asr_worker.py', 'whisper']; asr_worker.main()\n"
+        )
+        code = (
+            "import asr, locale, sys; got = []\n"
+            f"error = asr._run_worker([sys.executable, '-c', {worker!r}], ['a', 'b'], None, lambda p, t: got.append((p, t)))\n"
+            "print(ascii((locale.getpreferredencoding(), got, error)))\n"
+        )
+        run = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(asr.__file__), capture_output=True, text=True,
+                             env=os.environ | {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        encoding, got, error = ast.literal_eval(run.stdout)
+        if encoding.lower().replace("-", "") in ("utf8", "cp65001"):
+            self.skipTest("this system speaks nothing but UTF-8")
+        self.assertEqual((got, error), ([("a", said), ("b", said)], None))
+
+    def test_a_failed_note_comes_back_with_its_reason(self):
+        worker = (
+            "import sys; sys.path.insert(0, {!r}); import asr_worker\n"
+            "def run(path):\n"
+            "    if path == 'b': raise ValueError('odd\\naudio ' + 'x' * 500)\n"
+            "    return path.upper()\n"
+            "asr_worker.whisper = lambda language: run\n"
+            "sys.argv = ['asr_worker.py', 'whisper']; asr_worker.main()\n"
+        ).format(os.path.dirname(asr.__file__))
+        got = []
+        error = asr._run_worker([sys.executable, "-c", worker], ["a", "b", "c"], None, lambda *note: got.append(note))
+        self.assertIsNone(error)
+        self.assertEqual([note[:2] for note in got], [("a", "A"), ("b", None), ("c", "C")])
+        self.assertTrue(got[1][2].startswith("ValueError: odd audio xxx"), got[1])
+        self.assertLess(len(got[1][2]), 250)
+
+    def test_the_note_at_which_a_loaded_model_dies_counts_as_failed(self):
+        script = (
+            "import json, os, sys\n"
+            "paths = json.load(sys.stdin)['paths']\n"
+            "{}print(json.dumps({{'ready': True}}), flush=True)\n"
+            "print(json.dumps({{'path': paths[0], 'text': 'A'}}), flush=True)\n"
+            "os._exit(9)\n"
+        )
+        for comment, failed in (("", ["b"]), ("#", [])):  # before it was loaded, no note is to blame
+            got = []
+            error = asr._run_worker([sys.executable, "-c", script.format(comment)], ["a", "b", "c"], None,
+                                    lambda path, text, error=None: got.append((path, error)))
+            self.assertIn("exit 9", error)
+            self.assertEqual([path for path, why in got if why], failed)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no signals")
+    def test_a_model_stopped_from_outside_blames_no_note(self):
+        """Ctrl+C, the service manager, or the system running out of memory."""
+        script = (
+            "import json, os, signal, sys\n"
+            "json.load(sys.stdin)\n"
+            "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+            "print(json.dumps({{'ready': True}}), flush=True)\n"
+            "os.kill(os.getpid(), {})\n"
+        )
+        for number, failed in ((2, []), (15, []), (9, []), (11, ["a"])):  # 11: the model itself crashed
+            got = []
+            error = asr._run_worker([sys.executable, "-c", script.format(number)], ["a", "b"], None,
+                                    lambda path, text, error=None: got.append(path))
+            self.assertIn(f"exit -{number}", error)
+            self.assertEqual(got, failed, number)
+
+    def test_the_note_at_which_a_model_hangs_counts_as_failed(self):
+        script = (
+            "import json, sys, time\n"
+            "json.load(sys.stdin)\n"
+            "print(json.dumps({'ready': True}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        got = []
+        with mock.patch.object(asr, "worker_seconds", lambda notes: .5):
+            asr._run_worker([sys.executable, "-c", script], ["a", "b"], None, lambda path, text, error=None: got.append(path))
+        self.assertEqual(got, ["a"])
+
     def test_a_slow_first_download_does_not_count_as_a_hang(self):
         script = (
             "import json, sys, time\n"

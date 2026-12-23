@@ -16,7 +16,7 @@ CREATE TABLE messages (
 
 class Store:
     def __init__(self, test):
-        self.dir = tempfile.mkdtemp()
+        self.dir = test.enterContext(tempfile.TemporaryDirectory())
         self.db = os.path.join(self.dir, "messages.db")
         self.con = sqlite3.connect(self.db)
         self.con.executescript(SCHEMA)
@@ -42,6 +42,13 @@ class Store:
             os.makedirs(os.path.join(self.dir, chat_jid), exist_ok=True)
             open(os.path.join(self.dir, chat_jid, filename), "wb").close()
         return os.path.join(self.dir, chat_jid, filename or "")
+
+    def mark(self, id, status):
+        """What the bridge does when a message is edited or deleted. Stores of older bridges lack the column."""
+        if "status" not in {row[1] for row in self.con.execute("PRAGMA table_info(messages)")}:
+            self.con.execute("ALTER TABLE messages ADD COLUMN status TEXT")
+        self.con.execute("UPDATE messages SET status=? WHERE id=?", (status, id))
+        self.con.commit()
 
     def transcript(self, id):
         return self.con.execute("SELECT transcription, transcription_model FROM messages WHERE id=?", (id,)).fetchone()
