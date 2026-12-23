@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -1088,17 +1089,17 @@ func statusHandler(c connState) http.HandlerFunc {
 	}
 }
 
-// Start a REST API server to expose the WhatsApp client functionality
 // The API has no authentication, so it must not be reachable from other hosts.
 func listenAddr(port int) string {
 	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
-	http.HandleFunc("/api/status", statusHandler(client))
+func restHandler(client *whatsmeow.Client, messageStore *MessageStore) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", statusHandler(client))
 
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1144,7 +1145,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1197,7 +1198,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// Handler for requesting a media retry: ask WhatsApp to re-serve media whose
 	// CDN copy expired (403) or is gone (410). Asynchronous — the file lands via
 	// the *events.MediaRetry handler when the phone responds.
-	http.HandleFunc("/api/media-retry", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/media-retry", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -1233,7 +1234,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 	// Handler for requesting an on-demand history re-sync. Non-destructive: the
 	// history-sync handler INSERT-OR-REPLACEs, so re-runs are safe.
-	http.HandleFunc("/api/resync-history", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/resync-history", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -1266,13 +1267,35 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
-	// Start the server
+	return localOnly(mux)
+}
+
+// Loopback alone does not keep web pages out: a browser on this machine sends
+// cross-site POSTs without asking, and a hostile domain can resolve to 127.0.0.1.
+// Browsers always put Origin on those POSTs and the real domain in Host. The MCP
+// server sends neither.
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = r.Host
+		}
+		_, fromBrowser := r.Header["Origin"]
+		if fromBrowser || !(host == "127.0.0.1" || strings.EqualFold(host, "localhost")) {
+			http.Error(w, "Only local programs may use this API", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	serverAddr := listenAddr(port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.ListenAndServe(serverAddr, restHandler(client, messageStore)); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()

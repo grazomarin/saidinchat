@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -252,6 +253,48 @@ func TestStatusHandler(t *testing.T) {
 	got := strings.TrimSpace(rec.Body.String())
 	if want := `{"connected":true,"logged_in":false}`; got != want {
 		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+// A web page can reach a loopback port: browsers send cross-site POSTs without
+// asking first, and a hostile domain can resolve to 127.0.0.1.
+func TestRESTHandlerRefusesBrowsersAndForeignHosts(t *testing.T) {
+	handler := restHandler(newTestClient(t), newTestStore(t))
+	send := `{"recipient":"15550100","message":"hi"}`
+
+	serve := func(method, path, body, host string, header map[string]string) int {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Host = host
+		for k, v := range header {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	for _, path := range []string{"/api/send", "/api/download", "/api/media-retry", "/api/resync-history", "/api/status"} {
+		for _, origin := range []string{"https://evil.example", "http://localhost:3000", "null", ""} {
+			got := serve(http.MethodPost, path, send, "127.0.0.1:8090", map[string]string{"Origin": origin, "Content-Type": "text/plain"})
+			if got != http.StatusForbidden {
+				t.Errorf("POST %s with Origin %q = %d, want 403", path, origin, got)
+			}
+		}
+		for _, host := range []string{"evil.example", "evil.example:8090", "localhost.evil.example:8090", "127.0.0.1.evil.example", ""} {
+			if got := serve(http.MethodPost, path, send, host, nil); got != http.StatusForbidden {
+				t.Errorf("POST %s with Host %q = %d, want 403", path, host, got)
+			}
+		}
+	}
+
+	for _, host := range []string{"localhost:8090", "127.0.0.1:8090", "localhost", "127.0.0.1", "LOCALHOST:8090"} {
+		if got := serve(http.MethodGet, "/api/status", "", host, nil); got != http.StatusOK {
+			t.Errorf("GET /api/status with Host %q = %d, want 200", host, got)
+		}
+		// 500 is "Not connected to WhatsApp": the request got through to the sender.
+		if got := serve(http.MethodPost, "/api/send", send, host, nil); got != http.StatusInternalServerError {
+			t.Errorf("POST /api/send with Host %q = %d, want 500", host, got)
+		}
 	}
 }
 
