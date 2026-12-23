@@ -170,6 +170,22 @@ The bridge exits with a distinct code when a restart cannot help, so a service m
 
 With systemd, set `RestartPreventExitStatus=3 4` next to `Restart=always`.
 
+### Sharing one server between clients
+
+Over stdio every client starts its own copy of the Python server. If you keep many sessions open, run one copy for all of them instead:
+
+```bash
+WHATSAPP_MCP_TOKEN="a long random text" uv --directory whatsapp-mcp-server run main.py --http
+```
+
+It listens on `http://127.0.0.1:18083/mcp` (`WHATSAPP_MCP_PORT` changes the port) and only on this computer. It refuses anyone who does not send the header `Authorization: Bearer <token>`, because its tools can send messages. In Claude Code:
+
+```bash
+claude mcp add --scope user --transport http whatsapp http://127.0.0.1:18083/mcp --header "Authorization: Bearer <token>"
+```
+
+Open sessions carry on after the server restarts. A transcription that was running stops, and asking again picks up where it ended.
+
 ### Media Handling Features
 
 The MCP server supports both sending and receiving various media types:

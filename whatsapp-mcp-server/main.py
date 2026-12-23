@@ -1,5 +1,7 @@
+import sys
 from typing import List, Dict, Any, Optional
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
+import shared
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -20,10 +22,10 @@ from transcribe import (
 )
 from read_chat import read_chat as whatsapp_read_chat
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+mcp = MCPServer("whatsapp", middleware=[shared.keep_alive])
+tool = shared.plain_tool(mcp)
 
-@mcp.tool()
+@tool
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
 
@@ -36,7 +38,7 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
     contacts = whatsapp_search_contacts(query)
     return contacts
 
-@mcp.tool()
+@tool
 def list_messages(
     after: Optional[str] = None,
     before: Optional[str] = None,
@@ -80,7 +82,7 @@ def list_messages(
     )
     return messages
 
-@mcp.tool()
+@tool
 def list_chats(
     query: Optional[str] = None,
     limit: int = 20,
@@ -106,7 +108,7 @@ def list_chats(
     )
     return chats
 
-@mcp.tool()
+@tool
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
 
@@ -120,7 +122,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
     chat = whatsapp_get_chat(chat_jid, include_last_message)
     return chat
 
-@mcp.tool()
+@tool
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by sender phone number.
     
@@ -130,7 +132,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
     return chat
 
-@mcp.tool()
+@tool
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
     """Get all WhatsApp chats involving the contact.
     
@@ -142,7 +144,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     chats = whatsapp_get_contact_chats(jid, limit, page)
     return chats
 
-@mcp.tool()
+@tool
 def get_last_interaction(jid: str) -> str:
     """Get the most recent WhatsApp message from or to the contact, in any chat.
 
@@ -152,7 +154,7 @@ def get_last_interaction(jid: str) -> str:
     message = whatsapp_get_last_interaction(jid)
     return message
 
-@mcp.tool()
+@tool
 def get_message_context(
     message_id: str,
     before: int = 5,
@@ -168,7 +170,7 @@ def get_message_context(
     context = whatsapp_get_message_context(message_id, before, after)
     return context
 
-@mcp.tool()
+@tool
 def send_message(
     recipient: str,
     message: str
@@ -199,7 +201,7 @@ def send_message(
         "message": status_message
     }
 
-@mcp.tool()
+@tool
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
@@ -219,7 +221,7 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@tool
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
     
@@ -237,7 +239,7 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@tool
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
@@ -262,7 +264,7 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "message": "Failed to download media"
         }
 
-@mcp.tool()
+@tool
 def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> Dict[str, Any]:
     """Transcribe a single WhatsApp voice note to text.
 
@@ -277,7 +279,7 @@ def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> D
     """
     return whatsapp_transcribe_message(message_id, chat_jid, force=force)
 
-@mcp.tool()
+@tool
 def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
     """Transcribe the voice notes in a chat that still need it (most recent first).
 
@@ -292,7 +294,7 @@ def transcribe_chat(chat_jid: str, limit: int = 50) -> Dict[str, Any]:
     """
     return whatsapp_transcribe_chat(chat_jid, limit=limit)
 
-@mcp.tool()
+@tool
 def read_chat(
     chat: str,
     day: str = "today",
@@ -324,5 +326,7 @@ def read_chat(
         return str(error)
 
 if __name__ == "__main__":
-    # Initialize and run the server
-    mcp.run(transport='stdio')
+    if "--http" in sys.argv[1:]:
+        shared.serve(mcp)
+    else:
+        mcp.run(transport='stdio')

@@ -1,0 +1,97 @@
+"""One server for every MCP client on this computer, over HTTP on the loopback address.
+
+Over stdio each client starts a copy of its own, about 45 MB each. Clients that share this one need
+its address and the token.
+"""
+import asyncio
+import contextlib
+import functools
+import hmac
+import os
+import sys
+import threading
+import time
+
+BEAT = 25  # seconds. Claude Code gives up on an HTTP call after five minutes without a sign of progress.
+
+
+async def keep_alive(ctx, call_next):
+    """Tell the client now and then that a long call, such as a transcription, is still going."""
+    if ctx.method != "tools/call":
+        return await call_next(ctx)
+    started = time.monotonic()
+
+    async def beat():
+        with contextlib.suppress(Exception):  # the client may be gone
+            while True:
+                await asyncio.sleep(BEAT)
+                await ctx.session.report_progress(round(time.monotonic() - started, 1))
+
+    beating = asyncio.create_task(beat())
+    try:
+        return await call_next(ctx)
+    finally:
+        beating.cancel()
+
+
+def plain_tool(mcp):
+    """A decorator for tools that answer in compact text and say why they failed.
+
+    Without it the SDK holds results to the annotated type, which our dataclasses don't match, sends
+    them twice, indents them, and hides the reason of an exception from the client.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+    from pydantic_core import to_json
+
+    def compact(value):
+        return value if value is None or isinstance(value, str) else to_json(value).decode()
+
+    def tool(function):
+        @functools.wraps(function)
+        def explained(*args, **kwargs):
+            try:
+                result = function(*args, **kwargs)
+                return [compact(item) for item in result] if isinstance(result, list) else compact(result)
+            except Exception as error:
+                raise ToolError(str(error)) from error
+
+        mcp.add_tool(explained, structured_output=False)
+        return function
+
+    return tool
+
+
+def require_token(app, token):
+    """Any program or web page on this computer can reach the port, and the tools send messages."""
+    from starlette.responses import PlainTextResponse
+    expected = f"Bearer {token}".encode()
+
+    async def guarded(scope, receive, send):
+        if scope["type"] == "http" and not hmac.compare_digest(dict(scope["headers"]).get(b"authorization", b""), expected):
+            app_or_refusal = PlainTextResponse("Unauthorized", 401)
+        else:
+            app_or_refusal = app
+        await app_or_refusal(scope, receive, send)
+
+    return guarded
+
+
+def serve(mcp):
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            # A tool runs in a thread, which nothing can interrupt, and a transcription takes minutes.
+            # Finished transcripts are already saved.
+            leave = threading.Timer(5, os._exit, [0])
+            leave.daemon = True
+            leave.start()
+            super().handle_exit(sig, frame)
+
+    token, port = os.environ.get("WHATSAPP_MCP_TOKEN", "").strip(), int(os.environ.get("WHATSAPP_MCP_PORT") or 18083)
+    if not token:
+        sys.exit("Set WHATSAPP_MCP_TOKEN to a long random text. Every client has to send it.")
+    # Stateless, so that open chats go on after a restart. The SDK refuses foreign Host and Origin headers.
+    app = mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+    Server(uvicorn.Config(require_token(app, token), host="127.0.0.1", port=port, log_level="warning",
+                          timeout_graceful_shutdown=3)).run()
