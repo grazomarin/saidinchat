@@ -39,6 +39,19 @@ def _ago(seconds):
     return "just now"
 
 
+def _service():
+    """What systemd says about the bridge, or {} when it does not run as a service here."""
+    try:
+        shown = subprocess.run(
+            ["systemctl", "--user", "show", "whatsapp-bridge", "-p", "LoadState", "-p", "ActiveState", "-p", "ExecMainStatus"],
+            capture_output=True, text=True,
+        ).stdout
+    except OSError:
+        return {}
+    unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    return {} if unit.get("LoadState") == "not-found" else unit
+
+
 def bridge_status():
     """One line: whether the bridge is receiving, and when the last message was stored."""
     try:
@@ -46,18 +59,14 @@ def bridge_status():
         if reply.get("connected") and reply.get("logged_in"):
             state = "connected."
         else:
-            state = "running but NOT connected to WhatsApp. Try: systemctl --user restart whatsapp-bridge."
+            how = "systemctl --user restart whatsapp-bridge" if _service() else "stop the bridge and start it again"
+            state = f"running but NOT connected to WhatsApp. Try: {how}."
     except (requests.RequestException, ValueError):
-        try:
-            shown = subprocess.run(
-                ["systemctl", "--user", "show", "whatsapp-bridge", "-p", "ActiveState", "-p", "ExecMainStatus"],
-                capture_output=True, text=True,
-            ).stdout
-        except OSError:
-            shown = ""
-        unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+        unit = _service()
         active = unit.get("ActiveState", "unknown")
-        if active in ("active", "activating"):
+        if not unit:
+            state = "DOWN. Start it in a terminal, in the whatsapp-bridge folder; it says there if something is wrong."
+        elif active in ("active", "activating"):
             state = "starting, not answering yet."
         else:
             advice = EXIT_ADVICE.get(int(unit.get("ExecMainStatus") or 0))

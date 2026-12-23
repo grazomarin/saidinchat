@@ -3,7 +3,7 @@
 GigaAM runs first. Whatever it does not finish goes to Whisper: the NPU server
 when it answers, else faster-whisper on the CPU.
 """
-import fcntl
+import contextlib
 import json
 import os
 import subprocess
@@ -13,6 +13,12 @@ import threading
 
 import requests
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(HERE, "asr_worker.py")
 GIGAAM_DIR = os.path.join(HERE, "gigaam")
@@ -20,11 +26,35 @@ GIGAAM_PYTHON = os.path.join(GIGAAM_DIR, ".venv", "bin", "python")
 GIGAAM_MODEL_DIR = os.environ.get("WHATSAPP_GIGAAM_MODEL_DIR") or os.path.join(GIGAAM_DIR, "model")
 GIGAAM_MIN_FREE_GB = float(os.environ.get("WHATSAPP_GIGAAM_MIN_FREE_GB", "4"))
 BACKEND = os.environ.get("WHATSAPP_ASR_BACKEND", "auto")  # auto | gigaam | npu | cpu
-# Whisper only. Unset: the worker picks a language per note.
+# Whisper only. One language ("es") is used for every note, a list ("az,ru,en") limits the guess
+# to those, and unset leaves the guess to Whisper.
 WHISPER_LANGUAGE = os.environ.get("WHATSAPP_TRANSCRIBE_LANG") or None
 NPU_ENDPOINT = os.environ.get("WHATSAPP_ASR_ENDPOINT", "http://127.0.0.1:52625/v1/audio/transcriptions")
 # One model in memory at a time across every session on this machine.
 LOCK_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "whatsapp-mcp-asr.lock")
+LOADING_SECONDS = 3600  # the first use downloads the model
+
+
+def worker_seconds(notes):
+    """How long a worker may take over this many notes once its model is loaded."""
+    return 300 + 120 * notes
+
+
+@contextlib.contextmanager
+def one_at_a_time(path):
+    """Hold a lock file that other processes respect too. Closing the file releases it."""
+    with open(path, "a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)  # gives up after ten seconds
+                    break
+                except OSError:
+                    continue
+        yield
 
 
 def _gigaam_installed():
@@ -32,11 +62,12 @@ def _gigaam_installed():
 
 
 def _mem_available_gb():
-    with open("/proc/meminfo") as f:
+    """Free memory, or None where the system does not say (macOS, Windows)."""
+    with contextlib.suppress(OSError), open("/proc/meminfo") as f:
         for line in f:
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) / 1048576
-    return 0.0
+    return None
 
 
 def gigaam_blocker():
@@ -46,7 +77,7 @@ def gigaam_blocker():
     if not _gigaam_installed():
         return "not installed (run gigaam/setup.sh)"
     free = _mem_available_gb()
-    if free < GIGAAM_MIN_FREE_GB:
+    if free is not None and free < GIGAAM_MIN_FREE_GB:
         return f"{free:.1f} GB of memory free, it needs {GIGAAM_MIN_FREE_GB:g} GB"
     return None
 
@@ -64,7 +95,7 @@ def _collect(argv, paths, language, on_text, env):
     with tempfile.TemporaryFile() as stderr, subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env
     ) as proc:
-        watchdog = threading.Timer(300 + 120 * len(paths), proc.kill)
+        watchdog = threading.Timer(LOADING_SECONDS, proc.kill)
         watchdog.start()
         try:
             try:
@@ -74,7 +105,12 @@ def _collect(argv, paths, language, on_text, env):
                 pass
             for line in proc.stdout:
                 item = json.loads(line)
-                on_text(item["path"], item["text"])
+                if "ready" in item:
+                    watchdog.cancel()
+                    watchdog = threading.Timer(worker_seconds(len(paths)), proc.kill)
+                    watchdog.start()
+                else:
+                    on_text(item["path"], item["text"])
             code = proc.wait()
         finally:
             watchdog.cancel()
@@ -122,6 +158,7 @@ def transcribe(paths, on_result, language=None, upgrade=(), wanted=None):
     Returns a list of notes on anything that did not go to plan.
     """
     language = language or WHISPER_LANGUAGE
+    one_language = language if language and "," not in language else None
     todo, notes = list(paths), []
 
     def run(model, step, batch):
@@ -129,21 +166,20 @@ def transcribe(paths, on_result, language=None, upgrade=(), wanted=None):
             if path in todo:
                 todo.remove(path)
             on_result(path, text, model)
-        return step(batch, language, on_text)
+        return step(batch, one_language if step is _npu else language, on_text)
 
-    with open(LOCK_PATH, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with one_at_a_time(LOCK_PATH):
         if wanted:
             todo, upgrade = [p for p in todo if wanted(p)], [p for p in upgrade if wanted(p)]
         if BACKEND in ("auto", "gigaam") and (todo or upgrade):
             blocker = gigaam_blocker()
             error = None if blocker else run("gigaam", _gigaam, todo + list(upgrade))
-            if blocker:
+            if blocker and (BACKEND == "gigaam" or _gigaam_installed()):
                 notes.append(f"GigaAM not used: {blocker}")
             elif error:
                 notes.append(f"GigaAM stopped early: {error}")
-        # The NPU server cannot restrict Whisper's language guess, so auto uses it only with a set language.
-        if (BACKEND == "npu" or (BACKEND == "auto" and language)) and todo:
+        # The NPU server cannot restrict Whisper's language guess, so auto uses it only with one set language.
+        if (BACKEND == "npu" or (BACKEND == "auto" and one_language)) and todo:
             error = run("whisper-npu", _npu, list(todo))
             if error and BACKEND == "npu":
                 notes.append(f"NPU Whisper stopped early: {error}")

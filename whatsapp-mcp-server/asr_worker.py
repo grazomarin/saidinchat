@@ -2,8 +2,10 @@
 
 Runs under the MCP server's interpreter for Whisper and under gigaam/.venv for GigaAM.
 
-    asr_worker.py whisper            < {"paths": [...], "language": "az" | null}
+    asr_worker.py whisper            < {"paths": [...], "language": "az" | "az,ru,en" | null}
     asr_worker.py gigaam <model_dir> < {"paths": [...]}
+
+The first line of output says that the model is loaded.
 """
 import json
 import os
@@ -11,13 +13,19 @@ import subprocess
 import sys
 
 WHISPER_MODEL = os.environ.get("WHATSAPP_WHISPER_MODEL", "large-v3-turbo")
-# Whisper's unrestricted guess lands on unrelated languages for clips of a few seconds.
-LANGUAGES = ("az", "ru", "en")
 
 
-def pick_language(probs):
+def named_languages(setting):
+    return [code.strip().lower() for code in (setting or "").split(",") if code.strip()]
+
+
+def pick_language(probs, setting):
+    """The likeliest of the named languages, or None when none are named.
+
+    Whisper's unrestricted guess lands on unrelated languages for clips of a few seconds, so naming
+    the two or three languages you speak helps."""
     probs = dict(probs or [])
-    return max(LANGUAGES, key=lambda code: probs.get(code, 0.0))
+    return max(named_languages(setting), key=lambda code: probs.get(code, 0.0), default=None)
 
 
 def whisper(language):
@@ -27,9 +35,9 @@ def whisper(language):
 
     def run(path):
         lang = language
-        if not lang:
+        if len(named_languages(language)) > 1:
             _, info = model.transcribe(path, beam_size=1, vad_filter=True)
-            lang = pick_language(info.all_language_probs)
+            lang = pick_language(info.all_language_probs, language)
         segments, _ = model.transcribe(path, beam_size=5, vad_filter=True, language=lang)
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -71,8 +79,10 @@ def main():
     out = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)  # asr.py parses stdout, so library prints go to stderr
     request = json.load(sys.stdin)
-    os.nice(10)
+    if hasattr(os, "nice"):  # not on Windows
+        os.nice(10)
     run = gigaam(sys.argv[2]) if sys.argv[1] == "gigaam" else whisper(request.get("language"))
+    print(json.dumps({"ready": True}), file=out, flush=True)
     for path in request["paths"]:
         try:
             text = run(path)

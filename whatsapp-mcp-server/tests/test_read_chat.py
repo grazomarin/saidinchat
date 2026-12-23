@@ -149,12 +149,22 @@ class BridgeStatusTest(unittest.TestCase):
         self.assertIn("scan the QR code", self.status(refused, "ActiveState=failed\nExecMainStatus=3\n"))
         self.assertIn("systemctl --user start", self.status(refused, "ActiveState=inactive\nExecMainStatus=0\n"))
 
+    def test_down_with_no_service_says_how_to_start_the_bridge_by_hand(self):
+        def refused(*a, **k):
+            raise requests.ConnectionError()
+        line = self.status(refused, "LoadState=not-found\nActiveState=inactive\nExecMainStatus=0\n")
+        self.assertIn("DOWN", line)
+        self.assertIn("whatsapp-bridge folder", line)
+        self.assertNotIn("systemctl", line)
+
     def test_down_without_systemd_still_answers(self):
         def refused(*a, **k):
             raise requests.ConnectionError()
         with mock.patch.object(requests, "get", refused), \
                 mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()):
-            self.assertIn("DOWN", read_chat.bridge_status())
+            line = read_chat.bridge_status()
+        self.assertIn("DOWN", line)
+        self.assertNotIn("systemctl", line)
 
 
 if __name__ == "__main__":

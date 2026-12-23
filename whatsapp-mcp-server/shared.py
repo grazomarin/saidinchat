@@ -49,7 +49,8 @@ def plain_tool(mcp):
     def tool(function):
         @functools.wraps(function)
         def explained(*args, **kwargs):
-            time.tzset()  # the laptop may have moved to another time zone since the server started
+            if hasattr(time, "tzset"):  # not on Windows
+                time.tzset()  # the laptop may have moved to another time zone since the server started
             try:
                 result = function(*args, **kwargs)
                 return [compact(item) for item in result] if isinstance(result, list) else compact(result)

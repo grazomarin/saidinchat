@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -64,7 +66,6 @@ class TranscribeTest(unittest.TestCase):
         self.assertEqual(self.results, [])
         self.assertIn("1 voice note", notes[-1])
 
-
     def test_npu_whisper_is_skipped_unless_a_language_is_given(self):
         seen = []
         with mock.patch.object(asr, "_mem_available_gb", lambda: 2.0), \
@@ -75,7 +76,65 @@ class TranscribeTest(unittest.TestCase):
         self.assertEqual(seen, [None])
 
 
+    def test_says_nothing_about_gigaam_to_people_who_never_installed_it(self):
+        with mock.patch.object(asr, "_gigaam_installed", lambda: False):
+            self.assertEqual(self.run_with({}, {"a": "W"}, ["a"]), [])
+            asr.BACKEND = "gigaam"
+            self.assertIn("setup.sh", self.run_with({}, {}, ["a"])[0])
+
+    def test_a_list_of_languages_is_a_choice_and_one_language_is_an_order(self):
+        for setting, npu_calls in (("az,ru,en", []), ("ru", ["ru"])):
+            seen = []
+            with mock.patch.object(asr, "WHISPER_LANGUAGE", setting), \
+                    mock.patch.object(asr, "_mem_available_gb", lambda: 2.0), \
+                    mock.patch.object(asr, "_npu", lambda paths, language, on_text: seen.append(language)):
+                self.run_with({}, {"a": "W"}, ["a"])
+            self.assertEqual(seen, npu_calls, setting)
+
+    def test_gigaam_runs_where_free_memory_cannot_be_read(self):
+        with mock.patch.object(asr, "_mem_available_gb", lambda: None):
+            self.assertIsNone(asr.gigaam_blocker())
+
+
+class OneAtATimeTest(unittest.TestCase):
+    """Holds on Windows too, where there is no fcntl."""
+
+    def test_a_second_caller_waits_for_the_first(self):
+        path, order = os.path.join(tempfile.mkdtemp(), "lock"), []
+        entered = threading.Event()
+
+        def second():
+            entered.set()
+            with asr.one_at_a_time(path):
+                order.append("second")
+
+        with asr.one_at_a_time(path):
+            other = threading.Thread(target=second)
+            other.start()
+            entered.wait(5)
+            time.sleep(0.3)
+            order.append("first")
+        other.join(15)
+        self.assertEqual(order, ["first", "second"])
+
+
 class RunWorkerTest(unittest.TestCase):
+    def test_a_slow_first_download_does_not_count_as_a_hang(self):
+        script = (
+            "import json, sys, time\n"
+            "paths = json.load(sys.stdin)['paths']\n"
+            "time.sleep(1.2)\n"
+            "print(json.dumps({'ready': True}), flush=True)\n"
+            "print(json.dumps({'path': paths[0], 'text': 'A'}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        got, started = [], time.monotonic()
+        with mock.patch.object(asr, "worker_seconds", lambda notes: 1):
+            error = asr._run_worker([sys.executable, "-c", script], ["a"], None, lambda p, t: got.append(t))
+        self.assertEqual(got, ["A"])
+        self.assertTrue(error)
+        self.assertLess(time.monotonic() - started, 15)
+
     def test_a_worker_that_cannot_start_is_an_error_not_a_crash(self):
         error = asr._run_worker(["/nonexistent/python"], ["a"], None, lambda p, t: None)
         self.assertIn("FileNotFoundError", error)
