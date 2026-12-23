@@ -76,7 +76,7 @@ func TestStoreMessageKeepsTranscription(t *testing.T) {
 func TestBareUser(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"14155550001@s.whatsapp.net", "14155550001"},
-		{"15550001000042@lid", "15550001000042"},
+		{"100000000000002@lid", "100000000000002"},
 		{"12345@g.us", "12345"},
 		{"14155550001", "14155550001"}, // already bare
 		{"", ""},
