@@ -1,0 +1,31 @@
+name: Something does not work
+description: Report a bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out real messages, names, phone numbers and QR codes. For security problems, use **Security → Report a vulnerability** instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, what did you expect, and what happened?
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, macOS, Windows]
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Assistant
+      placeholder: Claude Code, Claude Desktop, Codex, Cursor, ...
+  - type: textarea
+    id: status
+    attributes:
+      label: First line that read_chat prints, and the last lines of the bridge
+      description: The first line says whether the bridge is connected. Remove names and numbers.
+      render: text

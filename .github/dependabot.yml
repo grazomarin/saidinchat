@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /whatsapp-bridge
+    schedule: {interval: weekly}
+    groups: {bridge: {patterns: ["*"]}}
+  - package-ecosystem: uv
+    directory: /whatsapp-mcp-server
+    schedule: {interval: monthly}
+    groups: {server: {patterns: ["*"]}}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: monthly}
+    groups: {actions: {patterns: ["*"]}}
