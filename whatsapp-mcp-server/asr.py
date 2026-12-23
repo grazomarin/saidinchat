@@ -114,10 +114,11 @@ def _whisper(paths, language, on_text):
     return _run_worker([sys.executable, WORKER, "whisper"], paths, language, on_text)
 
 
-def transcribe(paths, on_result, language=None, upgrade=()):
+def transcribe(paths, on_result, language=None, upgrade=(), wanted=None):
     """Transcribe audio files, calling on_result(path, text, model) as each one finishes.
 
     `upgrade` holds notes that already have a Whisper transcript, so only GigaAM gets them.
+    `wanted(path)` is asked once it is this call's turn, because another call may have done the note meanwhile.
     Returns a list of notes on anything that did not go to plan.
     """
     language = language or WHISPER_LANGUAGE
@@ -132,6 +133,8 @@ def transcribe(paths, on_result, language=None, upgrade=()):
 
     with open(LOCK_PATH, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if wanted:
+            todo, upgrade = [p for p in todo if wanted(p)], [p for p in upgrade if wanted(p)]
         if BACKEND in ("auto", "gigaam") and (todo or upgrade):
             blocker = gigaam_blocker()
             error = None if blocker else run("gigaam", _gigaam, todo + list(upgrade))

@@ -15,7 +15,11 @@ def _connect():
     columns = {row[1] for row in con.execute("PRAGMA table_info(messages)")}
     for column in ("transcription", "transcription_model"):
         if column not in columns:
-            con.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+            try:
+                con.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another call has just added it
+                    raise
     con.commit()
     return con
 
@@ -69,7 +73,15 @@ def transcribe_messages(keys, language=None, force=False):
             owner[path] = (message_id, chat_jid)
             (upgrade if done else fresh).append(path)
 
-        models = []
+        models, done_elsewhere = [], []
+
+        def wanted(path):
+            text, model = con.execute("SELECT transcription, transcription_model FROM messages WHERE id=? AND chat_jid=?",
+                                      owner[path]).fetchone()
+            if force or model != "gigaam" and (path in upgrade or not text and model is None):
+                return True
+            done_elsewhere.append(path)
+            return False
 
         def save(path, text, model):
             con.execute("UPDATE messages SET transcription=?, transcription_model=? WHERE id=? AND chat_jid=?",
@@ -77,7 +89,9 @@ def transcribe_messages(keys, language=None, force=False):
             con.commit()
             models.append(model)
 
-        notes = asr.transcribe(fresh, save, language=language, upgrade=upgrade) if owner else []
+        notes = asr.transcribe(fresh, save, language=language, upgrade=upgrade, wanted=wanted) if owner else []
+        if done_elsewhere:
+            notes.append(f"{len(done_elsewhere)} voice note(s) were transcribed by another call meanwhile")
         return {"transcribed": len(models), "unavailable": unavailable, "models": sorted(set(models)), "notes": notes}
     finally:
         con.close()

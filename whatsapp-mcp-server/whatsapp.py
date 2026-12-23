@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 import json
 import audio
 
@@ -796,118 +797,58 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     return get_chat(row[0] if row else f"{sender_phone_number}@s.whatsapp.net")
 
 
-def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+def _send(payload, seconds) -> Tuple[bool, str]:
+    """Hand a message to the bridge and wait at most this long for its answer."""
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "message": message,
-        }
-        
-        response = requests.post(url, json=payload)
-        
-        # Check if the request was successful
+        response = requests.post(f"{WHATSAPP_API_BASE_URL}/send", json=payload, timeout=(5, seconds))
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
     except requests.RequestException as e:
+        # These two happen after the bridge was reached, so it may have passed the message on.
+        if e.args and isinstance(e.args[0], (ReadTimeoutError, ProtocolError)):
+            return False, "The bridge did not answer. The message may still have been sent, so check the chat before sending it again."
         return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+
+def send_message(recipient: str, message: str) -> Tuple[bool, str]:
+    if not recipient:
+        return False, "Recipient must be provided"
+    return _send({"recipient": recipient, "message": message}, 120)  # WhatsApp itself may take 75 seconds
 
 def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
-    try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-        
-        if not media_path:
-            return False, "Media path must be provided"
-        
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = requests.post(url, json=payload)
-        
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
-    except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+    if not recipient:
+        return False, "Recipient must be provided"
+    if not media_path:
+        return False, "Media path must be provided"
+    if not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}"
+    return _send({"recipient": recipient, "media_path": media_path}, 600)
 
 def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
-    temp_ogg_path = None
+    if not recipient:
+        return False, "Recipient must be provided"
+    if not media_path:
+        return False, "Media path must be provided"
+    if not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}"
+    if media_path.endswith(".ogg"):
+        return _send({"recipient": recipient, "media_path": media_path}, 600)
+
     try:
-        # Validate input
-        if not recipient:
-            return False, "Recipient must be provided"
-
-        if not media_path:
-            return False, "Media path must be provided"
-
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        if not media_path.endswith(".ogg"):
-            try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-                temp_ogg_path = media_path
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-
-        response = requests.post(url, json=payload)
-
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-
-    except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
-    except json.JSONDecodeError:
-        return False, f"Error parsing response: {response.text}"
+        temp_ogg_path = audio.convert_to_opus_ogg_temp(media_path)
     except Exception as e:
-        return False, f"Unexpected error: {str(e)}"
+        return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
+    try:
+        return _send({"recipient": recipient, "media_path": temp_ogg_path}, 600)
     finally:
-        # Clean up the temp .ogg produced by the conversion above. The bridge
-        # has already read the file by the time the request returns, so this
-        # runs on every exit path (success or error) to avoid leaking temp files.
-        if temp_ogg_path and os.path.isfile(temp_ogg_path):
-            try:
-                os.remove(temp_ogg_path)
-            except OSError as e:
-                _log(f"Failed to remove temp audio file {temp_ogg_path}: {e}")
+        # The bridge reads the file before it sends, so it is no longer needed.
+        try:
+            os.remove(temp_ogg_path)
+        except OSError as e:
+            _log(f"Failed to remove temp audio file {temp_ogg_path}: {e}")
 
 def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     """Download media from a message and return the local file path.
