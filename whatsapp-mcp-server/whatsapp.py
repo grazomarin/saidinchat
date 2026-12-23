@@ -342,8 +342,11 @@ def list_messages(
             params.extend(chat_jids)
             
         if query:
-            where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
-            params.append(f"%{query}%")
+            # Voice notes are searched by their transcript. The column is missing until the first one is made.
+            texts = ["content"] + [row[1] for row in cursor.execute("PRAGMA table_info(messages)") if row[1] == "transcription"]
+            conn.create_function("fold", 1, _fold, deterministic=True)
+            where_clauses.append("(" + " OR ".join(f"instr(fold(messages.{text}), ?) > 0" for text in texts) + ")")
+            params.extend([_fold(query)] * len(texts))
 
         copy_clause, copy_params = not_a_copy(chat_jids)
         where_clauses.append(copy_clause)

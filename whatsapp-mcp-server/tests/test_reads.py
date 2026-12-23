@@ -192,6 +192,32 @@ class ReadsTest(unittest.TestCase):
             self.assertEqual([c.name for c in whatsapp.search_contacts(query)], ["İnci Qılınc"], query)
 
 
+class SearchTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(self)
+        self.store.chat(PHONE, "Test Contact")
+        self.store.message("t1", PHONE, content="İclas SAAT ikidə")
+        self.store.message("t2", PHONE, content="100% sure", timestamp="2026-07-01 09:01:00+00:00")
+        self.store.message("v1", PHONE, media_type="audio", timestamp="2026-07-01 09:02:00+00:00")
+
+    def found(self, query):
+        return [m_id for m_id in ("t1", "t2", "v1")
+                if any(text in line for text in {"t1": ["SAAT"], "t2": ["100%"], "v1": ["voice note", "deposit"]}[m_id]
+                       for line in (whatsapp.list_messages(query=query, include_context=False) or "").splitlines())]
+
+    def test_ignores_case_in_every_alphabet_and_takes_signs_literally(self):
+        self.assertEqual(self.found("iclas saat"), ["t1"])
+        self.assertEqual(self.found("0%"), ["t2"])
+        self.assertEqual(self.found("_"), [])
+
+    def test_finds_what_was_said_in_a_voice_note(self):
+        self.assertEqual(self.found("deposit"), [])  # no note was ever transcribed: the column does not exist yet
+        self.store.con.execute("ALTER TABLE messages ADD COLUMN transcription TEXT")
+        self.store.con.execute("UPDATE messages SET transcription = 'She takes the Deposit in cash' WHERE id = 'v1'")
+        self.store.con.commit()
+        self.assertEqual(self.found("deposit in"), ["v1"])
+
+
 class SettingsTest(unittest.TestCase):
     """The bridge reads the same two settings (storeDir and restPort in main.go)."""
 
