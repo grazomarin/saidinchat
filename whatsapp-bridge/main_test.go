@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -399,6 +400,73 @@ func TestStoreFolderIsPrivateAndCanBeMoved(t *testing.T) {
 		} else if mode := folder.Mode().Perm(); runtime.GOOS != "windows" && mode != 0o700 {
 			t.Errorf("%q has mode %o, want 700: it holds private messages", dir, mode)
 		}
+	}
+}
+
+// Stores written before the driver changed must stay readable, and new rows must
+// look the same to the MCP server, which compares the times as text and instants.
+func TestTimesKeepTheirStoredForm(t *testing.T) {
+	store := newTestStore(t)
+	zone := time.FixedZone("", 4*60*60)
+	at := time.Date(2026, 7, 1, 9, 0, 0, 0, zone)
+	if err := store.StoreChat("c@lid", "Test", at); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreMessage("NEW", "c@lid", "1", "hi", at, true, "", "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, old := range []struct{ id, at string }{
+		{"OLD1", "2026-07-01 09:00:00+04:00"},
+		{"OLD2", "2026-07-01 05:00:00+00:00"},
+		{"OLD3", "2026-07-01 09:00:00.25+04:00"},
+	} {
+		if _, err := store.db.Exec("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) VALUES (?, 'c@lid', '1', 'x', CAST(? AS TEXT), 1, '', '')", old.id, old.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for table, column := range map[string]string{"chats": "last_message_time", "messages": "timestamp"} {
+		var text string
+		if err := store.db.QueryRow("SELECT CAST(" + column + " AS TEXT) FROM " + table + " ORDER BY rowid LIMIT 1").Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		if want := "2026-07-01 09:00:00+04:00"; text != want {
+			t.Errorf("%s.%s is stored as %q, want %q", table, column, text, want)
+		}
+	}
+	messages, err := store.GetMessages("c@lid", 10)
+	if err != nil || len(messages) != 4 {
+		t.Fatalf("%d messages, %v, want 4", len(messages), err)
+	}
+	for _, m := range messages {
+		if d := m.Time.Sub(at); d < 0 || d > time.Second || !m.IsFromMe {
+			t.Errorf("read back as %v (from me %v), want %v", m.Time, m.IsFromMe, at)
+		}
+	}
+	if chats, err := store.GetChats(); err != nil || !chats["c@lid"].Equal(at) {
+		t.Errorf("GetChats = %v, %v", chats, err)
+	}
+}
+
+// Messages arrive while downloads finish and the MCP server saves transcripts.
+func TestWritesWaitForEachOther(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.StoreChat("c@lid", "Test", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 200)
+	for i := range 200 {
+		go func() {
+			errs <- store.StoreMessage(strconv.Itoa(i), "c@lid", "1", "hi", sentAt, false, "", "", "", "", nil, nil, nil, 0)
+		}()
+	}
+	for range 200 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The foreign key is what keeps a message from being stored without its chat.
+	if err := store.StoreMessage("X", "nobody@lid", "1", "hi", sentAt, false, "", "", "", "", nil, nil, nil, 0); err == nil {
+		t.Error("a message without a chat was stored: foreign keys are off")
 	}
 }
 
@@ -806,7 +874,7 @@ func TestExtractMediaInfoUnwrapsCaptionedDocument(t *testing.T) {
 func newTestClient(t *testing.T) *whatsmeow.Client {
 	t.Helper()
 	ctx := context.Background()
-	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(t.TempDir(), "wa.db")+"?_foreign_keys=on", waLog.Noop)
+	container, err := sqlstore.New(ctx, "sqlite", "file:"+filepath.ToSlash(filepath.Join(t.TempDir(), "wa.db"))+"?_foreign_keys=on", waLog.Noop)
 	if err != nil {
 		t.Fatalf("sqlstore.New: %v", err)
 	}

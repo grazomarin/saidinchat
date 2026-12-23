@@ -23,8 +23,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	_ "modernc.org/sqlite" // pure Go, so building needs no C compiler
 
 	"bytes"
 
@@ -71,9 +71,12 @@ func makeStoreDir() error {
 	return os.Chmod(storeDir(), 0o700)
 }
 
+// storeDSN is the SQLite address of a file in the store. _time_format keeps times
+// in the form that existing stores and the MCP server use.
 func storeDSN(file string) string {
 	path := filepath.ToSlash(filepath.Join(storeDir(), file))
-	return "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) + "?_foreign_keys=on"
+	return "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) +
+		"?_foreign_keys=on&_busy_timeout=10000&_time_format=sqlite"
 }
 
 // Initialize message store
@@ -83,10 +86,15 @@ func NewMessageStore() (*MessageStore, error) {
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", storeDSN("messages.db"))
+	// WAL: someone reading does not hold up an arriving message, and a first
+	// history sync is several times faster.
+	db, err := sql.Open("sqlite", storeDSN("messages.db")+"&_journal_mode=WAL")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
+	// Writers in this process queue up here instead of failing with "database is
+	// locked", which would lose the message. So never hold rows open across another query.
+	db.SetMaxOpenConns(1)
 
 	// Create tables if they don't exist
 	_, err = db.Exec(`
@@ -1402,7 +1410,7 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", storeDSN("whatsapp.db"), dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite", storeDSN("whatsapp.db"), dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
