@@ -202,7 +202,7 @@ class SearchTest(unittest.TestCase):
 
     def found(self, query):
         return [m_id for m_id in ("t1", "t2", "v1")
-                if any(text in line for text in {"t1": ["SAAT"], "t2": ["100%"], "v1": ["voice note", "deposit"]}[m_id]
+                if any(text in line for text in {"t1": ["SAAT"], "t2": ["100%"], "v1": ["voice note", "Deposit"]}[m_id]
                        for line in (whatsapp.list_messages(query=query, include_context=False) or "").splitlines())]
 
     def test_ignores_case_in_every_alphabet_and_takes_signs_literally(self):
