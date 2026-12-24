@@ -2226,6 +2226,29 @@ func TestOlderDatabasesGetTheNewColumns(t *testing.T) {
 	wantStored(t, store, "OLD", sentChat.User+"||document|deleted")
 }
 
+// The MCP server looks for the last message of every chat it lists. Without an index
+// SQLite reads all messages for each of them.
+func TestMessagesAreIndexedByChat(t *testing.T) {
+	store := newTestStore(t)
+	if _, err := store.db.Exec("DROP INDEX IF EXISTS messages_by_chat"); err != nil { // as in an older database
+		t.Fatal(err)
+	}
+	store.Close()
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var id, parent, unused int
+	var plan string
+	if err := store.db.QueryRow("EXPLAIN QUERY PLAN SELECT MAX(timestamp) FROM messages WHERE chat_jid = 'x'").Scan(&id, &parent, &unused, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "SEARCH messages USING INDEX") {
+		t.Errorf("SQLite plans to %s", plan)
+	}
+}
+
 func TestLoggerKeepsLinesButNoControlCharacters(t *testing.T) {
 	said := captureStdout(t, func() {
 		safeLogger{waLog.Stdout("Client", "INFO", false)}.Errorf("panic: %s\n%s", "\x1b[2Jboom", "main.go:1\n\tmain.go:2")

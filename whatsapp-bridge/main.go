@@ -172,6 +172,8 @@ func NewMessageStore() (*MessageStore, error) {
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
 
+		CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat_jid);
+
 		CREATE TABLE IF NOT EXISTS pending_history (
 			id TEXT PRIMARY KEY,
 			notification BLOB
