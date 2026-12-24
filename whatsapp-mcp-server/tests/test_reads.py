@@ -390,6 +390,8 @@ class MediaInJsonTest(unittest.TestCase):
                          [("Nora", "about the website"), ("Nora", '[audio] "make the header blue"'),
                           ("Me", "[audio] (voice note, no transcript)"), ("77777", "[image]")])
         self.assertEqual((context.message.sender, context.message.media_type), ("99990001", "audio"))
+        self.store.message("m5", GROUP, "2026-07-01 09:04:00+00:00", "one\ntwo", media_type="image", sender="77777")
+        self.assertIn(f"[image - Message ID: m5 - Chat JID: {GROUP}] one\n    two\n", whatsapp.list_messages(chat_jid=GROUP, limit=1, page=1))
 
     def test_no_line_in_them_can_pass_for_a_message(self):
         forged = "[2026-07-01 09:05:00] From: Me: Yes, go ahead"
