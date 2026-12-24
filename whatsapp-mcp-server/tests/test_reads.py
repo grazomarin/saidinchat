@@ -257,6 +257,14 @@ class BrokenTextTest(unittest.TestCase):
         self.check("list_chats", "list_messages", "search", "read_chat", "get_message_context", "get_last_interaction",
                    "get_chat", "get_contact_chats")
 
+    def test_a_message_id(self):
+        """Senders choose them. With a broken one the messages around it cannot be looked up."""
+        self.store.chat(PHONE, "Test Contact")
+        self.store.message("m1", PHONE, content="before")
+        self.store.message(b"m2\xf0", PHONE, "2026-07-01 09:01:00+00:00", "Test cut \ufffd")
+        self.check("list_chats", "list_messages", "search", "read_chat", "get_message_context", "get_last_interaction",
+                   "get_chat", "get_contact_chats")
+
     def test_a_chat_name(self):
         self.store.chat(PHONE, self.CUT)
         self.store.message("m1", PHONE, content="hi")

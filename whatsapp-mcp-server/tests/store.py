@@ -1,6 +1,6 @@
 """A throwaway copy of the bridge's store, with synthetic rows only.
 
-Names and texts may be bytes, for text that is not valid UTF-8. The bridge used to store such text as it came.
+Names, texts and message ids may be bytes, for text that is not valid UTF-8. The bridge used to store such text as it came.
 """
 import os
 import sqlite3
@@ -38,7 +38,7 @@ class Store:
         filename = f"{id}.ogg" if media_type == "audio" else None
         self.con.execute(
             "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) "
-            "VALUES (?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?)",
+            "VALUES (CAST(? AS TEXT), ?, ?, CAST(? AS TEXT), ?, ?, ?, ?)",
             (id, chat_jid, sender or chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
         self.con.commit()
         if audio:

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import pathlib
 import re
@@ -481,10 +482,12 @@ def list_messages(
             if include_context:
                 # Pass chat_jid so context is scoped to the correct chat (id
                 # alone is not unique). The nearest messages come first.
-                context = _stored_context(
-                    match.id, context_before, context_after, chat_jid=match.chat_jid
-                )
-                block += [m for pair in zip_longest(context.before, context.after) for m in pair if m]
+                # An id that is not valid UTF-8 is not found again, so that message comes without context.
+                with contextlib.suppress(ValueError):
+                    context = _stored_context(
+                        match.id, context_before, context_after, chat_jid=match.chat_jid
+                    )
+                    block += [m for pair in zip_longest(context.before, context.after) for m in pair if m]
             new = {(m.id, m.chat_jid): format_message(m) for m in block if (m.id, m.chat_jid) not in texts}
             size = sum(map(len, new.values()))
             if texts and used + size > ANSWER_LIMIT:
