@@ -42,7 +42,7 @@ When your agent reads a chat, the answer starts with whether the bridge is conne
 
 ## Install
 
-**1. Build and start the bridge.** You need [Go](https://go.dev/dl/), but no C compiler. If you ran the demo, you're already in the right place for this:
+**1. Build and start the bridge.** You need [Go](https://go.dev/dl/), but no C compiler, and [uv](https://docs.astral.sh/uv/getting-started/installation/) for step 3. If you skipped the demo, run `git clone https://github.com/grazomarin/saidinchat.git` and `cd saidinchat/whatsapp-mcp-server` first. Then:
 
 ```bash
 cd ../whatsapp-bridge
@@ -54,9 +54,10 @@ On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.
 
 **2. Link your account.** On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan the QR code in the terminal. WhatsApp then sends part of your history, which can take a few minutes. Leave the bridge running until no new `History sync` lines appear.
 
-**3. Connect your agent.** Use the full path to the `whatsapp-mcp-server` folder.
+**3. Connect your agent.** Use the full path to the `whatsapp-mcp-server` folder. The first command downloads what the server needs, so your agent doesn't have to wait for it the first time. After that, run the one for your agent.
 
 ```bash
+uv --directory /full/path/to/whatsapp-mcp-server sync
 claude mcp add --scope user whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
 codex mcp add whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
 ```
@@ -77,7 +78,24 @@ Add this entry to the ones you have. In Claude Desktop, the file is under **Sett
 }
 ```
 
+To turn sending off here, add `"env": {"WHATSAPP_READ_ONLY": "1"}` after the `args` line, with a comma in between.
+
 If the app doesn't find `uv`, write its full path (`which uv`, or `where uv` on Windows). On Windows, write each `\` in a path as `\\`. Then restart the app.
+
+</details>
+
+<details>
+<summary>Only reading, with every kind of sending turned off</summary>
+
+The setting has to be on in both parts. If you already added the server, remove it first with `claude mcp remove whatsapp` or `codex mcp remove whatsapp`.
+
+```bash
+WHATSAPP_READ_ONLY=1 ./whatsapp-bridge
+claude mcp add --scope user whatsapp --env WHATSAPP_READ_ONLY=1 -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
+codex mcp add whatsapp --env WHATSAPP_READ_ONLY=1 -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
+```
+
+In PowerShell, run `$env:WHATSAPP_READ_ONLY = "1"` before you start the bridge. When it worked, the bridge says at the start that sending is off, and your agent has no `send_message` tool.
 
 </details>
 
@@ -91,9 +109,9 @@ WhatsApp can restrict or ban your account, for a while or for good, and it makes
 
 Your agent sees the messages it reads, and so does the company behind its model. That includes what other people wrote to you.
 
-Anyone who can message you could also try to put instructions for your agent into a message, and nobody has fully solved that yet. If you only want to read, set `WHATSAPP_READ_ONLY=1` for both the bridge and the MCP server, which turns every kind of sending off. If you do want to send, have your agent ask you before it does.
+Anyone who can message you could also try to put instructions for your agent into a message, and nobody has fully solved that yet. If you only want to read, turn every kind of sending off, which is one of the options under [step 3](#install). If you do want to send, have your agent ask you before it does.
 
-The copy on your computer isn't encrypted. It also keeps messages that disappeared or got deleted in WhatsApp. Your agent sees the deleted ones, marked as deleted.
+The copy on your computer isn't encrypted. It also keeps messages that disappeared or got deleted in WhatsApp. Your agent sees the ones that were deleted for everyone, marked as deleted. If you use "Delete for me" on your phone, this copy doesn't notice.
 
 [SECURITY.md](SECURITY.md) says what is stored where, and how to report a problem.
 
@@ -121,7 +139,7 @@ uv --directory whatsapp-mcp-server run read_chat.py "Nora" --day yesterday
 
 ## What it can't do
 
-It only has what WhatsApp gives to a linked device. A new device gets only part of your history, so older messages will be missing. And when someone turns on WhatsApp's "Restricted chat" setting, linked devices are shut out of that chat, and the tool can't tell you that something is missing there.
+It only has what WhatsApp gives to a linked device. A new device gets only part of your history, so older messages will be missing. And when someone turns on WhatsApp's "Restricted chat" setting, linked devices are shut out of that chat, and the tool can't tell you that something is missing there. View-once messages may not show up at all.
 
 WhatsApp also deletes photos and voice notes from its servers after some weeks. The bridge saves new ones as they arrive, but an old voice note may be gone by the time you ask for it.
 
@@ -132,7 +150,7 @@ I use it on Linux, so that's where it's tested for real:
 | System | Status |
 |---|---|
 | Linux | This is what I use it on |
-| macOS | It builds and the tests pass, but I haven't heard from anyone who uses it there yet. Transcription needs macOS 14 or later on Apple silicon |
+| macOS | It builds and the tests pass, but I haven't heard from anyone who uses it there yet. On Apple silicon it needs macOS 14 or later. Intel Macs can't transcribe |
 | Windows | Same as macOS. Transcription needs 64-bit Intel or AMD |
 
 If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/grazomarin/saidinchat/issues). On machines that can't transcribe, everything else still works.
@@ -157,7 +175,7 @@ These are environment variables. The ones marked * have to be the same for the b
 | `WHATSAPP_READ_ONLY` * | off | `1` turns every kind of sending off |
 | `WHATSAPP_STORE` * | `whatsapp-bridge/store` | Full path of the folder for messages, media and login |
 | `WHATSAPP_BRIDGE_PORT` * | `8090` | Local port of the bridge |
-| `WHATSAPP_EAGER_DOWNLOAD` | on | Save photos, voice notes and files as they arrive, except view-once ones and those in channels. WhatsApp deletes them from its servers after some weeks |
+| `WHATSAPP_EAGER_DOWNLOAD` | on | `off` turns it off. Save photos, voice notes and files as they arrive, except view-once ones and those in channels. WhatsApp deletes them from its servers after some weeks |
 | `WHATSAPP_EAGER_MAX_MB` | `100` | Do not save larger files by themselves |
 | `WHATSAPP_TRANSCRIBE_LANG` | any | One language (`es`), or a few to choose from (`es,en`) |
 

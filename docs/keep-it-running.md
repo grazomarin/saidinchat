@@ -29,6 +29,8 @@ ExecStart=/full/path/to/whatsapp-bridge/whatsapp-bridge
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=3 4
+# To turn every kind of sending off:
+# Environment=WHATSAPP_READ_ONLY=1
 
 [Install]
 WantedBy=default.target
@@ -59,20 +61,34 @@ Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. 
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/whatsapp-bridge.plist
 ```
 
+To turn sending off, add this line before the last one: `<key>EnvironmentVariables</key><dict><key>WHATSAPP_READ_ONLY</key><string>1</string></dict>`.
+
 ## Windows
 
-In **Task Scheduler**, create a task that runs `whatsapp-bridge.exe` when you log on, with the `whatsapp-bridge` folder in **Start in**. I haven't tried this one either.
+In **Task Scheduler**, create a task that runs `whatsapp-bridge.exe` when you log on, with the `whatsapp-bridge` folder in **Start in**. Then change three defaults that would stop it: under **Conditions**, clear both boxes about battery power, and under **Settings**, clear **Stop the task if it runs longer than** and set it to restart if it fails. I haven't tried this one either.
+
+To turn sending off for a bridge that Windows starts, run `setx WHATSAPP_READ_ONLY 1` once and log in again.
 
 ## Update
+
+On Linux and macOS:
 
 ```bash
 git pull
 cd whatsapp-bridge && go build -o whatsapp-bridge .
 ```
 
+On Windows, stop the bridge first, because a running program can't be replaced:
+
+```powershell
+git pull
+cd whatsapp-bridge
+go build -o whatsapp-bridge.exe .
+```
+
 Then restart the bridge and your assistant, always both: they have to be of the same version.
 
-WhatsApp turns away versions that are too old. If the newest version of this project is refused too, run `whatsapp-bridge/update.sh` (Linux and macOS). It fetches the newest [whatsmeow](https://github.com/tulir/whatsmeow), the library that talks to WhatsApp, and keeps it only if the tests pass. If `git pull` later complains about `go.mod` and `go.sum`, run `git checkout go.mod go.sum` first.
+WhatsApp turns away versions that are too old. If the newest version of this project is refused too, run `whatsapp-bridge/update.sh` (Linux and macOS). It fetches the newest [whatsmeow](https://github.com/tulir/whatsmeow), the library that talks to WhatsApp, and keeps it only if the tests pass. On Windows, run `go get go.mau.fi/whatsmeow@latest` and `go mod tidy` in the `whatsapp-bridge` folder, then build again. If `git pull` later complains about `go.mod` and `go.sum`, run `git checkout whatsapp-bridge/go.mod whatsapp-bridge/go.sum` in the project's folder first.
 
 ## Back up, or start over
 
