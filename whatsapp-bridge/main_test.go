@@ -3386,8 +3386,8 @@ func TestImportsDoNotPileUp(t *testing.T) {
 	}
 	for range 20 {
 		handle(&events.Connected{})
+		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(50 * time.Millisecond)
 	busy.Close()
 	waitUntil(t, "the import", func() bool { return failures.Load() > 0 })
 	time.Sleep(200 * time.Millisecond)
