@@ -448,7 +448,11 @@ func TestStoreFolderIsPrivateAndCanBeMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Characters that mean something in a SQLite address.
-	moved := filepath.Join(t.TempDir(), "my #1 store? 100%")
+	name := "my #1 store? 100%"
+	if runtime.GOOS == "windows" { // which allows no "?" in a name
+		name = "my #1 store 100%"
+	}
+	moved := filepath.Join(t.TempDir(), name)
 	for _, setting := range []string{"", moved} {
 		t.Setenv("WHATSAPP_STORE", setting)
 		dir := "store"
@@ -1012,48 +1016,39 @@ func TestHistorySyncFilesUnderLIDWithCaptions(t *testing.T) {
 func TestLogsHoldNoMessageText(t *testing.T) {
 	client, store := newTestClient(t), newTestStore(t)
 	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
-	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout := os.Stdout
-	os.Stdout = out
-	defer func() { os.Stdout = stdout }()
-
-	logger := waLog.Stdout("Client", "DEBUG", false)
-	handleMessage(client, store, &events.Message{
-		Info: types.MessageInfo{ID: "LIVE1", Timestamp: sentAt,
-			MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
-		Message: &waProto.Message{Conversation: proto.String("secret live text")},
-	}, logger)
-	handleMessage(client, store, &events.Message{
-		Info: types.MessageInfo{ID: "LIVE2", Timestamp: sentAt,
-			MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
-		Message: &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("secret caption")}},
-	}, logger)
-	handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{
-		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
-		Conversations: []*waHistorySync.Conversation{{
-			ID: proto.String(sentChat.String()),
-			Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
-				Key:              &waCommon.MessageKey{ID: proto.String("OLD1"), RemoteJID: proto.String(sentChat.String())},
-				MessageTimestamp: proto.Uint64(uint64(sentAt.Unix())),
-				Message:          &waProto.Message{Conversation: proto.String("secret old text")},
-			}}},
-		}},
-	}}, logger)
-	postTo(t, restHandler(client, store, testToken), "/api/send", `{"recipient":"15550100","message":"secret reply"}`)
-
-	os.Stdout = stdout
+	said := captureStdout(t, func() {
+		logger := waLog.Stdout("Client", "DEBUG", false)
+		handleMessage(client, store, &events.Message{
+			Info: types.MessageInfo{ID: "LIVE1", Timestamp: sentAt,
+				MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
+			Message: &waProto.Message{Conversation: proto.String("secret live text")},
+		}, logger)
+		handleMessage(client, store, &events.Message{
+			Info: types.MessageInfo{ID: "LIVE2", Timestamp: sentAt,
+				MessageSource: types.MessageSource{Chat: sentChat, Sender: sentChat}},
+			Message: &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("secret caption")}},
+		}, logger)
+		handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{
+			SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+			Conversations: []*waHistorySync.Conversation{{
+				ID: proto.String(sentChat.String()),
+				Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+					Key:              &waCommon.MessageKey{ID: proto.String("OLD1"), RemoteJID: proto.String(sentChat.String())},
+					MessageTimestamp: proto.Uint64(uint64(sentAt.Unix())),
+					Message:          &waProto.Message{Conversation: proto.String("secret old text")},
+				}}},
+			}},
+		}}, logger)
+		postTo(t, restHandler(client, store, testToken), "/api/send", `{"recipient":"15550100","message":"secret reply"}`)
+	})
 	var stored int
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages").Scan(&stored); err != nil || stored != 3 {
 		t.Fatalf("%d messages stored (%v), want 3", stored, err)
 	}
-	said, err := os.ReadFile(out.Name())
-	if err != nil || len(said) == 0 {
-		t.Fatalf("nothing was logged: %v", err)
+	if said == "" {
+		t.Fatal("nothing was logged")
 	}
-	for _, line := range strings.Split(string(said), "\n") {
+	for _, line := range strings.Split(said, "\n") {
 		if strings.Contains(line, "secret") {
 			t.Errorf("message text in the log: %s", line)
 		}
