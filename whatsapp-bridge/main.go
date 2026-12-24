@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -1036,16 +1037,43 @@ func byteLimit(ctx context.Context) int64 {
 	return 2 << 30
 }
 
+// mediaSilence is how long the media server may send nothing.
+var mediaSilence = 30 * time.Second
+
 // limitedTransport cuts a download off at the limit in its context. whatsmeow reads
-// the whole answer into memory, whatever size the message declared.
+// the whole answer into memory, whatever size the message declared. It also ends one that
+// has stalled, because other downloads wait for it, and in whatsmeow even messages.
 type limitedTransport struct{ http.RoundTripper }
 
 func (t limitedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	resp, err := t.RoundTripper.RoundTrip(r)
-	if err == nil {
-		resp.Body = http.MaxBytesReader(nil, resp.Body, byteLimit(r.Context()))
+	if r.Body != nil { // an upload, which the server answers when it has all of it
+		return t.RoundTripper.RoundTrip(r)
 	}
-	return resp, err
+	ctx, cancel := context.WithCancelCause(r.Context())
+	silent := time.AfterFunc(mediaSilence, func() { cancel(fmt.Errorf("the media server sent nothing for %v", mediaSilence)) })
+	resp, err := t.RoundTripper.RoundTrip(r.WithContext(ctx))
+	if err != nil {
+		silent.Stop()
+		return nil, err
+	}
+	resp.Body = watchedBody{http.MaxBytesReader(nil, resp.Body, byteLimit(ctx)), silent}
+	return resp, nil
+}
+
+type watchedBody struct {
+	io.ReadCloser
+	silent *time.Timer
+}
+
+func (b watchedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.silent.Reset(mediaSilence)
+	return n, err
+}
+
+func (b watchedBody) Close() error {
+	b.silent.Stop()
+	return b.ReadCloser.Close()
 }
 
 func mediaHTTPClient(transport http.RoundTripper) *http.Client {
@@ -2080,13 +2108,18 @@ func (b sessionBuffer) check(err error) error {
 func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
 	connected chan<- struct{}, endings chan<- ending) func(any) bool {
 	var importing sync.Mutex
+	var waiting atomic.Bool
 	var again *time.Timer // one for all, so that every new connection does not add its own
 	pause := historyPause
 	var importInBackground func()
 	importInBackground = func() {
+		if waiting.Swap(true) {
+			return // the import that waits for the running one takes everything that came since
+		}
 		go func() {
 			importing.Lock()
 			defer importing.Unlock()
+			waiting.Store(false)
 			err := importHistories(client, client, messageStore, logger)
 			if saved(err, endings) && err != nil {
 				if again != nil {
@@ -2388,19 +2421,26 @@ func (store *MessageStore) AnnounceHistory(id string, history *waE2E.HistorySync
 
 // importHistories stores the announced histories, oldest first. WhatsApp announces a
 // history only once and whatsmeow confirms that at once, so an announcement is kept until
-// all of the history is stored: after an interruption the next start goes on with it.
+// all of the history is stored: after an interruption the next start goes on with it. One
+// that cannot be downloaded now keeps its place, and the others go on without it.
 func importHistories(client *whatsmeow.Client, media mediaServer, messageStore *MessageStore, logger waLog.Logger) error {
+	var last int64
+	var failed error
 	for {
 		var id string
 		var notification []byte
-		err := messageStore.db.QueryRow("SELECT id, notification FROM pending_history ORDER BY rowid LIMIT 1").Scan(&id, &notification)
+		err := messageStore.db.QueryRow("SELECT rowid, id, notification FROM pending_history WHERE rowid > ? ORDER BY rowid LIMIT 1", last).
+			Scan(&last, &id, &notification)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return failed
 		} else if err != nil {
 			return fmt.Errorf("%w: %w", errNotSaved, err)
 		}
-		if err := importHistory(client, media, messageStore, notification, logger); err != nil {
+		if err := importHistory(client, media, messageStore, notification, logger); errors.Is(err, errNotSaved) {
 			return err
+		} else if err != nil {
+			failed = err
+			continue
 		}
 		if _, err := messageStore.write("DELETE FROM pending_history WHERE id = ?", id); err != nil {
 			return err

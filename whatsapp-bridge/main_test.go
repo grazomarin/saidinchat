@@ -1814,6 +1814,67 @@ func TestDownloadsStopAtTheByteLimit(t *testing.T) {
 	}
 }
 
+// A server that falls silent would hold up everything behind the download.
+func TestSilentDownloadsEnd(t *testing.T) {
+	usual := mediaSilence
+	defer func() { mediaSilence = usual }()
+	mediaSilence = 300 * time.Millisecond
+	gone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/silent":
+			<-gone
+		case "/half":
+			w.Write([]byte("half"))
+			w.(http.Flusher).Flush()
+			<-gone
+		case "/slow":
+			for range 5 {
+				w.Write([]byte("part "))
+				w.(http.Flusher).Flush()
+				time.Sleep(mediaSilence / 3)
+			}
+		case "/upload":
+			io.Copy(io.Discard, r.Body)
+			time.Sleep(2 * mediaSilence)
+			w.Write([]byte("stored"))
+		}
+	}))
+	defer server.Close()
+	defer close(gone)
+	client := mediaHTTPClient(http.DefaultTransport)
+	for _, c := range []struct{ method, path, body, want string }{
+		{http.MethodGet, "/silent", "", ""},
+		{http.MethodGet, "/half", "", ""},
+		{http.MethodDelete, "/silent", "", ""},
+		{http.MethodGet, "/slow", "", "part part part part part "},
+		{http.MethodPost, "/upload", "a file", "stored"}, // the server may take its time with a large one
+	} {
+		var body io.Reader
+		if c.body != "" {
+			body = strings.NewReader(c.body)
+		}
+		// So that a request without an end of its own fails the test instead of blocking it.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*mediaSilence)
+		r, err := http.NewRequestWithContext(ctx, c.method, server.URL+c.path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		resp, err := client.Do(r)
+		if err == nil {
+			got, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		if ctx.Err() != nil {
+			t.Errorf("%s %s does not end", c.method, c.path)
+		} else if c.want == "" && err == nil || c.want != "" && (err != nil || string(got) != c.want) {
+			t.Errorf("%s %s: read %q, %v, want %q", c.method, c.path, got, err, c.want)
+		}
+		cancel()
+	}
+}
+
 // fakeMedia stands in for WhatsApp's media server.
 type fakeMedia struct {
 	now, most, done atomic.Int32
@@ -2993,5 +3054,74 @@ func TestAHistoryIsTriedAgainWithoutANewConnection(t *testing.T) {
 	waitUntil(t, "the third attempt", func() bool { return failures.Load() >= 3 })
 	if n := pendingHistories(t, store); n != 1 {
 		t.Errorf("%d histories are left, want 1", n)
+	}
+}
+
+func TestAFailedHistoryDoesNotHoldUpTheOthers(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	files := map[string][]byte{}
+	announce := func(id string) {
+		t.Helper()
+		files["/v/"+id] = historyFile(t, store, id, historyItem("OLD"+id, types.EmptyJID, text("in "+id)))
+	}
+	var asked []string
+	broken := "/v/A"
+	media := historyServer(func(path string) ([]byte, error) {
+		asked = append(asked, path)
+		if path == broken {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return files[path], nil
+	})
+	announce("A")
+	announce("B")
+	announce("C")
+	if err := importHistories(client, media, store, waLog.Noop); !errors.Is(err, io.ErrUnexpectedEOF) || pendingHistories(t, store) != 1 {
+		t.Errorf("err = %v, %d histories left", err, pendingHistories(t, store))
+	}
+	wantStored(t, store, "OLDB", sentChat.User+"|in B||")
+	wantStored(t, store, "OLDC", sentChat.User+"|in C||")
+
+	announce("D")
+	broken = ""
+	if err := importHistories(client, media, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 {
+		t.Errorf("err = %v, %d histories left", err, pendingHistories(t, store))
+	}
+	wantStored(t, store, "OLDA", sentChat.User+"|in A||")
+	if want := "/v/A /v/B /v/C /v/A /v/D"; strings.Join(asked, " ") != want {
+		t.Errorf("asked for %v, want %s", asked, want)
+	}
+
+	// A history that a full disk cuts short is not the last one to be lost.
+	announce("E")
+	announce("F")
+	if _, err := store.db.Exec("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	asked = nil
+	if err := importHistories(client, media, store, waLog.Noop); !errors.Is(err, errNotSaved) || len(asked) != 1 {
+		t.Errorf("err = %v after asking for %v", err, asked)
+	}
+}
+
+// Every new connection asks for the histories, also while one of them is taking its time.
+func TestImportsDoNotPileUp(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t) // not connected, so every download fails
+	historyFile(t, store, "A")
+	var failures atomic.Int32
+	handle := eventHandler(client, store, nil, warnings{waLog.Noop, &failures}, make(chan struct{}, 1), make(chan ending, 4))
+	busy, err := store.db.Conn(context.Background()) // the only one, so the first import waits
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		handle(&events.Connected{})
+	}
+	time.Sleep(50 * time.Millisecond)
+	busy.Close()
+	waitUntil(t, "the import", func() bool { return failures.Load() > 0 })
+	time.Sleep(200 * time.Millisecond)
+	if n := failures.Load(); n > 2 {
+		t.Errorf("%d imports, want the one that was running and one for all that came since", n)
 	}
 }
