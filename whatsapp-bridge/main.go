@@ -232,13 +232,15 @@ func refused(err error) bool {
 	return errors.As(err, &failure) && failure.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
 }
 
+func readable(text string) string { return strings.ToValidUTF8(text, "\uFFFD") }
+
 // write is the way into the database for everything that arrives or is sent. Text from
 // other people can be cut in the middle of a character, and the MCP server cannot read
 // a row that holds such text.
 func (store *MessageStore) write(query string, args ...any) (sql.Result, error) {
 	for i, arg := range args {
 		if text, ok := arg.(string); ok {
-			args[i] = strings.ToValidUTF8(text, "\uFFFD")
+			args[i] = readable(text)
 		}
 	}
 	result, err := store.db.Exec(query, args...)
@@ -1149,7 +1151,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 				return "", 0, fmt.Errorf("deletion of message %s: %w", revoke.GetKey().GetID(), err)
 			}
 		}
-		id := revoke.GetKey().GetID()
+		id := readable(revoke.GetKey().GetID()) // as write stores it
 		chatJID := storedChat(client, messageStore, id, chat).String()
 		// Noted first, because a history may be storing the message at this moment.
 		_, err = messageStore.write("INSERT INTO pending_deletions (id, chat_jid, author) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -1167,7 +1169,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 	if err != nil {
 		return "", 0, err
 	}
-	id := msg.Info.ID
+	id := readable(msg.Info.ID)
 	chat = storedChat(client, messageStore, id, chat)
 	chatJID := chat.String()
 	content := extractTextContent(msg.Message)
