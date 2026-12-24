@@ -962,9 +962,21 @@ func buildRetryMessageInfo(messageID, chatJID, senderBareUser string, isFromMe b
 // eagerDownloadEnabled reports whether media should be fetched at receive time.
 // WhatsApp expires a message's signed CDN URL within hours, so lazy on-demand
 // download 403s; grabbing media on receive (while the URL is fresh) fixes that.
-// Toggle off with WHATSAPP_EAGER_DOWNLOAD=false.
+// Toggle off with WHATSAPP_EAGER_DOWNLOAD=off.
 func eagerDownloadEnabled() bool {
-	return strings.ToLower(os.Getenv("WHATSAPP_EAGER_DOWNLOAD")) != "false"
+	return switchedOn("WHATSAPP_EAGER_DOWNLOAD", true)
+}
+
+// switchedOn reads a setting that is on or off, and is byDefault when it is empty. The MCP
+// server reads WHATSAPP_READ_ONLY with the same words.
+func switchedOn(setting string, byDefault bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(setting))) {
+	case "":
+		return byDefault
+	case "0", "false", "no", "off":
+		return false
+	}
+	return true
 }
 
 // maxEagerBytes caps auto-download size (default 100 MB) via WHATSAPP_EAGER_MAX_MB.
@@ -1635,11 +1647,7 @@ func restPort() (int, error) {
 // readOnly turns sending off here as well as in the MCP server, because an
 // assistant with a shell can call this API directly.
 func readOnly() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_READ_ONLY"))) {
-	case "", "0", "false", "no", "off":
-		return false
-	}
-	return true
+	return switchedOn("WHATSAPP_READ_ONLY", false)
 }
 
 func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token string) http.Handler {

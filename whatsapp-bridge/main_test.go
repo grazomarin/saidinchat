@@ -2651,3 +2651,27 @@ func TestBroadcastListMessagesAreInTheChatWithTheSender(t *testing.T) {
 		t.Errorf("%d chats (%v), want 3", chats, err)
 	}
 }
+
+func TestSettingsShareTheirWordsForOff(t *testing.T) {
+	for value, want := range map[string]struct{ download, readOnly bool }{
+		"":      {true, false},
+		"  ":    {true, false},
+		"0":     {false, false},
+		"false": {false, false},
+		"no":    {false, false},
+		"off":   {false, false},
+		" OFF ": {false, false},
+		"1":     {true, true},
+		"on":    {true, true},
+		"yes":   {true, true},
+	} {
+		t.Setenv("WHATSAPP_EAGER_DOWNLOAD", value)
+		t.Setenv("WHATSAPP_READ_ONLY", value)
+		if got := eagerDownloadEnabled(); got != want.download {
+			t.Errorf("WHATSAPP_EAGER_DOWNLOAD=%q: %v", value, got)
+		}
+		if got := readOnly(); got != want.readOnly {
+			t.Errorf("WHATSAPP_READ_ONLY=%q: %v", value, got)
+		}
+	}
+}
