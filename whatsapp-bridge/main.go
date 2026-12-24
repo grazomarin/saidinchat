@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,6 +170,11 @@ func NewMessageStore() (*MessageStore, error) {
 			status TEXT,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+		);
+
+		CREATE TABLE IF NOT EXISTS pending_history (
+			id TEXT PRIMARY KEY,
+			notification BLOB
 		);
 	`)
 	if err != nil {
@@ -1982,6 +1988,7 @@ func listen(client *whatsmeow.Client, messageStore *MessageStore, container *sql
 	// The key of a message works only once, so whatsmeow has to keep the text of one that
 	// is not stored: WhatsApp will send the same message again.
 	client.EnableDecryptedEventBuffer = true
+	client.ManualHistorySyncDownload = true // see importHistories
 	watchSession(client.Store, endings)
 	client.AddEventHandlerWithSuccessStatus(eventHandler(client, messageStore, container, logger, connected, endings))
 }
@@ -2034,6 +2041,14 @@ func (b sessionBuffer) check(err error) error {
 // false for what must not be confirmed to WhatsApp.
 func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
 	connected chan<- struct{}, endings chan<- ending) func(any) bool {
+	var importing sync.Mutex
+	importInBackground := func() {
+		go func() {
+			importing.Lock()
+			defer importing.Unlock()
+			saved(importHistories(client, messageStore, logger), endings)
+		}()
+	}
 	return func(evt any) bool {
 		if code, reason, wait := fatalExit(evt); code != 0 {
 			if _, loggedOut := evt.(*events.LoggedOut); loggedOut {
@@ -2046,12 +2061,15 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 		}
 		switch v := evt.(type) {
 		case *events.Message:
+			if history := v.Message.GetProtocolMessage().GetHistorySyncNotification(); history != nil && v.Info.IsFromMe {
+				if !saved(messageStore.AnnounceHistory(v.Info.ID, history), endings) {
+					return false
+				}
+				importInBackground()
+				return true
+			}
 			// Process regular messages
 			return saved(handleMessage(client, messageStore, v, logger), endings)
-
-		case *events.HistorySync:
-			// Process history sync events
-			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.MediaRetry:
 			// Phone responded to a media-retry request: decrypt, refresh the
@@ -2069,6 +2087,7 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			tell(connected, struct{}{})
+			importInBackground() // what the last run did not finish
 		}
 		return true
 	}
@@ -2299,8 +2318,70 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	return name
 }
 
-// Handle history sync events
-func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
+// AnnounceHistory notes a history that the phone has put on WhatsApp's servers.
+func (store *MessageStore) AnnounceHistory(id string, history *waE2E.HistorySyncNotification) error {
+	notification, err := proto.Marshal(history)
+	if err != nil {
+		return err
+	}
+	_, err = store.write("INSERT INTO pending_history (id, notification) VALUES (?, ?) ON CONFLICT DO NOTHING", id, notification)
+	return err
+}
+
+// importHistories stores the announced histories, oldest first. WhatsApp announces a
+// history only once and whatsmeow confirms that at once, so an announcement is kept until
+// all of the history is stored: after an interruption the next start goes on with it.
+func importHistories(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) error {
+	for {
+		var id string
+		var notification []byte
+		err := messageStore.db.QueryRow("SELECT id, notification FROM pending_history ORDER BY rowid LIMIT 1").Scan(&id, &notification)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("%w: %w", errNotSaved, err)
+		}
+		if err := importHistory(client, messageStore, notification, logger); err != nil {
+			return err
+		}
+		if _, err := messageStore.write("DELETE FROM pending_history WHERE id = ?", id); err != nil {
+			return err
+		}
+	}
+}
+
+// importHistory returns an error only if the history can be stored later. One that cannot
+// be read is given up, as whatsmeow does itself; it would fail again at every start.
+func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notification []byte, logger waLog.Logger) error {
+	defer func() {
+		if err := recover(); err != nil {
+			logger.Errorf("Failed to read a history sync: %v\n%s", err, debug.Stack())
+		}
+	}()
+	ctx := context.Background()
+	var history waE2E.HistorySyncNotification
+	err := proto.Unmarshal(notification, &history)
+	if err != nil {
+		logger.Errorf("Failed to read a history sync: %v", err)
+		return nil
+	}
+	data, err := client.DownloadHistorySync(ctx, &history, false)
+	if err != nil {
+		logger.Errorf("Failed to download history sync: %v", err)
+		return nil
+	}
+	if err := handleHistorySync(client, messageStore, &events.HistorySync{Data: data, Notification: &history}, logger); err != nil {
+		return err
+	}
+	err = client.DeleteMedia(ctx, whatsmeow.MediaHistory, history.GetDirectPath(), history.GetFileEncSHA256(), history.GetEncHandle())
+	if err != nil {
+		logger.Warnf("Failed to delete history sync media from server: %v", err)
+	}
+	return nil
+}
+
+// Handle history sync events. It fails only if the database takes no writes.
+func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) error {
 	fmt.Printf("Received history sync event (%s, chunk %d) with %d conversations\n",
 		historySync.Data.GetSyncType(), historySync.Data.GetChunkOrder(), len(historySync.Data.Conversations))
 
@@ -2349,7 +2430,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if lastMessageTime := latestValidTimestamp(msgTimes); !lastMessageTime.IsZero() {
 				// Only create/update the chat row when the conversation has at
 				// least one valid message (also keeps the messages FK satisfied).
-				messageStore.StoreChat(chatJID, name, lastMessageTime)
+				if err := messageStore.StoreChat(chatJID, name, lastMessageTime); err != nil {
+					return err
+				}
 			}
 
 			// Store messages, skipping only the individual malformed ones.
@@ -2362,7 +2445,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if err == nil {
 					kind, _, err = fileMessage(client, messageStore, evt, func() error { return nil })
 				}
-				if err != nil {
+				if errors.Is(err, errNotSaved) {
+					return err
+				} else if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else if kind != "" {
 					syncedCount++
@@ -2376,6 +2461,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		progress = fmt.Sprintf(", %d%% done", historySync.Data.GetProgress())
 	}
 	fmt.Printf("History sync: %d messages stored%s (%s)\n", syncedCount, progress, historySync.Data.GetSyncType())
+	return nil
 }
 
 // parseHistoryMessage reads a message from a history sync the way live messages

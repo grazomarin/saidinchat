@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -2295,6 +2297,23 @@ func TestCutOffTextIsStoredReadable(t *testing.T) {
 	wantReadable(t, store)
 }
 
+// fillDisk leaves the database as if the disk were full, until makeRoom is called.
+func fillDisk(t *testing.T, store *MessageStore) (makeRoom func()) {
+	t.Helper()
+	limit := func(pages int) {
+		t.Helper()
+		if _, err := store.db.Exec("PRAGMA max_page_count = " + strconv.Itoa(pages)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pages int
+	if err := store.db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	limit(pages)
+	return func() { limit(1 << 30) }
+}
+
 // WhatsApp sends a message again only if it was never confirmed, and whatsmeow
 // confirms it as soon as the handler has returned true.
 func TestAMessageThatCannotBeSavedIsNotConfirmed(t *testing.T) {
@@ -2321,16 +2340,7 @@ func TestAMessageThatCannotBeSavedIsNotConfirmed(t *testing.T) {
 		t.Fatalf("the bridge stops: %v", <-endings)
 	}
 
-	var pages int
-	if err := store.db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
-		t.Fatal(err)
-	}
-	limit := func(pages int) {
-		if _, err := store.db.Exec("PRAGMA max_page_count = " + strconv.Itoa(pages)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	limit(pages)
+	makeRoom := fillDisk(t, store)
 	if handle(long) {
 		t.Error("a message was confirmed although the disk is full")
 	}
@@ -2340,7 +2350,7 @@ func TestAMessageThatCannotBeSavedIsNotConfirmed(t *testing.T) {
 	if end := <-endings; end.code != 1 || end.wait != time.Minute || !strings.Contains(end.reason, "cannot save messages") || !strings.Contains(end.reason, "full") {
 		t.Errorf("ending %+v", end)
 	}
-	limit(1 << 30)
+	makeRoom()
 	if !handle(long) {
 		t.Error("not confirmed after there is room again")
 	}
@@ -2383,6 +2393,9 @@ func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 	listen(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)
 	if !client.EnableDecryptedEventBuffer {
 		t.Error("whatsmeow cannot read a message a second time")
+	}
+	if !client.ManualHistorySyncDownload {
+		t.Error("whatsmeow deletes a history from the server whether it is stored or not")
 	}
 
 	// As in linking: the device gets its stores, and then the handler hears of it.
@@ -2481,5 +2494,121 @@ func TestLoginDatabaseWritersWaitForEachOther(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+// announced is how the phone tells its linked devices that a history is ready.
+func announced(t *testing.T, id string, history *waHistorySync.HistorySync) *events.Message {
+	t.Helper()
+	data, err := proto.Marshal(history)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packed bytes.Buffer
+	writer := zlib.NewWriter(&packed)
+	writer.Write(data)
+	writer.Close()
+	evt := liveEvent(id, sentByMe, sentByMe, &waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{
+		Type:                    waProto.ProtocolMessage_HISTORY_SYNC_NOTIFICATION.Enum(),
+		HistorySyncNotification: &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: packed.Bytes()},
+	}})
+	evt.Info.IsFromMe = true
+	return evt
+}
+
+func pendingHistories(t *testing.T, store *MessageStore) (n int) {
+	t.Helper()
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM pending_history").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func waitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for start := time.Now(); !done(); time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("waited in vain: %s", what)
+		}
+	}
+}
+
+// WhatsApp announces a history once. What is cut short, by a full disk or by Ctrl+C
+// right after linking, has to go on at the next start.
+func TestHistoryIsKeptUntilAllOfItIsStored(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	endings := make(chan ending, 4)
+	start := func() func(any) bool {
+		return eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), endings)
+	}
+	history := func(messages ...*waHistorySync.HistorySyncMsg) *waHistorySync.HistorySync {
+		return &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+			Conversations: []*waHistorySync.Conversation{{ID: proto.String(sentChat.String()), Messages: messages}}}
+	}
+	none := func() bool { return pendingHistories(t, store) == 0 }
+
+	handle := start()
+	if !handle(announced(t, "A1", history(historyItem("OLD1", types.EmptyJID, text("first"))))) {
+		t.Error("a history that is noted is not confirmed")
+	}
+	waitUntil(t, "the first history", none)
+	wantStored(t, store, "OLD1", sentChat.User+"|first||")
+
+	foreign := announced(t, "A2", history(historyItem("FAKE", types.EmptyJID, text("made up"))))
+	foreign.Info.IsFromMe = false
+	if !handle(foreign) || !none() {
+		t.Error("took a history from someone else")
+	}
+
+	makeRoom := fillDisk(t, store)
+	if !handle(announced(t, "A3", history(historyItem("LONG", types.EmptyJID, text(strings.Repeat("long ", 20_000)))))) {
+		t.Fatal("no room for the announcement either")
+	}
+	waitUntil(t, "a reason to stop", func() bool { return len(endings) > 0 })
+	if end := <-endings; end.code != 1 || !strings.Contains(end.reason, "full") {
+		t.Errorf("ending %+v", end)
+	}
+	if none() || storedMessage(t, store, "LONG") != "" {
+		t.Error("a history that was not stored is forgotten")
+	}
+	makeRoom()
+	start()(&events.Connected{})
+	waitUntil(t, "the history after a restart", none)
+	if storedMessage(t, store, "LONG") == "" {
+		t.Error("the history is still missing")
+	}
+
+	if _, err := store.db.Exec("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	if handle(announced(t, "A4", history())) {
+		t.Error("confirmed an announcement that was not noted")
+	}
+}
+
+// Such a history would fail again at every start and hold up those behind it.
+func TestAnUnreadableHistoryIsGivenUp(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	damaged := &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: []byte("not zlib")}
+	good := announced(t, "", &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(sentChat.String()),
+			Messages: []*waHistorySync.HistorySyncMsg{historyItem("OLD1", types.EmptyJID, text("first"))}}},
+	}).Message.GetProtocolMessage().GetHistorySyncNotification()
+	announce := func(id string, history *waE2E.HistorySyncNotification) {
+		t.Helper()
+		if err := store.AnnounceHistory(id, history); err != nil {
+			t.Fatal(err)
+		}
+	}
+	announce("A1", damaged)
+	announce("A2", good)
+	if err := importHistories(client, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 {
+		t.Errorf("%v, %d histories left", err, pendingHistories(t, store))
+	}
+	wantStored(t, store, "OLD1", sentChat.User+"|first||")
+
+	announce("A3", good)
+	if err := importHistories(nil, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 { // panics without a client
+		t.Errorf("after a panic: %v, %d histories left", err, pendingHistories(t, store))
 	}
 }
