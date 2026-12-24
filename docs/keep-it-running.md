@@ -9,7 +9,7 @@ The bridge ends with an exit code that says whether a restart can help:
 | Code | Meaning | What to do |
 |---|---|---|
 | 1 | Something went wrong, such as a full disk | The last lines of its output say what. Then start it again. WhatsApp sends again what couldn't be saved |
-| 3 | Not linked, or logged out by WhatsApp | Start it in a terminal and scan the QR code |
+| 3 | Not linked, or logged out by WhatsApp | Start it in a terminal and link it again |
 | 4 | WhatsApp no longer accepts this version | Update it, see below |
 
 If WhatsApp bans the account for a time, the bridge stays offline until the ban is over and says until when. Do not restart it during that time.

@@ -1,8 +1,432 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
-<title>saidinchat</title>
-<style nonce="__NONCE__">body { font-family: sans-serif; }</style>
-<p id="step">Placeholder for the linking page.</p>
-<script nonce="__NONCE__">document.getElementById("step").textContent = "Placeholder";</script>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link WhatsApp to saidinchat</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Cpath fill=%22%23b93a08%22 d=%22M12.500 4h23A9.500 9.500 0 0 1 45 13.500v16A9.500 9.500 0 0 1 35.500 39H22.200l-9.600 7.100c-1 .75-2.400 0-2.400-1.200v-6.200A9.500 9.500 0 0 1 3 29.500v-16A9.500 9.500 0 0 1 12.500 4Z%22/%3E%3Cpath fill=%22%23fff%22 data-cut=%22%22 d=%22M17.6 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C12.1 14.600 14.5 12 17.6 12Z%22/%3E%3Cpath fill=%22%23fff%22 data-cut=%22%22 d=%22M31 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C25.5 14.600 27.9 12 31 12Z%22/%3E%3C/svg%3E">
+<style nonce="__NONCE__">
+@font-face { font-family: "Page"; font-weight: 400; src: url(inter-regular.woff2) format("woff2") }
+@font-face { font-family: "Page"; font-weight: 600; src: url(inter-semibold.woff2) format("woff2") }
+@font-face { font-family: "Page head"; font-weight: 700; src: url(inter-display-bold.woff2) format("woff2") }
+* { box-sizing: border-box; margin: 0 }
+html, body { height: 100% }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 400 17px/1.5 "Page", Inter, system-ui, sans-serif }
+:root { --ground: #e9eef5; --ink: #17202e; --soft: #4b586b; --line: #ccd6e4; --row: #eef2f8; --bar: #dfe6f0; --accent: #b93a08; --mono: ui-monospace, "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace }
+button { font: inherit; color: inherit; cursor: pointer }
+:focus-visible { outline: 3px solid #f0894f; outline-offset: 3px; border-radius: 8px }
+
+.app { flex: 1; display: grid; grid-template-rows: auto 1fr; padding: 28px clamp(20px, 5vw, 64px) }
+.mark { display: flex; align-items: center; gap: 10px; font: 700 20px/1 "Page head", "Page", sans-serif }
+.mark svg { width: 28px; height: 28px }
+.stage { display: grid; grid-template-columns: minmax(0, 38em) auto; align-items: center; justify-content: center; gap: 40px clamp(40px, 7vw, 104px); padding: 28px 0 }
+h1 { font: 700 clamp(32px, 4.4vw, 60px)/1.08 "Page head", "Page", sans-serif; letter-spacing: -.015em; text-wrap: balance }
+.lead, .note, .after { text-wrap: pretty }
+.lead { font-size: 19px; margin: 14px 0 24px; color: var(--soft); max-width: 29em }
+.notice { max-width: 33em; margin: 16px 0 0; padding-left: 14px; border-left: 3px solid var(--accent) }
+.steps { list-style: none; padding: 0; margin: 26px 0 30px; display: grid; gap: 14px; font-size: clamp(19px, 1.75vw, 24px); line-height: 1.4; counter-reset: n }
+.steps li { display: grid; grid-template-columns: 32px 1fr; align-items: baseline }
+.steps li::before { content: counter(n); counter-increment: n; color: var(--accent); font: 700 20px/1 "Page head", "Page", sans-serif }
+b { font-weight: 600 }
+.note { color: var(--soft); max-width: 33em; font-size: 16px }
+.other { margin-top: 14px; font-size: 16px }
+.quiet { background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px }
+.tabs { display: flex; gap: 4px; margin-bottom: 10px; flex-wrap: wrap }
+.tabs button { background: none; border: 0; border-radius: 9px; padding: 7px 12px; color: var(--soft) }
+.tabs button[aria-pressed=true] { background: #f3f6fa; color: var(--ink); font-weight: 600 }
+.cmd { position: relative; background: #1b1d23; color: #e8eaee; border-radius: 14px; padding: 18px 20px; font: 14.5px/1.7 var(--mono) }
+.cmd code { display: block; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere }
+.cmd code::before { content: ""; float: right; width: 92px; height: 48px } /* room for the button */
+.cmd code span { display: inline-block; max-width: 100% }
+.copy { background: #fff; color: var(--ink); border: 0; border-radius: 9px; font: 600 15px/1 "Page", sans-serif; height: 36px; width: 84px }
+.cmd .copy { position: absolute; top: 14px; right: 14px }
+.ask { background: #fff; border-radius: 16px; padding: 20px; display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: center; font-size: 20px; line-height: 1.35 }
+.ask .copy { background: var(--accent); color: #fff }
+.after { margin-top: 16px; color: var(--soft); font-size: 16px }
+.main { background: var(--accent); color: #fff; border: 0; border-radius: 999px; font-weight: 600; font-size: 18px; padding: 16px 26px }
+
+.tile { position: relative; width: min(86vw, max(330px, min(36vw, 60vh, 560px))); aspect-ratio: 1; background: #fff; border-radius: 22px; overflow: hidden; view-transition-name: tile }
+.tile canvas, .panel { position: absolute; inset: 0; width: 100%; height: 100% }
+.panel { padding: 22px 22px 0; display: flex; flex-direction: column }
+.panel > .main { margin: auto }
+.who { height: 62px; display: flex; gap: 12px; align-items: flex-start; flex: none }
+.face { width: 44px; height: 44px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 600; flex: none }
+.who span + span { min-width: 0 }
+.who b { display: block; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.who small, .sum { font-size: 15px; color: var(--soft) }
+.who button { margin-left: auto; font-size: 15px; color: var(--soft); white-space: nowrap; padding: 10px 0 10px 8px }
+.rows { list-style: none; padding: 0; display: grid; gap: 6px }
+.rows li { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; border-radius: 11px; background: var(--row) }
+.rows b { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.rows i { font-style: normal; margin-left: auto; color: var(--soft); font-size: 15px; white-space: nowrap; font-feature-settings: "tnum" }
+.sum { position: absolute; left: 22px; right: 22px; bottom: 15px; text-align: center; font-feature-settings: "tnum" }
+.letters { position: absolute; inset: 0; display: flex; gap: .5em; align-items: center; justify-content: center; font: 700 clamp(40px, 5vw, 68px)/1 var(--mono); letter-spacing: .06em }
+
+/* nothing to scan any more */
+.app[data-view=alone] .stage { grid-template-columns: minmax(0, 38em) }
+.app[data-view=alone] .tile { display: none }
+
+/* linking with the phone number: everything in one column, the code on top */
+.app[data-view=phone] .stage { grid-template-columns: minmax(0, 40em); justify-items: center; align-content: center; gap: 24px; text-align: center }
+.app[data-view=phone] .side { display: contents }
+.app[data-view=phone] .head { order: -2 }
+.app[data-view=phone] .tile { order: -1; width: min(500px, 88vw); aspect-ratio: auto; height: 132px }
+.app[data-view=phone] .steps { text-align: left; margin: 24px 0 6px }
+.num label { display: block; margin-bottom: 8px; color: var(--soft); font-size: 16px }
+.num div { display: flex; gap: 10px; justify-content: center }
+.num input { font: inherit; font-size: 20px; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 11px; padding: 9px 14px; width: min(13em, 56vw) }
+.num .copy { width: 116px; height: 50px; background: var(--ink); color: #fff }
+.num p { margin-top: 8px; color: #a32c05 }
+
+dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
+dialog::backdrop { background: rgba(20, 16, 14, .55) }
+dialog h2 { font: 700 25px/1.2 "Page head", "Page", sans-serif; margin-bottom: 12px }
+dialog p { margin-bottom: 12px }
+dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 600; margin: 6px 12px 0 0 }
+
+.in { animation: in .42s cubic-bezier(.2, .8, .3, 1) both }
+@keyframes in { from { opacity: 0; transform: translateY(12px) } }
+@media (max-width: 900px) { .stage { grid-template-columns: minmax(0, 1fr); justify-items: center } .tile { order: -1 } }
+@media (prefers-reduced-motion: reduce) { *, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: .01s !important; transition-duration: .01s !important } }
+</style>
+</head>
+<body>
+<div class="app" data-view="code">
+  <header class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#b93a08" d="M12.500 4h23A9.500 9.500 0 0 1 45 13.500v16A9.500 9.500 0 0 1 35.500 39H22.200l-9.600 7.100c-1 .75-2.400 0-2.400-1.200v-6.200A9.500 9.500 0 0 1 3 29.500v-16A9.500 9.500 0 0 1 12.500 4Z"/><path fill="#fff" data-cut="" d="M17.6 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C12.1 14.600 14.5 12 17.6 12Z"/><path fill="#fff" data-cut="" d="M31 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C25.5 14.600 27.9 12 31 12Z"/></svg><span>saidinchat</span></header>
+  <main class="stage">
+    <div class="side" aria-live="polite"><div class="head"></div><div class="rest"></div></div>
+    <div class="tile"><canvas role="img" aria-label="QR code to scan with WhatsApp"></canvas><div class="panel" hidden></div></div>
+  </main>
+</div>
+<dialog></dialog>
+<noscript>This page needs JavaScript. Without it, press Enter in the terminal and link there.</noscript>
+<script nonce="__NONCE__">
+const $ = (selector, root = document) => root.querySelector(selector);
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+const words = { count: (n, one, many) => `${n.toLocaleString("en")} ${n === 1 ? one : many}` };
+
+// Chat names, the name of the account and what the bridge says are text, never HTML.
+function el(html, texts = {}) {
+  const box = document.createElement("template");
+  box.innerHTML = html;
+  for (const [id, text] of Object.entries(texts)) $(`[data-t=${id}]`, box.content).textContent = text;
+  return box.content;
+}
+
+// ---- the bridge ----
+
+let session, state = { v: 0, step: "starting" };
+
+async function call(path, options = {}) {
+  const answer = await fetch(path, { ...options, headers: { "X-Link-Session": session, ...options.headers } });
+  if (answer.status === 403) throw new Error("not this page");
+  return answer;
+}
+
+async function act(what, more = {}) {
+  const answer = await call("/do", { method: "POST", body: JSON.stringify({ do: what, ...more }) });
+  return answer.status === 400 ? (await answer.json()).error : "";
+}
+
+// So that the page survives being loaded again. Some browsers forbid it.
+function remembered(key) {
+  try { return key ? sessionStorage.setItem("session", key) : sessionStorage.getItem("session") } catch { return null }
+}
+
+async function follow() {
+  const key = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname); // the key must not stay in the address bar
+  try {
+    session = remembered();
+    if (key) {
+      const answer = await fetch("/session", { method: "POST", headers: { "X-Link-Key": key } });
+      if (answer.ok) remembered(session = (await answer.json()).session);
+    }
+    if (!session) return show({ step: "used" });
+    for (let misses = 0; ;) {
+      try {
+        const answer = await call(`/state?after=${state.v}&seen=${document.hidden ? 0 : 1}`, { signal: AbortSignal.timeout(30000) });
+        if (answer.ok) show(await answer.json());
+        misses = 0;
+      } catch (error) {
+        if (error.message === "not this page") return show({ step: "used" });
+        if (++misses === 3) return show({ ...state, step: "gone" });
+        await new Promise(done => setTimeout(done, 700));
+      }
+    }
+  } catch { show({ step: "gone" }) }
+}
+// A page that was in the background says at once that somebody looks at it again.
+document.addEventListener("visibilitychange", () => document.hidden || session && call(`/state?after=-1&seen=1`).then(a => a.json()).then(show, () => {}));
+
+// ---- the words beside the tile ----
+
+const how = `<ol class="steps"><li><span>Open <b>WhatsApp</b> on your phone</span></li><li><span>Go to <b>Linked devices</b>, then <b>Link a device</b></span></li><li><span>Point it at this code</span></li></ol>`;
+const risk = `<p class="note">saidinchat is unofficial, and WhatsApp can ban accounts for using tools like it. <button class="quiet" data-open="read">Read this before you link</button></p>`;
+const byNumber = `<p class="other"><button class="quiet" data-view="phone">Can’t scan it? Use your phone number</button></p>`;
+const typing = `<form class="num"><label for="number">Your number, with the country code</label><div><input id="number" type="tel" autocomplete="tel" placeholder="+1 555 014 2890" required><button class="copy" data-t="get"></button></div><p role="alert"></p></form>
+<ol class="steps"><li><span>On your phone, go to <b>WhatsApp</b> › <b>Linked devices</b> › <b>Link a device</b></span></li><li><span>Tap <b>Link with phone number instead</b></span></li><li><span>Type this code. It doesn’t come as a text message.</span></li></ol><p class="other"><button class="quiet" data-do="scan">Scan a code instead</button></p>`;
+const AGENTS = { claude: ["Claude Code", "Paste it into a second terminal, then start Claude Code."], codex: ["Codex", "Paste it into a second terminal, then start Codex."], other: ["Another agent", "Add it to your agent’s MCP servers and restart the agent."] };
+let agent = "claude", view = "code";
+
+function commands() {
+  if (!state.commands) return el(`<p class="note">Your agent needs one command. It’s in step 3 of the <a href="https://github.com/grazomarin/saidinchat#install" target="_blank" rel="noopener">README</a>.</p>`);
+  const part = el(`<div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><div class="cmd"><code></code><button class="copy" data-copy>Copy</button></div><p class="after">${AGENTS[agent][1]}</p>`);
+  // Lines break between words only, not after the dashes of an option.
+  for (const [i, line] of state.commands[agent].split("\n").entries()) {
+    if (i) $("code", part).append("\n");
+    if (agent === "other") { $("code", part).append(line); continue }
+    for (const [j, word] of line.split(" ").entries()) {
+      if (j) $("code", part).append(" ");
+      $("code", part).append(Object.assign(document.createElement("span"), { textContent: word }));
+    }
+  }
+  return part;
+}
+
+// side gives what stands beside the tile: a key that changes when it has to be drawn anew, the
+// headline, a line under it and the rest.
+function side() {
+  const s = state, saved = s.again && words.count(s.again.messages, "saved message is", "saved messages are");
+  switch (s.step) {
+    case "scan": case "starting": case "expired":
+      if (view === "phone") break;
+      if (s.again) return ["again", "Link this computer again", `Your ${saved} still here. Scan with the same account${s.again.ending ? `, the one ending in ${s.again.ending}` : ""}.`, how + byNumber];
+      return ["scan", "Link your WhatsApp", "", how + risk + byNumber];
+    case "phone": break;
+    case "linking": return ["linking", "Almost there", "Keep WhatsApp open on your phone.", ""];
+    case "linked":
+      if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
+      return ["linked" + agent, "You’re linked", "Your chats are coming in. You can connect your agent right away.", commands];
+    case "other": return ["other", "That’s another account", `This folder holds the messages of the number ending in ${s.again?.ending}. You used the one ending in ${s.account?.ending}, so nothing was linked.`, `<p class="note">To link the other account as well, start a second bridge with <b>WHATSAPP_STORE</b> set to a folder of its own.</p>`];
+    case "problem": return ["problem" + s.problem.text, "That didn’t work", s.problem.text, ""];
+    case "used": return ["used", "This page has expired", "Stop the bridge with Ctrl+C in the terminal and start it again. A new page opens.", ""];
+    case "gone": return s.account ? ["gone", "You can close this page", "Your account is linked. Everything else happens between the bridge and your agent.", ""]
+      : ["gone", "The bridge has stopped", "Start it again in the terminal. A new page opens.", ""];
+  }
+  return ["phone", "Link with your phone number", "", typing];
+}
+
+// ---- the tile ----
+
+const canvas = $("canvas"), pen = canvas.getContext("2d"), panel = $(".panel");
+const TOP = 84, ROW = 40, GAP = 6, SIDE = 22;
+const INK = [17, 17, 17], ACCENT = [185, 58, 8], PALE = [223, 230, 240];
+const mix = (a, b, t) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t))})`;
+const ease = t => t < .5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+const part = (t, from, to) => Math.min(1, Math.max(0, (t - from) / (to - from)));
+const between = (a, b, t) => a + (b - a) * t;
+function dot(x, y, w, h, r) { pen.beginPath(); pen.roundRect(x - w / 2, y - h / 2, w, h, r); pen.fill() }
+
+let size = 0, cells = [], unit = 0;
+function measure() {
+  size = $(".tile").clientWidth;
+  const sharp = devicePixelRatio || 1;
+  canvas.width = canvas.height = Math.round(size * sharp);
+  pen.setTransform(sharp, 0, 0, sharp, 0, 0);
+}
+const bars = () => Array.from({ length: Math.max(3, Math.min(9, Math.floor((size - TOP - 44) / (ROW + GAP)))) }, (_, i) => ({ x: SIDE, y: TOP + i * (ROW + GAP), w: size - 2 * SIDE, h: ROW }));
+
+function drawCode(rows, dim) {
+  measure();
+  const n = rows.length, quiet = 4; // WhatsApp's scanner needs the empty edge
+  unit = size / (n + 2 * quiet);
+  cells = [];
+  rows.forEach((row, y) => [...row].forEach((c, x) => c === "1" && cells.push({ x: (x + quiet) * unit, y: (y + quiet) * unit, eye: y < 7 && x < 7 ? 1 : y < 7 && x >= n - 7 ? 3 : y >= n - 7 && x < 7 ? 2 : 0 })));
+  pen.clearRect(0, 0, size, size);
+  pen.fillStyle = dim ? "#dfe2e6" : "#111";
+  for (const c of cells) pen.fillRect(c.x, c.y, unit + .35, unit + .35);
+}
+
+// A scene carries the time between the scan and the first chats. enter(t) goes from the code to
+// the waiting picture, wait(ms) can go on for as long as the phone takes, and leave(t) ends it.
+// The three big squares of the code come together as the three dots of somebody typing.
+const dots = {
+  takes: 1050,
+  at: i => ({ x: size / 2 + (i - 1) * size * .115, y: TOP + (size - TOP - 44) / 2 }),
+  prepare() {
+    this.eyes = [1, 2, 3].map(eye => {
+      const own = cells.filter(c => c.eye === eye), first = own[0];
+      return first && { x: Math.min(...own.map(c => c.x)) + 3.5 * unit, y: Math.min(...own.map(c => c.y)) + 3.5 * unit };
+    });
+  },
+  enter(t) {
+    pen.fillStyle = "#111";
+    for (const c of cells) {
+      if (c.eye) continue;
+      const far = Math.hypot(c.x - size / 2, c.y - size / 2) / size, k = 1 - ease(part(t, far * .32, .28 + far * .32));
+      if (k > 0) dot(c.x + unit / 2, c.y + unit / 2, unit * k, unit * k, 0);
+    }
+    this.eyes.forEach((eye, i) => {
+      const k = ease(part(t, .12, .55)), go = ease(part(t, .3 + i * .05, .9 + i * .05)), end = this.at(i);
+      const x = between(eye.x, end.x, go), y = between(eye.y, end.y, go), whole = between(7 * unit, size * .062, k);
+      pen.fillStyle = mix(INK, ACCENT, k);
+      dot(x, y, whole, whole, whole / 2 * k);
+      const hole = 5 * unit * (1 - part(t, .1, .36)), core = 3 * unit * (1 - part(t, .3, .4));
+      if (hole > 3 * unit) { pen.fillStyle = "#fff"; dot(x, y, hole, hole, hole / 2 * k); pen.fillStyle = mix(INK, ACCENT, k); dot(x, y, core, core, core / 2 * k) }
+    });
+  },
+  wait(ms, strength) {
+    for (let i = 0; i < 3; i++) {
+      const up = Math.max(0, Math.sin((ms / 1300 - i * .13) * 2 * Math.PI)) * Math.min(1, ms / 300), p = this.at(i), d = size * .062;
+      pen.globalAlpha = strength * (1 - .55 * (1 - up) * Math.min(1, ms / 500));
+      pen.fillStyle = mix(INK, ACCENT, 1);
+      dot(p.x, p.y - up * size * .035, d, d, d / 2);
+    }
+  },
+  leave(t) {
+    for (let i = 0; i < 3; i++) {
+      const p = this.at(i), d = size * .062 * (1 - ease(part(t, i * .1, .6 + i * .1)));
+      pen.globalAlpha = .45;
+      pen.fillStyle = mix(INK, ACCENT, 1);
+      if (d > 0) dot(p.x, p.y, d, d, d / 2);
+    }
+  },
+};
+let scene = dots;
+
+let moving = 0; // the animation frame that is running
+let phase = ""; // "", enter, wait, leave, done
+function play() {
+  if (phase) return;
+  measure();
+  scene.prepare?.();
+  phase = cells.length && !still.matches ? "enter" : "wait";
+  let since = performance.now();
+  const next = to => { phase = to; since = performance.now() };
+  const frame = now => {
+    const ms = now - since;
+    pen.clearRect(0, 0, size, size);
+    pen.globalAlpha = 1;
+    if (phase === "enter") {
+      scene.enter(Math.min(1, ms / scene.takes));
+      if (ms >= scene.takes) next("wait");
+    } else if (phase === "wait") {
+      scene.wait(still.matches ? 0 : ms, cells.length ? 1 : Math.min(1, ms / 400));
+      if (state.chats?.length && ms > 500) next("leave");
+    } else {
+      scene.leave(Math.min(1, ms / 500));
+      fill();
+      if (ms >= 500) { phase = "done"; pen.clearRect(0, 0, size, size); return sum() }
+    }
+    moving = requestAnimationFrame(frame);
+  };
+  moving = requestAnimationFrame(frame);
+}
+function stopPlaying() { cancelAnimationFrame(moving); phase = "" }
+
+// Chats stay where they first appeared, and only their numbers change, so that nothing jumps.
+const listed = new Map();
+function fill() {
+  const list = $(".rows", panel), room = bars().length;
+  if (!list || phase !== "leave" && phase !== "done") return;
+  for (const chat of state.chats || []) {
+    let row = listed.get(chat.id);
+    if (!row && listed.size < room) {
+      row = el(`<li class="in"><b></b><i></i></li>`).firstChild;
+      row.style.animationDelay = `${list.waiting = Math.max(0, (list.waiting || 0) - (performance.now() - (list.at || 0))) + 110}ms`;
+      list.at = performance.now();
+      list.append(row);
+      listed.set(chat.id, row);
+    }
+    if (!row) continue;
+    $("b", row).textContent = chat.name;
+    $("i", row).textContent = chat.voice ? words.count(chat.voice, "voice note", "voice notes") : words.count(chat.messages, "message", "messages");
+  }
+}
+
+let late; // for a phone that takes its time
+function tile() {
+  const s = state;
+  const scanned = ["linking", "linked"].includes(s.step) || s.step === "gone" && s.account;
+  const button = s.step === "problem" && s.problem.retry ? "Try again" : s.step === "expired" || s.step === "other" ? "Show a new code" : "";
+  const kind = scanned ? "account" : button || (s.step === "phone" || view === "phone" ? "phone" : s.qr && s.step === "scan" ? "code" : "empty");
+  const fresh = kind !== tile.kind;
+  tile.kind = kind;
+  canvas.hidden = kind === "phone";
+  if (fresh && kind !== "account") { stopPlaying(); listed.clear(); clearTimeout(late) }
+  panel.hidden = kind === "code" || kind === "empty";
+  if (kind === "code") return drawCode(s.qr);
+  if (kind === "empty") { // the next code is on its way
+    if (!fresh) return;
+    if (tile.qr) return drawCode(tile.qr, true);
+    cells = [];
+    return play();
+  }
+  if (kind === button) {
+    if (!fresh) return;
+    panel.replaceChildren(el(`<button class="main" data-do="retry">${button}</button>`));
+    if (tile.qr) drawCode(tile.qr, true);
+    return;
+  }
+  if (kind === "phone") return panel.replaceChildren(s.code ? el(`<div class="letters"><span data-t="a"></span><span data-t="b"></span></div>`, { a: s.code.slice(0, 4), b: s.code.slice(-4) }) : "");
+  if (fresh) {
+    panel.replaceChildren(el(`<div class="who"></div><ul class="rows"></ul><p class="sum"></p>`));
+    late = setTimeout(() => $(".sum").textContent ||= "Open WhatsApp on your phone, then it goes faster", 15000);
+    play();
+  }
+  if (s.account && !$(".face")) $(".who").append(el(`<span class="face in" data-t="face"></span><span class="in"><b data-t="name"></b><small data-t="ending"></small></span>${s.can_unlink ? `<button class="quiet in" data-open="wrong">Not you?</button>` : ""}`,
+    { face: [...(s.account.name || "?")][0].toUpperCase(), name: s.account.name || "Your account", ending: `number ending in ${s.account.ending}` }));
+  fill();
+  sum();
+}
+
+function sum() {
+  if (!state.messages) return;
+  const more = (state.chat_count || 0) - listed.size, total = words.count(state.messages, "message", "messages");
+  $(".sum").textContent = phase === "done" && more > 0 && listed.size ? `and ${words.count(more, "more chat", "more chats")}, ${total} so far` : `${total} so far`;
+}
+
+function show(next) {
+  if (next.v < state.v) return; // an older answer that took longer
+  state = next;
+  if (state.qr) tile.qr = state.qr;
+  if (state.step !== "scan" && state.step !== "starting" && state.step !== "phone") view = "code";
+  const [name, title, lead, rest] = side();
+  const notice = state.step === "problem" ? "" : state.problem?.text || "", key = name + notice;
+  const layout = name === "phone" ? "phone" : ["used", "gone", "problem"].includes(state.step) && !state.account && !state.problem?.retry ? "alone" : "code";
+  const change = () => {
+    $(".app").dataset.view = layout;
+    if (key !== show.key) {
+      $(".head").replaceChildren(el(`<div class="in"><h1 data-t="title"></h1>${lead ? `<p class="lead" data-t="lead"></p>` : ""}${notice ? `<p class="notice" data-t="notice"></p>` : ""}</div>`, { title, ...lead && { lead }, ...notice && { notice } }));
+      $(".rest").replaceChildren(typeof rest === "function" ? rest() : rest === typing ? el(typing, { get: "Get a code" }) : el(rest));
+      show.key = key;
+    }
+    if (layout === "phone" && state.code) $(".num .copy").textContent = "New code";
+    tile();
+  };
+  if (show.key && layout !== $(".app").dataset.view && document.startViewTransition && !still.matches) document.startViewTransition(change);
+  else change();
+}
+
+const INFO = {
+  read: () => `<h2>Before you link</h2><p>WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. So don’t link a number you can’t afford to lose.</p><p>Your messages are saved on this computer, in a folder that isn’t encrypted. Your agent sees the messages it reads, and so does the company behind its model.</p><p>${state.read_only ? "Sending is turned off, so your agent can only read." : "Right now your agent could also send messages. To turn that off, stop the bridge and start it with <b>WHATSAPP_READ_ONLY=1</b>."}</p><button class="do" data-close>Close</button>`,
+  wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>The messages that already came in move to a separate folder, so the two accounts don’t get mixed. You can delete it whenever you like.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
+};
+
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
+  if (!button) return event.target === box && box.close();
+  if (data.view) { view = data.view; show(state); $("#number")?.focus() }
+  else if (data.agent) { agent = data.agent; show.key = side()[0] + (state.problem?.text || ""); $(".rest").replaceChildren(commands()); $(`[data-agent=${agent}]`).focus() }
+  else if ("copy" in data) {
+    const text = button.closest(".cmd") ? state.commands[agent] : button.previousElementSibling.textContent;
+    await navigator.clipboard.writeText(text).then(() => button.textContent = "Copied", () => getSelection().selectAllChildren(button.previousElementSibling));
+    setTimeout(() => button.textContent = "Copy", 1600);
+  }
+  else if (data.open) { box.replaceChildren(el(INFO[data.open](), data.open === "wrong" ? { ending: state.account.ending } : {})); box.showModal() }
+  else if ("close" in data) box.close();
+  else if (data.do === "scan" && state.step !== "phone") { view = "code"; show(state) }
+  else if (data.do) { box.close(); view = "code"; button.disabled = true; await act(data.do).catch(() => {}); button.disabled = false }
+});
+document.addEventListener("submit", async event => {
+  event.preventDefault();
+  $(".num p").textContent = await act("phone", { number: $("#number").value }).catch(() => "The bridge doesn’t answer. Look into its terminal.");
+});
+addEventListener("resize", () => { if (tile.kind === "code") drawCode(state.qr); else if (tile.qr && !phase && tile.kind !== "account") drawCode(tile.qr, true); else if (phase === "wait") measure(), scene.prepare?.() });
+
+show(state);
+follow();
+</script>
+</body>
 </html>

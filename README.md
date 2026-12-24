@@ -52,15 +52,24 @@ go build -o whatsapp-bridge .
 
 On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.exe`. If you only want your agent to read, start the bridge with sending turned off. That's explained at the end of step 3.
 
-**2. Link your account.** On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan the QR code in the terminal. WhatsApp then sends part of your history, which can take a few minutes. Leave the bridge running until no new `History sync` lines appear.
+**2. Link your account.** A page with a QR code opens in your browser. On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan it. The page then shows whose account it is, and your chats as they come in. WhatsApp only sends part of your history, and that can take a few minutes, but you don't have to wait for it.
 
-**3. Connect your agent.** Leave the bridge running and do this in a second terminal. Use the full path to the `whatsapp-mcp-server` folder. The first command downloads what the server needs, so your agent doesn't have to wait for it the first time. After that, run the one for your agent.
+If the computer has no browser, like a server, the bridge asks for your phone number in the terminal and gives you a code to type on your phone.
+
+**3. Connect your agent.** The page has the finished commands for Claude Code, Codex and other agents, with the right folder already filled in. Leave the bridge running, paste them into a second terminal and start your agent. The page tells you when it's connected, and then you can close it.
+
+<details>
+<summary>The commands without the page</summary>
+
+Use the full path to the `whatsapp-mcp-server` folder. The first command downloads what the server needs, so your agent doesn't have to wait for it the first time. After that, run the one for your agent.
 
 ```bash
 uv --directory /full/path/to/whatsapp-mcp-server sync
 claude mcp add --scope user whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
 codex mcp add whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
 ```
+
+</details>
 
 <details>
 <summary>Claude Desktop and Cursor</summary>

@@ -38,3 +38,5 @@ Anyone who can write to you can write text that tries to steer your assistant ("
 ## Who can reach the local interfaces
 
 The bridge listens on `127.0.0.1` only. It refuses web pages and foreign host names, and asks for the token in `api-token`. The optional shared server (`main.py --http`) listens on `127.0.0.1` too and asks for `WHATSAPP_MCP_TOKEN`. A program that runs as your own user can read both tokens, so they do not protect you from malware.
+
+While you link your account, the bridge also serves a page for your browser, on a random port of `127.0.0.1`. The address that opens holds a key that works once. The page can show the name on your account, the last four digits of your number and the names of your newest chats. It can't read or send messages, and it doesn't get the token. It ends a minute after you close it, at the latest two hours after linking.
