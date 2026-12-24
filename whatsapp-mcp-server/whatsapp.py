@@ -80,7 +80,14 @@ def connect(timeout: float = 5) -> sqlite3.Connection:
     if empty:
         raise LookupError("Start the bridge first: there are no messages in "
                           f"{os.path.normpath(os.path.dirname(MESSAGES_DB_PATH))} yet.")
-    return sqlite3.connect(MESSAGES_DB_PATH, timeout=timeout)
+    conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=timeout)
+    conn.text_factory = _text
+    return conn
+
+
+def _text(stored: bytes) -> str:
+    """Stored text. Some of it is not valid UTF-8, such as a message cut in the middle of an emoji."""
+    return stored.decode(errors="replace")
 
 
 def status_column(conn, table: str) -> str:
@@ -146,6 +153,7 @@ def _session_rows(sql: str, params=()) -> list:
     path = pathlib.Path(MESSAGES_DB_PATH).with_name("whatsapp.db")
     try:
         con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=10)  # as_uri: "?" and "#" end a path here
+        con.text_factory = _text
         try:
             return con.execute(sql, params).fetchall()
         finally:
@@ -403,7 +411,7 @@ def list_messages(
             # Voice notes are searched by their transcript. The column is missing until the first one is made.
             texts = ["content"] + [row[1] for row in cursor.execute("PRAGMA table_info(messages)") if row[1] == "transcription"]
             conn.create_function("fold", 1, _fold, deterministic=True)
-            where_clauses.append("(" + " OR ".join(f"instr(fold(messages.{text}), ?) > 0" for text in texts) + ")")
+            where_clauses.append("(" + " OR ".join(f"instr({_folded(f'messages.{text}')}, ?) > 0" for text in texts) + ")")
             params.extend([_fold(query)] * len(texts))
 
         copy_clause, copy_params = not_a_copy(chat_jids)
@@ -655,7 +663,7 @@ def list_chats(
         
         if query:
             conn.create_function("fold", 1, _fold, deterministic=True)
-            where_clauses.append("(instr(fold(chats.name), ?1) > 0 OR instr(fold(chats.jid), ?1) > 0 OR instr(chats.jid, ?2) > 0)")
+            where_clauses.append(f"(instr({_folded('chats.name')}, ?1) > 0 OR instr({_folded('chats.jid')}, ?1) > 0 OR instr(chats.jid, ?2) > 0)")
             params.extend([_fold(query), bare_number(query)])
             
         if where_clauses:
@@ -702,9 +710,17 @@ def _fitting_chats(rows, offset: int) -> List[Union[Chat, str]]:
     return chats
 
 
-def _fold(text: Optional[str]) -> str:
+def _folded(column: str) -> str:
+    """The SQL for a column in the form that _fold gives. sqlite3 hands text to a function only when all of
+    it is valid UTF-8, so it goes there as bytes."""
+    return f"fold(CAST({column} AS BLOB))"
+
+
+def _fold(text: Union[str, bytes, None]) -> str:
     """Text for case-insensitive matching. casefold() turns İ into i plus a
     combining dot, and leaves ı, which Azerbaijani pairs with I."""
+    if isinstance(text, bytes):
+        text = _text(text)
     return (text or "").casefold().replace("\u0307", "").replace("ı", "i")
 
 

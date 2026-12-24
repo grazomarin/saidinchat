@@ -1,4 +1,7 @@
-"""A throwaway copy of the bridge's store, with synthetic rows only."""
+"""A throwaway copy of the bridge's store, with synthetic rows only.
+
+Names and texts may be bytes, for text that is not valid UTF-8. The bridge used to store such text as it came.
+"""
 import os
 import sqlite3
 import tempfile
@@ -26,7 +29,7 @@ class Store:
         test.addCleanup(self.con.close)
 
     def chat(self, jid, name):
-        self.con.execute("INSERT INTO chats VALUES (?, ?, '2026-07-01 09:00:00+00:00')", (jid, name))
+        self.con.execute("INSERT INTO chats VALUES (?, CAST(? AS TEXT), '2026-07-01 09:00:00+00:00')", (jid, name))
         self.con.commit()
 
     def message(self, id, chat_jid, timestamp="2026-07-01 09:00:00+00:00", content="", from_me=False,
@@ -35,7 +38,7 @@ class Store:
         filename = f"{id}.ogg" if media_type == "audio" else None
         self.con.execute(
             "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?)",
             (id, chat_jid, sender or chat_jid.split("@")[0], content, timestamp, from_me, media_type, filename))
         self.con.commit()
         if audio:
@@ -67,7 +70,7 @@ class Store:
                 business_name TEXT, redacted_phone TEXT, PRIMARY KEY (our_jid, their_jid));
         """)
         con.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", lids)
-        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('me@s.whatsapp.net', ?, '', ?, ?, ?, '')",
+        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('me@s.whatsapp.net', ?, '', CAST(? AS TEXT), ?, ?, '')",
                         [(*c, "")[:4] for c in contacts])
         con.commit()
         con.close()

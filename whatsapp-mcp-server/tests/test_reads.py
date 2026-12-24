@@ -222,6 +222,66 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(self.found("deposit in"), ["v1"])
 
 
+class BrokenTextTest(unittest.TestCase):
+    """Text that is not valid UTF-8, for example a message that a program cut in the middle of an emoji."""
+
+    CUT = b"Test cut \xf0\x9f"
+
+    def setUp(self):
+        self.store = Store(self)
+        self.store.chat(GROUP, "Test Group")
+        self.store.message("g1", GROUP, content="elsewhere", sender="15550002")
+
+    def check(self, *shown):
+        """No tool fails. The ones named here show the text, with a sign in the place of the broken end."""
+        import read_chat
+        read = lambda chat: read_chat.read_chat(chat, day="2026-07-01", transcribe_voice=False)
+        with mock.patch.object(read_chat, "bridge_status", lambda: "Bridge: connected."):
+            answers = {
+                "list_chats": str(whatsapp.list_chats(query="test")),
+                "list_messages": whatsapp.list_messages(),
+                "search": whatsapp.list_messages(query="TEST CUT") + whatsapp.list_messages(query="ELSE"),
+                "search_contacts": str(whatsapp.search_contacts("test")),
+                "read_chat": read(PHONE) + read("test group"),
+                "get_message_context": str(whatsapp.get_message_context("m1")),
+                "get_last_interaction": whatsapp.get_last_interaction(PHONE),
+                "get_chat": str(whatsapp.get_chat(PHONE)),
+                "get_contact_chats": str(whatsapp.get_contact_chats(PHONE)),
+            }
+        self.assertEqual({tool for tool, answer in answers.items() if "Test cut \ufffd" in answer}, set(shown))
+        self.assertIn("elsewhere", answers["search"])
+
+    def test_a_message(self):
+        self.store.chat(PHONE, "Test Contact")
+        self.store.message("m1", PHONE, content=self.CUT)
+        self.check("list_chats", "list_messages", "search", "read_chat", "get_message_context", "get_last_interaction",
+                   "get_chat", "get_contact_chats")
+
+    def test_a_chat_name(self):
+        self.store.chat(PHONE, self.CUT)
+        self.store.message("m1", PHONE, content="hi")
+        self.check("list_chats", "list_messages", "search_contacts", "read_chat", "get_message_context",
+                   "get_last_interaction", "get_chat", "get_contact_chats")
+
+    def test_a_contact_name(self):
+        self.store.chat(PHONE, "15550001")
+        self.store.message("m1", PHONE, content="hi")
+        self.store.session(contacts=[(PHONE, self.CUT, "")])
+        self.check("list_messages", "search_contacts", "read_chat", "get_last_interaction", "get_chat")
+
+    def test_a_transcript_and_a_file_name(self):
+        import transcribe
+        self.store.chat(PHONE, "Test Contact")
+        self.store.message("m1", PHONE, media_type="audio")
+        self.store.con.execute("UPDATE messages SET filename = CAST(? AS TEXT) WHERE id = 'm1'", (self.CUT,))
+        self.store.con.commit()
+        with mock.patch.object(whatsapp, "download_media", lambda *note: (None, "the media link has expired")):
+            self.assertIn("expired", transcribe.transcribe_message("m1", PHONE)["message"])
+        self.store.con.execute("UPDATE messages SET transcription = CAST(? AS TEXT) WHERE id = 'm1'", (self.CUT,))
+        self.store.con.commit()
+        self.check("list_messages", "search", "read_chat", "get_last_interaction")
+
+
 class OthersTextTest(unittest.TestCase):
     """What other people write, and what became of it."""
 
