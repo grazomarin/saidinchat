@@ -1129,14 +1129,14 @@ func TestGetChatNameIgnoresSender(t *testing.T) {
 	store := newTestStore(t)
 	client := newTestClient(t)
 	fresh := types.NewJID("100000000000023", types.HiddenUserServer)
-	if got := GetChatName(client, store, fresh, fresh.String(), nil, sentByMe.User, waLog.Noop); got != fresh.User {
+	if got := GetChatName(client, store, fresh, fresh.String(), nil, sentByMe.User); got != fresh.User {
 		t.Errorf("new chat named %q, want %q", got, fresh.User)
 	}
 	old := types.NewJID("100000000000024", types.HiddenUserServer)
 	if err := store.StoreChat(old.String(), sentByMe.User, sentAt); err != nil {
 		t.Fatalf("StoreChat: %v", err)
 	}
-	if got := GetChatName(client, store, old, old.String(), nil, "", waLog.Noop); got != old.User {
+	if got := GetChatName(client, store, old, old.String(), nil, ""); got != old.User {
 		t.Errorf("chat named after me kept %q, want %q", got, old.User)
 	}
 }
@@ -1559,10 +1559,10 @@ func TestGroupNamesFollowTheGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	conversation := &waHistorySync.Conversation{ID: proto.String(jid), Name: proto.String("Test Family")}
-	if got := GetChatName(client, store, testGroup, jid, conversation, "", waLog.Noop); got != "Test Family" {
+	if got := GetChatName(client, store, testGroup, jid, conversation, ""); got != "Test Family" {
 		t.Errorf("a group stored without its name is still called %q", got)
 	}
-	if got := GetChatName(client, store, testGroup, jid, nil, "", waLog.Noop); got != "Group "+testGroup.User {
+	if got := GetChatName(client, store, testGroup, jid, nil, ""); got != "Group "+testGroup.User {
 		t.Errorf("name = %q while WhatsApp cannot be asked, want the placeholder", got)
 	}
 }
@@ -1601,7 +1601,7 @@ func TestPrintedNamesHaveNoControlCharacters(t *testing.T) {
 		handleMessage(client, store, liveEvent("A"+evil, sentChat, sentChat, text("x")), logger)
 		handleMessage(client, store, liveEvent("B", sentChat, sentChat, text("x")), logger)
 		conversation := &waHistorySync.Conversation{Name: proto.String("Test" + evil + "Group")}
-		GetChatName(client, store, testGroup, testGroup.String(), conversation, "", logger)
+		GetChatName(client, store, testGroup, testGroup.String(), conversation, "")
 		postTo(t, restHandler(client, store, testToken), "/api/send", `{"recipient":"15550100\u001b[2J","media_path":"/tmp/\u001b[2J"}`)
 	})
 	if !strings.Contains(said, "Test") {
@@ -1931,7 +1931,7 @@ func TestGroupRenameIsStored(t *testing.T) {
 	handle := eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), make(chan ending, 1))
 	handle(&events.GroupInfo{JID: testGroup, Topic: &types.GroupTopic{Topic: "x"}})
 	handle(&events.GroupInfo{JID: testGroup, Name: &types.GroupName{Name: "New Name"}})
-	if got := GetChatName(client, store, testGroup, testGroup.String(), nil, "", waLog.Noop); got != "New Name" {
+	if got := GetChatName(client, store, testGroup, testGroup.String(), nil, ""); got != "New Name" {
 		t.Errorf("after a rename the group is called %q", got)
 	}
 }
@@ -2823,6 +2823,51 @@ func TestTheStartSaysWhetherSendingIsOn(t *testing.T) {
 	for value, want := range map[string]string{"": "Sending is on", "0": "Sending is on", "1": "Sending is off"} {
 		if _, said := startBridge(t, "WHATSAPP_READ_ONLY="+value); strings.Count(said, "Sending is") != 1 || !strings.Contains(said, want) {
 			t.Errorf("WHATSAPP_READ_ONLY=%q: %q is not in the output:\n%s", value, want, said)
+		}
+	}
+}
+
+// Names and numbers say who talks to whom, and a service manager keeps this output
+// outside the store.
+func TestLogsNameNobody(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	client.Log = safeLogger{waLog.Stdout("Client", "INFO", false)}
+	if err := client.Store.Contacts.PutContactName(context.Background(), sentChat, "Divorce", "Divorce Lawyer"); err != nil {
+		t.Fatal(err)
+	}
+	media := &fakeMedia{release: make(chan struct{})}
+	close(media.release)
+	said := captureStdout(t, func() {
+		client.Log.Infof("Migrated 1 sessions from %s_1 to %s_1", sentToPN.User, sentChat.User) // as whatsmeow does
+		client.Log.Warnf("Error decrypting message 3EB01234567890 from %s", sentToPN)
+		for _, id := range []string{"NEW", "KNOWN"} {
+			handleMessage(client, store, liveEvent(id, sentChat, sentChat, text("x")), client.Log)
+			handleMessage(client, store, liveEvent("G"+id, testGroup, memberA, text("x")), client.Log)
+		}
+		conversation := &waHistorySync.Conversation{Name: proto.String("Divorce Group")}
+		GetChatName(client, store, types.NewJID("120363000000000002", types.GroupServer), "120363000000000002@g.us", conversation, "")
+		syncHistory(client, store, sentToPN, historyItem("OLD", types.EmptyJID, text("x")))
+		storeTestFile(t, store, "DOC")
+		if _, _, _, _, err := downloadMedia(context.Background(), media, store, "DOC", sentChat.String()); err != nil {
+			t.Error(err)
+		}
+		storeTestFile(t, store, "AUTO")
+		downloadAutomatically(media, store, "AUTO", sentChat.String(), client.Log)
+		waitUntil(t, "the download", func() bool { _, err := os.Stat(mediaPath(sentChat.String(), "AUTO_a.pdf")); return err == nil })
+		api := restHandler(client, store, testToken)
+		postTo(t, api, "/api/send", `{"recipient":"14155550001","message":"x"}`)
+		postTo(t, api, "/api/send", `{"recipient":"14155550001","media_path":"/store/14155550001@s.whatsapp.net/a.pdf"}`)
+	})
+	for _, line := range strings.Split(said, "\n") {
+		for _, who := range []string{"Divorce", sentChat.User, sentToPN.User, memberA.User, testGroup.User, "120363000000000002"} {
+			if strings.Contains(line, who) {
+				t.Errorf("%s is in the output: %s", who, line)
+			}
+		}
+	}
+	for _, id := range []string{"NEW", "GKNOWN", "DOC", "3EB01234567890"} {
+		if !strings.Contains(said, id) {
+			t.Errorf("message %s is not in the output:\n%s", id, said)
 		}
 	}
 }

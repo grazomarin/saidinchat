@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -748,7 +749,7 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 // messages use.
 func sentChatName(client *whatsmeow.Client, store *MessageStore) func(types.JID) string {
 	return func(jid types.JID) string {
-		return GetChatName(client, store, jid, jid.String(), nil, "", client.Log)
+		return GetChatName(client, store, jid, jid.String(), nil, "")
 	}
 }
 
@@ -1013,10 +1014,8 @@ func downloadAutomatically(media mediaServer, messageStore *MessageStore, messag
 		// The declared size may be a lie, and a stalled download would keep its place.
 		ctx, cancel := context.WithTimeout(withByteLimit(context.Background(), int64(maxEagerBytes())), 30*time.Minute)
 		defer cancel()
-		if ok, _, _, path, err := downloadMedia(ctx, media, messageStore, messageID, chatJID); err != nil {
+		if _, _, _, _, err := downloadMedia(ctx, media, messageStore, messageID, chatJID); err != nil {
 			logger.Warnf("Eager media download failed for %s: %v", messageID, err)
-		} else if ok {
-			logger.Infof("Eager-downloaded media to %s", path)
 		}
 	}()
 }
@@ -1071,7 +1070,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		// Update chat in database with the message timestamp (keeps last message time
 		// updated). Only for messages we actually store, so a reaction/edit with no
 		// stored content doesn't float an empty chat to the top of the list.
-		name := GetChatName(client, messageStore, chat, chatJID, nil, msg.Info.Sender.User, logger)
+		name := GetChatName(client, messageStore, chat, chatJID, nil, msg.Info.Sender.User)
 		return messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	})
 	if err != nil {
@@ -1088,8 +1087,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if msg.Info.IsFromMe {
 		direction = "→"
 	}
-	// Never the text: a service manager keeps this output outside the store.
-	fmt.Printf("[%s] %s %s: %s %s\n", timestamp, direction, msg.Info.Sender.User, kind, printable(msg.Info.ID))
+	// Never the text, and nobody's name or number, here and everywhere else: a service
+	// manager keeps this output outside the store.
+	fmt.Printf("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
 
 	// Eager-download media now, while the CDN URL is still valid (best-effort,
 	// off the event path). Live messages only — history-sync media is usually
@@ -1417,7 +1417,7 @@ func downloadMedia(ctx context.Context, media mediaServer, messageStore *Message
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
-	fmt.Printf("Attempting to download media for message %s in chat %s...\n", printable(messageID), printable(chatJID))
+	fmt.Printf("Attempting to download media for message %s...\n", printable(messageID))
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -1459,7 +1459,7 @@ func downloadMedia(ctx context.Context, media mediaServer, messageStore *Message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
-	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, printable(absPath), len(mediaData))
+	fmt.Printf("Successfully downloaded %s media for message %s (%d bytes)\n", mediaType, printable(messageID), len(mediaData))
 	return true, mediaType, filename, absPath, nil
 }
 
@@ -1565,13 +1565,13 @@ func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt 
 		return
 	}
 
-	ok, mt, filename, path, err := downloadMedia(context.Background(), client, messageStore, messageID, chatJID)
+	ok, mt, _, _, err := downloadMedia(context.Background(), client, messageStore, messageID, chatJID)
 	if err != nil {
 		logger.Warnf("Media retry download failed for %s: %v", messageID, err)
 		return
 	}
 	if ok {
-		logger.Infof("Media retry succeeded: downloaded %s media %s to %s", mt, filename, path)
+		logger.Infof("Media retry succeeded: downloaded %s media for message %s", mt, messageID)
 	}
 }
 
@@ -1688,14 +1688,18 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 		}
 
 		if req.MediaPath != "" {
-			fmt.Printf("Received request to send %s to %s\n", printable(req.MediaPath), printable(req.Recipient))
+			fmt.Println("Received request to send a file")
 		} else {
-			fmt.Printf("Received request to send a message to %s\n", printable(req.Recipient))
+			fmt.Println("Received request to send a message")
 		}
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
-		fmt.Println("Message sent", success, printable(message))
+		if success {
+			fmt.Println("Message sent")
+		} else {
+			client.Log.Warnf("Message not sent: %s", message)
+		}
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -1874,15 +1878,23 @@ func localOnly(next http.Handler) http.Handler {
 	})
 }
 
+// phoneNumber also matches the hidden ids of people and the ids of groups.
+var phoneNumber = regexp.MustCompile(`\b[0-9]{7,}`)
+
 // safeLogger keeps control characters that other people sent out of the terminal,
 // also in whatsmeow's own lines. Line breaks stay, for its stack traces. Debugf is
-// left alone because it is switched off.
+// left alone because it is switched off. Numbers of people stay out of the lines that
+// come up in normal use; an error may need them.
 type safeLogger struct{ waLog.Logger }
 
 func (l safeLogger) Errorf(msg string, args ...any) { l.Logger.Errorf("%s", printableLines(msg, args)) }
-func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", printableLines(msg, args)) }
-func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", printableLines(msg, args)) }
+func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", withoutNumbers(msg, args)) }
+func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", withoutNumbers(msg, args)) }
 func (l safeLogger) Sub(module string) waLog.Logger { return safeLogger{l.Logger.Sub(module)} }
+
+func withoutNumbers(msg string, args []any) string {
+	return phoneNumber.ReplaceAllString(printableLines(msg, args), "…")
+}
 
 func printableLines(msg string, args []any) string {
 	lines := strings.Split(fmt.Sprintf(msg, args...), "\n")
@@ -2269,7 +2281,7 @@ func (store *MessageStore) groupName(jid types.JID, now time.Time, ask func() st
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
-func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
+func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string) string {
 	// First, check if chat already exists in database with a name
 	var existingName string
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
@@ -2279,12 +2291,10 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// If a better name is known now, refresh it.
 		if jid.Server != "g.us" && isPlaceholderName(existingName) {
 			if better := betterChatName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid, existingName); better != "" {
-				logger.Infof("Refreshing chat name for %s: %s -> %s", chatJID, printable(existingName), printable(better))
 				return better
 			}
 		}
 		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, printable(existingName))
 		return existingName
 	}
 
@@ -2293,7 +2303,6 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 	if jid.Server == "g.us" {
 		// This is a group chat
-		logger.Infof("Getting name for group: %s", chatJID)
 
 		// Use conversation data if provided (from history sync)
 		if conversation != nil {
@@ -2343,18 +2352,12 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 				name = groupPlaceholder
 			}
 		}
-
-		logger.Infof("Using group name: %s", printable(name))
 	} else {
 		// This is an individual contact
-		logger.Infof("Getting name for contact: %s", chatJID)
-
 		// Not the sender: in a one-to-one chat that may be me.
 		if name = contactName(context.Background(), client.Store.Contacts, client.Store.LIDs, jid); name == "" {
 			name = jid.User
 		}
-
-		logger.Infof("Using contact name: %s", printable(name))
 	}
 
 	return name
@@ -2449,11 +2452,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 		jid = historySyncChat(context.Background(), client.Store.LIDs, jid)
 		chatJID = jid.String()
-		fmt.Printf("History sync conversation %s (sent as %s): %d messages, end of history %v\n",
-			chatJID, *conversation.ID, len(conversation.Messages), conversation.GetEndOfHistoryTransfer())
+		fmt.Printf("History sync conversation: %d messages, end of history %v\n",
+			len(conversation.Messages), conversation.GetEndOfHistoryTransfer())
 
 		// Get appropriate chat name by passing the history sync conversation directly
-		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
+		name := GetChatName(client, messageStore, jid, chatJID, conversation, "")
 
 		// Process messages
 		messages := conversation.Messages
@@ -2572,7 +2575,7 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		return fmt.Errorf("failed to request history sync: %w", err)
 	}
 
-	fmt.Printf("History sync requested (%d messages before %s in %s). Waiting for server response...\n", count, printable(anchor.ID), anchor.Chat)
+	fmt.Printf("History sync requested (%d messages before %s). Waiting for server response...\n", count, printable(anchor.ID))
 	return nil
 }
 
