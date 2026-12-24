@@ -2400,7 +2400,9 @@ func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notific
 		logger.Errorf("Failed to read a history sync: %v", err)
 		return nil
 	}
-	data, err := client.DownloadHistorySync(ctx, &history, false)
+	// true has whatsmeow store what else came with the history first. Its pairs of phone
+	// numbers and hidden ids decide which chat a message belongs to.
+	data, err := client.DownloadHistorySync(ctx, &history, true)
 	if err != nil {
 		logger.Errorf("Failed to download history sync: %v", err)
 		return nil

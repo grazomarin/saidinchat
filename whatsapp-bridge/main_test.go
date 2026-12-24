@@ -2766,3 +2766,31 @@ func TestTheTimeToAnswerBeginsWithTheNetwork(t *testing.T) {
 		t.Errorf("exit code %d after %v", code, took)
 	}
 }
+
+// The first history can name chats by phone number and bring the hidden ids beside them.
+// Filed too early, a chat stays under the number, where later edits and deletions miss it.
+func TestHistoryUsesTheIdsItBrings(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	const people = 300
+	history := &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum()}
+	for i := range people {
+		number := types.NewJID(strconv.Itoa(15550100+i), types.DefaultUserServer).String()
+		history.PhoneNumberToLidMappings = append(history.PhoneNumberToLidMappings, &waHistorySync.PhoneNumberToLIDMapping{
+			PnJID: proto.String(number), LidJID: proto.String(types.NewJID(strconv.Itoa(200000000000000+i), types.HiddenUserServer).String())})
+		history.Conversations = append(history.Conversations, &waHistorySync.Conversation{ID: proto.String(number),
+			Messages: []*waHistorySync.HistorySyncMsg{historyItem("OLD"+strconv.Itoa(i), types.EmptyJID, text("5 Main St"))}})
+	}
+	if err := store.AnnounceHistory("A", announced(t, "A", history).Message.GetProtocolMessage().GetHistorySyncNotification()); err != nil {
+		t.Fatal(err)
+	}
+	if err := importHistories(client, store, waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	var hidden int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid LIKE '%@lid'").Scan(&hidden); err != nil || hidden != people {
+		t.Errorf("%d of %d chats are under the hidden id (%v)", hidden, people, err)
+	}
+	handleMessage(client, store, liveEvent("E", types.NewJID("200000000000000", types.HiddenUserServer), types.NewJID("200000000000000", types.HiddenUserServer),
+		editOf("OLD0", text("7 Main St"))), waLog.Noop)
+	wantStored(t, store, "OLD0", "200000000000000|7 Main St||edited")
+}
