@@ -1053,11 +1053,11 @@ func inLinkTest(t *testing.T, atOnce bool, prepare func(*MessageStore), test fun
 		}()
 		test(lt)
 	})
-	project, err := filepath.Abs("..")
+	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	folders := strings.NewReplacer(project, "", filepath.Dir(storeDir()), "", "store-other-account-2000", "") // their names can have long numbers
+	folders := strings.NewReplacer(filepath.Dir(filepath.Dir(program)), "", filepath.Dir(storeDir()), "", "store-other-account-2000", "") // their names can have long numbers
 	for _, line := range strings.Split(folders.Replace(said), "\n") {
 		if phoneNumber.MatchString(line) || strings.Contains(line, "Nora") || strings.Contains(line, "Alex") {
 			t.Errorf("somebody is named in the output: %s", line)
