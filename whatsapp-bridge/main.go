@@ -79,14 +79,17 @@ type MessageStore struct {
 
 // begin is for work in the background, which has to call done. It returns false once the
 // store ends: its folder may get the messages of another account then.
-func (store *MessageStore) begin() bool { return store.using.TryRLock() }
+func (store *MessageStore) begin() bool { return store.life.Err() == nil && store.using.TryRLock() }
 
 func (store *MessageStore) done() { store.using.RUnlock() }
 
-// finish cuts short what still works with the store and waits until nothing does.
+// finish cuts short what still works with the store and waits until nothing does. Ten seconds
+// have to be enough: Ctrl+C waits for it, too.
 func (store *MessageStore) finish() {
 	store.end()
-	store.using.Lock() // for good
+	for start := time.Now(); !store.using.TryLock() && time.Since(start) < 10*time.Second; { // for good
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // storeDir holds the messages, the media and the WhatsApp login. whatsapp.py in
@@ -259,9 +262,21 @@ func (store *MessageStore) Owner() (account string, err error) {
 	return account, err
 }
 
-// BelongsTo notes the owner. Whoever has messages here stays the owner.
+// BelongsTo notes the owner. Whoever has messages here stays the owner. Anyone else loses the
+// store to the new account, with the chats and the history that were only announced.
 func (store *MessageStore) BelongsTo(account string) error {
-	_, err := store.write(`INSERT INTO owner (id, account) VALUES (1, ?)
+	owner, err := store.Owner()
+	if err != nil || owner == account {
+		return err
+	}
+	if owner != "" {
+		for _, table := range []string{"pending_history", "pending_deletions", "chats"} {
+			if _, err := store.write("DELETE FROM " + table + " WHERE NOT EXISTS (SELECT 1 FROM messages)"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = store.write(`INSERT INTO owner (id, account) VALUES (1, ?)
 		ON CONFLICT DO UPDATE SET account = excluded.account WHERE NOT EXISTS (SELECT 1 FROM messages)`, account)
 	return err
 }
@@ -708,7 +723,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		resp, err := client.Upload(messageStore.life, mediaData, mediaType)
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -787,7 +802,7 @@ type messageSender interface {
 // failure would invite a resend.
 func deliverMessage(sender messageSender, store *MessageStore, to types.JID, recipient string, msg *waProto.Message,
 	chatName func(types.JID) string, logger waLog.Logger) (bool, string) {
-	resp, err := sender.SendMessage(context.Background(), to, msg)
+	resp, err := sender.SendMessage(store.life, to, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
@@ -1803,6 +1818,13 @@ func readOnly() bool {
 	return switchedOn("WHATSAPP_READ_ONLY", false)
 }
 
+func sendingSwitch() string {
+	if readOnly() {
+		return "Sending is off (WHATSAPP_READ_ONLY)"
+	}
+	return "Sending is on (WHATSAPP_READ_ONLY=1 turns it off)"
+}
+
 func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token string) http.Handler {
 	api, mux := http.NewServeMux(), http.NewServeMux()
 	api.HandleFunc("/api/status", statusHandler(client))
@@ -2126,11 +2148,7 @@ func run() int {
 	onTerminal := isTerminal(os.Stdout)
 	start := sync.OnceFunc(func() {
 		logger.Infof("Starting WhatsApp client...")
-		if readOnly() {
-			fmt.Println("Sending is off (WHATSAPP_READ_ONLY)")
-		} else {
-			fmt.Println("Sending is on (WHATSAPP_READ_ONLY=1 turns it off)")
-		}
+		fmt.Println(sendingSwitch())
 	})
 	fail := func(format string, args ...any) int {
 		start()
@@ -2157,6 +2175,16 @@ func run() int {
 			"If another program uses this port, set WHATSAPP_BRIDGE_PORT to a free one, for the bridge and for the MCP server", port, err)
 	}
 	defer listener.Close()
+
+	// Two bridges with one store would mix the messages of two accounts.
+	lock, err := os.OpenFile(filepath.Join(storeDir(), "bridge.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fail("Cannot use the store folder: %v", err)
+	}
+	defer lock.Close()
+	if lockedElsewhere(lock) {
+		return fail("Another bridge already uses the store folder %s. Stop it, or set WHATSAPP_STORE to a folder of its own for this one, and for its MCP server", storeDir())
+	}
 
 	token, err := apiToken()
 	if err != nil {
@@ -2204,6 +2232,15 @@ func run() int {
 	}
 	start()
 	defer messageStore.Close()
+
+	// Earlier versions did not note it, and after a logout nothing else says it for sure.
+	owner, err := messageStore.Owner()
+	if err == nil && owner == "" {
+		err = messageStore.BelongsTo(deviceStore.ID.User)
+	}
+	if err != nil {
+		return fail("Failed to note whose messages these are: %v", err)
+	}
 
 	// Create client instance
 	client := newClient(deviceStore, logger)
@@ -2367,9 +2404,6 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 			importing.Lock()
 			defer importing.Unlock()
 			waiting.Store(false)
-			if own := login.Load(); own != nil { // for stores of earlier versions
-				saved(messageStore.BelongsTo(own.User), endings)
-			}
 			err := importHistories(client, client, messageStore, logger)
 			nameChats(messageStore.life, messageStore, client, logger) // some names come with a history, after the chats
 			if saved(err, endings) && err != nil {
@@ -2383,6 +2417,7 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 	return func(evt any) bool {
 		if code, reason, wait := fatalExit(evt); code != 0 {
 			if _, loggedOut := evt.(*events.LoggedOut); loggedOut && login.Load() != nil {
+				messageStore.end() // without the login, an import would fail for one message after the other
 				if err := forgetSession(container, *login.Load()); err != nil {
 					logger.Errorf("Failed to delete the old login, so delete whatsapp.db in the store folder yourself: %v", err)
 				}
@@ -2699,7 +2734,9 @@ func importHistory(client *whatsmeow.Client, media mediaServer, messageStore *Me
 	// true has whatsmeow store what else came with the history first. Its pairs of phone
 	// numbers and hidden ids decide which chat a message belongs to.
 	data, err := client.DownloadHistorySync(ctx, &history, true)
-	if err != nil {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	} else if err != nil {
 		logger.Errorf("Failed to read a history sync: %v", err)
 		return nil
 	}

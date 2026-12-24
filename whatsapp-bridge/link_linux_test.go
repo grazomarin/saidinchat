@@ -213,7 +213,7 @@ func TestTheFirstStartInATerminalOpensThePage(t *testing.T) {
 		t.Errorf("Ctrl+C took %v", took)
 	}
 	if said := p.output(); strings.Contains(said, "noise") || strings.Contains(said, key) || strings.Contains(said, "INFO") ||
-		!strings.HasPrefix(said, "\nsaidinchat\n\nYour browser opens to link WhatsApp.") {
+		!strings.HasPrefix(said, "\nsaidinchat\n\nSending is on (WHATSAPP_READ_ONLY=1 turns it off)\n\nYour browser opens to link WhatsApp.") {
 		t.Errorf("said %q", said)
 	}
 	waitUntil(t, "the browser to live on after Ctrl+C", func() bool { _, err := os.Stat(filepath.Join(out, "done")); return err == nil })

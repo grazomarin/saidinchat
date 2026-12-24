@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -11,6 +12,14 @@ import (
 // apart gives a program a group of its own, so that Ctrl+C in the bridge does not end it.
 func apart(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS}
+}
+
+// lockedElsewhere takes the lock on file for as long as it is open, unless another program has it.
+// A file system without locks does not keep the bridge from running.
+func lockedElsewhere(file *os.File) bool {
+	const now = windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY
+	err := windows.LockFileEx(windows.Handle(file.Fd()), now, 0, 1, 0, &windows.Overlapped{})
+	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
 // windowSize returns 0, 0 if it is not known.

@@ -7,6 +7,7 @@ import (
 	cryptorand "crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +175,9 @@ type linkState struct {
 	Agent     string         `json:"agent,omitempty"`
 	Commands  *agentCommands `json:"commands,omitempty"`
 	CanUnlink bool           `json:"can_unlink"`
+	ByNumber  bool           `json:"by_number"`      // linking with a phone number, whatever the step
+	Settled   bool           `json:"settled"`        // no more of the history has come for a minute
+	Over      bool           `json:"over,omitempty"` // the page's server ends, and the bridge goes on
 	Store     string         `json:"store,omitempty"`
 	Problem   *linkProblem   `json:"problem,omitempty"`
 }
@@ -236,7 +241,7 @@ func (b *linkBoard) change(edit func(*linkState)) {
 // step goes to a step and drops what belonged to the one before.
 func (b *linkBoard) step(name string, edit func(*linkState)) {
 	b.change(func(s *linkState) {
-		s.Step, s.QR, s.Code, s.Account, s.Problem = name, nil, "", nil, nil
+		s.Step, s.QR, s.Code, s.Account, s.Problem, s.ByNumber, s.Settled = name, nil, "", nil, nil, false, false
 		if edit != nil {
 			edit(s)
 		}
@@ -483,6 +488,10 @@ func (p *linkPage) file(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *linkPage) exchange(w http.ResponseWriter, r *http.Request) {
+	if fromAnotherUser(r.RemoteAddr, p.address) {
+		http.Error(w, "This page belongs to another user of this computer", http.StatusForbidden)
+		return
+	}
 	p.mu.Lock()
 	key, session := known(p.keys, r.Header.Get("X-Link-Key")), ""
 	if key != "" {
@@ -496,6 +505,50 @@ func (p *linkPage) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	answerJSON(w, http.StatusOK, map[string]string{"session": session})
+}
+
+// fromAnotherUser reports whether another user of this computer made a connection. Every user
+// can see the arguments of the program that opens the browser, and the key is in them. Only
+// Linux says whose a connection is. For root there are no secrets anyway, and the browser of
+// Windows reaches a bridge in WSL as root.
+func fromAnotherUser(client, server string) bool {
+	from, err := netip.ParseAddrPort(client)
+	to, err2 := netip.ParseAddrPort(server)
+	if err != nil || err2 != nil {
+		return false
+	}
+	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		lines, _ := os.ReadFile(table)
+		if user, found := userOfConnection(string(lines), from, to); found {
+			return user != 0 && user != os.Getuid()
+		}
+	}
+	return false
+}
+
+func userOfConnection(table string, from, to netip.AddrPort) (user int, found bool) {
+	number := func(address netip.AddrPort, wide bool) string {
+		bytes := address.Addr().Unmap().AsSlice()
+		if wide {
+			mapped := address.Addr().As16()
+			bytes = mapped[:]
+		}
+		written := ""
+		for ; len(bytes) > 0; bytes = bytes[4:] {
+			written += fmt.Sprintf("%08X", binary.NativeEndian.Uint32(bytes))
+		}
+		return fmt.Sprintf("%s:%04X", written, address.Port())
+	}
+	for _, wide := range []bool{false, true} {
+		client, server := number(from, wide), number(to, wide)
+		for line := range strings.Lines(table) {
+			if part := strings.Fields(line); len(part) > 7 && part[1] == client && part[2] == server {
+				user, err := strconv.Atoi(part[7])
+				return user, err == nil
+			}
+		}
+	}
+	return 0, false
 }
 
 func (p *linkPage) state(w http.ResponseWriter, r *http.Request) {
@@ -609,7 +662,8 @@ func deviceName(goos string) string {
 type agentCommands struct {
 	Claude string `json:"claude"`
 	Codex  string `json:"codex"`
-	Other  string `json:"other"` // the entry for a configuration file
+	Other  string `json:"other"`           // the entry for a configuration file
+	Shell  string `json:"shell,omitempty"` // if not every terminal understands the first two
 }
 
 // agentSettings are names and values of environment variables.
@@ -670,7 +724,12 @@ func commandsFor(goos, server, uv string, settings agentSettings) agentCommands 
 		Args    []string          `json:"args"`
 		Env     map[string]string `json:"env,omitempty"`
 	}{uv, []string{"--directory", server, "run", "main.py"}, values})
+	shell := ""
+	if goos == "windows" {
+		shell = "PowerShell"
+	}
 	return agentCommands{
+		Shell:  shell,
 		Claude: enter + "claude mcp add -s user whatsapp" + run,
 		Codex:  enter + "codex mcp add whatsapp" + run,
 		Other:  `"whatsapp": ` + strings.TrimSpace(entry.String()),
@@ -759,10 +818,11 @@ type attempt struct {
 	cancel context.CancelFunc
 	qr     <-chan whatsmeow.QRChannelItem
 
-	reached   chan error  // how connecting went
-	phoneCode chan any    // the code to type on the phone, or an error
-	paired    chan any    // *events.PairSuccess or *events.PairError
-	refused   chan string // why WhatsApp turned the connection down
+	reached   chan error    // how connecting went
+	phoneCode chan any      // the code to type on the phone, or an error
+	paired    chan any      // *events.PairSuccess or *events.PairError
+	decided   chan struct{} // closed once one of them is noted
+	refused   chan string   // why WhatsApp turned the connection down
 	connected chan struct{}
 	offline   chan struct{}
 	endings   chan ending
@@ -788,7 +848,7 @@ type attempt struct {
 // newLinkAttempt makes a client that listens and has yet to connect. owner is the account
 // that the stored messages belong to, "" for anyone.
 func newLinkAttempt(store *MessageStore, session *sqlstore.Container, logger waLog.Logger, owner string) (*attempt, error) {
-	a := &attempt{reached: make(chan error, 1), phoneCode: make(chan any, 1), paired: make(chan any, 1), refused: make(chan string, 1),
+	a := &attempt{reached: make(chan error, 1), phoneCode: make(chan any, 1), paired: make(chan any, 1), decided: make(chan struct{}), refused: make(chan string, 1),
 		connected: make(chan struct{}, 1), offline: make(chan struct{}, 1), endings: make(chan ending, 4)}
 	logger = attemptLogger{logger, &a.silent}
 	a.client = newClient(session.NewDevice(), logger)
@@ -810,6 +870,7 @@ func (a *attempt) admit(jid types.JID, owner string) bool {
 	}
 	if owner != "" && owner != jid.User {
 		a.stranger = jid.User
+		a.silent.Store(true) // whatsmeow would call it a failure in its own words
 		return false
 	}
 	a.pairing = true
@@ -824,6 +885,7 @@ func (a *attempt) isPairing() bool {
 
 // hear puts what linking has to know before the bridge's own handler, or after it.
 func (a *attempt) hear(handle whatsmeow.EventHandlerWithSuccessStatus) uint32 {
+	decide := sync.OnceFunc(func() { close(a.decided) })
 	return a.client.AddEventHandlerWithSuccessStatus(func(evt any) bool {
 		switch evt := evt.(type) {
 		case *events.QR:
@@ -834,15 +896,16 @@ func (a *attempt) hear(handle whatsmeow.EventHandlerWithSuccessStatus) uint32 {
 			a.mu.Lock()
 			a.pairing = false
 			a.mu.Unlock()
+			decide()
 			tell(a.paired, any(evt))
 		case *events.LoggedOut:
 			a.loggedOut.Store(true)
-			if !a.linked.Load() {
+			if !a.isLinked() {
 				tell(a.refused, evt.Reason.String())
 				return true
 			}
 		case *events.ConnectFailure:
-			if !a.linked.Load() {
+			if !a.isLinked() {
 				tell(a.refused, strings.TrimSpace(evt.Reason.String()+" "+evt.Message))
 				return true
 			}
@@ -851,10 +914,23 @@ func (a *attempt) hear(handle whatsmeow.EventHandlerWithSuccessStatus) uint32 {
 		if evt, ok := evt.(*events.PairSuccess); ok {
 			a.login.Store(&evt.ID)
 			a.linked.Store(true)
+			decide()
 			tell(a.paired, any(evt))
 		}
 		return stored
 	})
+}
+
+// isLinked waits for a phone that is just agreeing. whatsmeow connects with the new login at
+// once, and WhatsApp may end that before the login is noted here.
+func (a *attempt) isLinked() bool {
+	if !a.linked.Load() && a.isPairing() {
+		select {
+		case <-a.decided:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return a.linked.Load()
 }
 
 // end gives the attempt up. It returns false if a phone has just agreed: then it is too
@@ -1062,6 +1138,11 @@ func (l *linker) look() error {
 	}
 	var again *linkAgain
 	if messages > 0 {
+		if owner == "" {
+			if owner, err = author(l.store, l.session); err != nil {
+				return err
+			}
+		}
 		l.before.owner = owner
 		again = &linkAgain{Messages: messages, Ending: lastDigits(owner)}
 	}
@@ -1069,6 +1150,38 @@ func (l *linker) look() error {
 		s.ReadOnly, s.Store, s.Again, s.Commands = readOnly(), folder, again, commandsHere()
 	})
 	return nil
+}
+
+// author finds the owner of a store that an earlier version has logged out, by who wrote the
+// messages that the account itself sent. It returns "" if that is not clear.
+func author(store *MessageStore, session *sqlstore.Container) (number string, err error) {
+	rows, err := store.db.Query("SELECT DISTINCT sender FROM messages WHERE is_from_me = 1")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sender string
+		if err := rows.Scan(&sender); err != nil {
+			return "", err
+		}
+		// Most are hidden ids, which whatsmeow keeps together with the number.
+		phone, err := session.LIDMap.GetPNForLID(context.Background(), types.NewJID(sender, types.HiddenUserServer))
+		if err != nil {
+			return "", err
+		}
+		if phone.IsEmpty() {
+			phone = types.NewJID(sender, types.DefaultUserServer)
+			if hidden, err := session.LIDMap.GetLIDForPN(context.Background(), phone); err != nil || hidden.IsEmpty() {
+				return "", err
+			}
+		}
+		if number != "" && number != phone.User {
+			return "", nil
+		}
+		number = phone.User
+	}
+	return number, rows.Err()
 }
 
 func lastDigits(number string) string { return number[max(0, len(number)-4):] }
@@ -1103,7 +1216,10 @@ func (l *linker) openStore() error {
 			return fmt.Errorf("The messages of the other account could not be moved out of the store folder, so nothing new was linked: %w", err)
 		}
 		l.wrong = false
-		terminal.print("What came with that account is now in %s\n", folder)
+		if l.closePage != nil { // without a page the terminal shows the note
+			terminal.print("What came with the other account is now in %s\n", folder)
+		}
+		l.note = strings.TrimSpace("What came with the other account is now in " + folder + ". " + l.note)
 	}
 	if l.store != nil && l.session != nil {
 		return nil
@@ -1122,18 +1238,31 @@ func (l *linker) openStore() error {
 	return l.look()
 }
 
-// putAside moves the databases and the folders of chats into a new folder beside the store.
+// putAside moves the databases and the folders of chats into a new folder beside the store, or
+// in it if there is no place beside it, such as with a disk of its own.
 // The token stays, because the API goes on, and so does everything that was there before.
 func putAside(before map[string]bool) (string, error) {
 	store, err := filepath.Abs(storeDir())
+	if err == nil {
+		store, err = filepath.EvalSymlinks(store)
+	}
 	if err != nil {
 		return "", err
 	}
+	folder, err := moveOut(store, filepath.Dir(store), before)
+	if err != nil && folder == "" {
+		folder, err = moveOut(store, store, before)
+	}
+	return folder, err
+}
+
+// moveOut returns no folder if nothing was moved.
+func moveOut(store, parent string, before map[string]bool) (string, error) {
 	entries, err := os.ReadDir(store)
 	if err != nil {
 		return "", err
 	}
-	name := filepath.Join(filepath.Dir(store), "store-other-account-"+time.Now().Format("20060102-150405"))
+	name := filepath.Join(parent, "store-other-account-"+time.Now().Format("20060102-150405"))
 	folder := name
 	for i := 2; ; i++ {
 		if err = os.Mkdir(folder, 0o700); !errors.Is(err, os.ErrExist) {
@@ -1154,9 +1283,11 @@ func putAside(before map[string]bool) (string, error) {
 			chats = append(chats, name)
 		}
 	}
-	for _, name := range append(databases, chats...) {
-		if err := os.Rename(filepath.Join(store, name), filepath.Join(folder, name)); err != nil {
+	for i, name := range append(databases, chats...) {
+		if err := os.Rename(filepath.Join(store, name), filepath.Join(folder, name)); err != nil && i == 0 {
 			return "", err
+		} else if err != nil {
+			return folder, err
 		}
 	}
 	return folder, nil
@@ -1198,6 +1329,7 @@ type try struct {
 	*linker
 	a       *attempt // nil while none runs
 	number  string   // "" for a QR code
+	phone   bool     // somebody types a code, although WhatsApp may have refused the number
 	renewed bool     // codes were renewed without being asked for
 	again   <-chan time.Time
 	warned  string
@@ -1231,11 +1363,17 @@ func (l *linker) link(atOnce bool) (*attempt, int) {
 		case evt := <-a.paired:
 			switch evt := evt.(type) {
 			case *events.PairSuccess:
+				if err := forgetOthers(l.session, evt.ID); err != nil {
+					l.logger.Warnf("Failed to delete old logins: %v", err)
+				}
 				l.account = linkAccount{Name: printable(readable(evt.BusinessName)), Ending: lastDigits(evt.ID.User)}
 				l.note = ""
 				l.show(stepLinking, func(s *linkState) { s.Account = &linkAccount{Name: l.account.Name, Ending: l.account.Ending} })
 				return a, 0
 			case *events.PairError:
+				if err := forgetSession(l.session, evt.ID); err != nil { // it may be stored in part
+					l.logger.Warnf("Failed to delete the login that did not work: %v", err)
+				}
 				t.notPaired(evt.Error)
 			}
 		case end := <-a.endings:
@@ -1270,6 +1408,27 @@ func (l *linker) show(step string, edit func(*linkState)) {
 			edit(s)
 		}
 	})
+}
+
+// show keeps the page where the number is typed, whatever happens to it.
+func (t *try) show(step string, edit func(*linkState)) {
+	t.linker.show(step, func(s *linkState) {
+		s.ByNumber = t.phone
+		if edit != nil {
+			edit(s)
+		}
+	})
+}
+
+// forgetOthers leaves only the login that has just been made. The start takes the first one.
+func forgetOthers(container *sqlstore.Container, login types.JID) error {
+	devices, err := container.GetAllDevices(context.Background())
+	for _, device := range devices {
+		if device.ID.String() != login.String() {
+			err = errors.Join(err, device.Delete(context.Background()))
+		}
+	}
+	return err
 }
 
 // give ends the running attempt, if there is one. It returns false if a phone has agreed at
@@ -1318,12 +1477,14 @@ func (t *try) problem(text string, again bool) {
 	}
 }
 
+const noConnection = "There is no connection to WhatsApp. Check your internet connection."
+
 func (t *try) unreachable(err error) {
 	if t.warned != err.Error() { // not every ten seconds
 		t.warned = err.Error()
 		t.logger.Warnf("No connection to WhatsApp: %v", err)
 	}
-	t.problem("There is no connection to WhatsApp. Check your internet connection.", true)
+	t.problem(noConnection, true)
 }
 
 func (t *try) hear(item whatsmeow.QRChannelItem, open bool) {
@@ -1426,34 +1587,36 @@ func (t *try) notPaired(err error) {
 		return
 	}
 	t.give()
-	t.number = ""
+	t.number, t.phone = "", false
 	t.show(stepOther, func(s *linkState) { s.Account = &linkAccount{Ending: lastDigits(stranger)} })
 }
 
 func (t *try) obey(order linkOrder) error {
-	state, number := t.board.now(), t.number
+	state, number, phone := t.board.now(), t.number, t.phone
 	switch order.do {
 	case "retry":
 		if state.Step != stepExpired && state.Step != stepProblem && state.Step != stepOther {
 			return errNotNow
 		}
+		phone = number != ""
 	case "scan":
 		if t.a != nil && t.number == "" && state.Step != stepProblem {
 			return nil // it does
 		}
-		number = ""
+		number, phone = "", false
 	case "phone":
 		var err error
 		if number, err = cleanNumber(order.number); err != nil {
 			return err
 		}
+		phone = true
 	default:
 		return errNotNow
 	}
 	if !t.give() {
 		return errNotNow
 	}
-	t.number, t.renewed = number, false
+	t.number, t.phone, t.renewed = number, phone, false
 	t.begin(false)
 	return nil
 }
@@ -1480,6 +1643,11 @@ func (l *linker) follow(a *attempt, connected chan<- struct{}, endings chan<- en
 	var ends atomic.Bool
 	nudge := time.AfterFunc(retryPause, func() {
 		if a.linked.Load() && !a.client.IsConnected() && !ends.Load() { // not during a ban
+			l.board.change(func(s *linkState) {
+				if s.Step == stepLinking {
+					s.Problem = &linkProblem{Text: noConnection}
+				}
+			})
 			a.client.InitialAutoReconnect = true
 			l.connect(a.ctx, a.client)
 		}
@@ -1573,12 +1741,14 @@ func (v *linkView) update() {
 	if parts := v.store.histories.Load(); parts != v.parts {
 		v.parts, v.news = parts, time.Now()
 	}
-	late := time.Since(v.since) >= showLimit
-	if v.closePage != nil && (late || v.parts > 0 && v.board.unasked() >= showPause) {
+	settled, late := v.parts > 0 && time.Since(v.news) >= showPause, time.Since(v.since) >= showLimit
+	v.board.change(func(s *linkState) { s.Settled = settled })
+	if v.closePage != nil && (late || v.board.unasked() >= showPause) {
+		v.board.change(func(s *linkState) { s.Over = true })
 		go v.closePage()
 		v.closePage = nil
 	}
-	if !v.quiet && v.closePage == nil && (late || v.parts > 0 && time.Since(v.news) >= showPause) {
+	if !v.quiet && v.closePage == nil && (late || settled) {
 		v.quiet = true
 		close(v.shown)
 		terminal.finish()
@@ -1688,16 +1858,18 @@ type linkFront struct {
 	last   linkState
 }
 
-// run goes on until over is closed. opened says whether the browser could open the page.
-func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
-	f.alone = f.lines == nil
+// greet comes before anything that the linker has to say.
+func (f *linkFront) greet() {
 	terminal.print("\nsaidinchat\n\n")
-	if readOnly() {
-		terminal.print("Sending is off (WHATSAPP_READ_ONLY)\n\n")
-	}
+	terminal.print("%s\n\n", sendingSwitch())
 	if f.browser {
 		terminal.print("Your browser opens to link WhatsApp. If it doesn't, press Enter and link here instead.\nLeave this terminal open.\n")
-	} else {
+	}
+}
+
+// run goes on until over is closed. opened says whether the browser could open the page.
+func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
+	if f.alone = f.lines == nil; !f.browser {
 		f.introduce()
 	}
 	for {
@@ -1759,7 +1931,18 @@ func (f *linkFront) typed(line string) {
 		f.height++ // Enter moved the cursor
 	}
 	state := f.board.now()
-	if state.Step == stepLinking || state.Step == stepLinked || state.Step == stepProblem && !state.Problem.Retry {
+	switch line = strings.TrimSpace(line); {
+	case state.Step == stepLinked && state.CanUnlink && strings.EqualFold(line, "unlink"):
+		f.browser, f.wantQR = false, true
+		if f.order(linkOrder{do: "unlink"}) == nil {
+			terminal.print("Unlinking...\n")
+		}
+		return
+	case state.Step == stepLinked && line == "" && f.browser:
+		f.browser = false
+		f.connect(state.Commands)
+		return
+	case state.Step == stepLinking || state.Step == stepLinked || state.Step == stepProblem && !state.Problem.Retry:
 		return
 	}
 	if f.browser {
@@ -1769,7 +1952,7 @@ func (f *linkFront) typed(line string) {
 		return
 	}
 	var help advice
-	switch line = strings.TrimSpace(line); {
+	switch {
 	case line != "":
 		if err := f.order(linkOrder{do: "phone", number: line}); errors.As(err, &help) {
 			terminal.print("%s\n\n", help)
@@ -1780,7 +1963,7 @@ func (f *linkFront) typed(line string) {
 	case state.Step == stepExpired || state.Step == stepProblem || state.Step == stepOther:
 		f.wantQR = true
 		f.order(linkOrder{do: "retry"})
-	case state.Step != stepPhone:
+	case state.Step != stepPhone || state.Code != "": // not while the code is on its way: Enter may have been pressed twice
 		f.wantQR = true
 		f.order(linkOrder{do: "scan"})
 	}
@@ -1813,7 +1996,7 @@ func (f *linkFront) show(state linkState) {
 	}
 	if state.Step == stepPhone && state.Code != "" && state.Code != last.Code {
 		terminal.print("\nOn your phone, open WhatsApp > Linked devices > Link a device > Link with phone number instead.\n"+
-			"Type this code there. No text message comes with it.\n\n    %s\n\n", state.Code)
+			"Type this code there. No text message comes with it.\n\n    %s\n\nPress Enter for a QR code instead.\n", state.Code)
 	}
 	if state.Step == last.Step && reflect.DeepEqual(state.Problem, last.Problem) {
 		return
@@ -1826,8 +2009,9 @@ func (f *linkFront) show(state linkState) {
 			f.stopped(state.Problem.Text, "Press Enter to try again.")
 		}
 	case stepOther:
-		f.stopped(fmt.Sprintf("The stored messages belong to the number ending in %s, and this was the one ending in %s. Nothing was linked.",
-			state.Again.Ending, state.Account.Ending), "Press Enter to try again.")
+		f.stopped(fmt.Sprintf("The stored messages belong to the number ending in %s, and this was the one ending in %s. Nothing was linked.\n"+
+			"To use that number instead, stop the bridge, rename the folder %s and start again.",
+			state.Again.Ending, state.Account.Ending, state.Store), "Press Enter to try again.")
 	case stepLinking:
 		terminal.print("Your phone has agreed. Waiting for WhatsApp to connect...\n")
 	default:
@@ -1848,10 +2032,16 @@ func (f *linkFront) stopped(what, next string) {
 func (f *linkFront) showLinked(state, last linkState) {
 	if last.Step != stepLinked {
 		f.erase()
-		terminal.print("\nLinked, number ending in %s.\n\n", state.Account.Ending)
-		if commands := state.Commands; commands != nil && !f.browser {
-			terminal.print("To connect your agent, run this in a second terminal:\n\n%s\n\nFor Codex, the last line is:\n\n%s\n\n",
-				commands.Claude, commands.Codex[strings.LastIndex(commands.Codex, "\n")+1:])
+		terminal.print("\nLinked, number ending in %s.\n", state.Account.Ending)
+		if state.CanUnlink && !f.alone {
+			terminal.print("If that is the wrong account, type unlink and press Enter.\n")
+		}
+		if f.browser && state.Commands != nil && !f.alone {
+			terminal.print("The page has the command for your agent. Press Enter to see it here.\n")
+		}
+		terminal.print("\n")
+		if !f.browser {
+			f.connect(state.Commands)
 		}
 	}
 	if state.Agent != last.Agent && !f.browser {
@@ -1860,6 +2050,19 @@ func (f *linkFront) showLinked(state, last linkState) {
 	if state.Messages != nil && *state.Messages > 0 {
 		terminal.progress(counted(*state.ChatCount, "chat") + ", " + counted(*state.Messages, "message") + " so far")
 	}
+}
+
+// connect says how to connect an agent.
+func (f *linkFront) connect(commands *agentCommands) {
+	if commands == nil {
+		return
+	}
+	shell := "a second terminal"
+	if commands.Shell != "" {
+		shell = commands.Shell
+	}
+	terminal.print("To connect your agent, run this in %s:\n\n%s\n\nFor Codex, the last line is:\n\n%s\n\n",
+		shell, commands.Claude, commands.Codex[strings.LastIndex(commands.Codex, "\n")+1:])
 }
 
 // quietZone is the light frame that a phone needs around a code, in modules.
@@ -1977,6 +2180,7 @@ func linkInteractively(l *linker) int {
 		}
 	}
 	atOnce := front.browser
+	front.greet()
 	var showing sync.WaitGroup
 	showing.Go(func() { front.run(opened, l.over) })
 	code := l.run(atOnce)

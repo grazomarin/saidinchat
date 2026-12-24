@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -29,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -104,24 +107,107 @@ func TestALogoutForgetsOnlyItsOwnLogin(t *testing.T) {
 	if left := logins(t, session); len(left) != 0 {
 		t.Errorf("logins left: %v, want none", left)
 	}
+
+	// The history that is just being stored waits for the next link.
+	if store.life.Err() == nil {
+		t.Error("an import goes on without a login")
+	}
+	if store.begin() {
+		t.Error("something new may use the store")
+	}
 }
 
 // Installations from before get their owner with the next start.
 func TestTheStoreRemembersWhoseMessagesItHolds(t *testing.T) {
 	store := newTestStore(t)
 	wantOwner(t, store, "")
-	client := newTestClient(t)
-	handle := eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), make(chan ending, 1))
-	handle(&events.Connected{})
-	waitUntil(t, "the owner", func() bool { owner, _ := store.Owner(); return owner != "" })
-	wantOwner(t, store, client.Store.ID.User)
+	handle := eventHandler(newTestClient(t), store, nil, waLog.Noop, make(chan struct{}, 1), make(chan ending, 1))
+	handle(&events.PairSuccess{ID: myPhone})
+	wantOwner(t, store, myPhone.User)
 
-	// Nothing is stored yet, so another account may still take the store over.
+	// Nothing is stored yet, so another account may still take the store over. What was only
+	// announced to the one before is not for the new one.
+	if err := store.AnnounceHistory("H", &waE2E.HistorySyncNotification{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreChat(sentChat.String(), "Nora (bike shop)", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	handle(&events.PairSuccess{ID: myPhone})
+	if pendingHistories(t, store) != 1 {
+		t.Error("the same account lost its history")
+	}
 	handle(&events.PairSuccess{ID: otherPhone})
 	wantOwner(t, store, otherPhone.User)
+	if _, chats, _, err := store.overview(map[string]int{}); err != nil || chats != 0 || pendingHistories(t, store) != 0 {
+		t.Errorf("%d chats and %d parts of the history belong to another account (%v)", chats, pendingHistories(t, store), err)
+	}
 	handle(liveEvent("M", sentChat, sentChat, text("x")))
 	handle(&events.PairSuccess{ID: myPhone})
 	wantOwner(t, store, otherPhone.User)
+	wantStored(t, store, "M", sentChat.User+"|x||")
+}
+
+// Earlier versions did not note the owner. The start does it, before WhatsApp can end the login.
+func TestTheStartNotesWhoseMessagesTheseAre(t *testing.T) {
+	dir := linkedStore(t)
+	cmd := bridgeProgram(t, "WHATSAPP_STORE="+dir)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	session := newTestSession(t)
+	want := strings.FieldsFunc(logins(t, session)[0], func(r rune) bool { return r == ':' || r == '@' })[0]
+	waitUntil(t, "the owner", func() bool {
+		db, err := sql.Open("sqlite", storeDSN("messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var owner string
+		db.QueryRow("SELECT account FROM owner").Scan(&owner)
+		return owner == want
+	})
+
+	// A second one on another port would mix two accounts.
+	if code, said := startBridge(t, "WHATSAPP_STORE="+dir); code != 1 || !strings.Contains(said, "Another bridge already uses the store folder") {
+		t.Errorf("exit code %d: %s", code, said)
+	}
+}
+
+// The messages that the account itself has sent say whose a store is that has no login any more.
+func TestTheOwnerOfAnOldStoreIsFound(t *testing.T) {
+	hidden := types.NewJID("1"+myPhone.User, types.HiddenUserServer)
+	for _, c := range []struct {
+		name    string
+		senders []string // of the messages sent by the account itself
+		want    string
+	}{
+		{"hidden id", []string{hidden.User}, myPhone.User},
+		{"both ids", []string{hidden.User, myPhone.User}, myPhone.User},
+		{"somebody unknown", []string{"100000000000077"}, ""},
+		{"two people", []string{hidden.User, sentToPN.User}, ""},
+		{"nothing sent", nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store, session := newTestStore(t), newTestSession(t)
+			ctx := context.Background()
+			for lid, phone := range map[types.JID]types.JID{hidden: myPhone.ToNonAD(), sentChat: sentToPN} {
+				if err := session.LIDMap.PutLIDMapping(ctx, lid, phone); err != nil {
+					t.Fatal(err)
+				}
+			}
+			storeOldMessages(t, "")(store)
+			for i, sender := range c.senders {
+				if err := store.StoreMessage(fmt.Sprint(i), sentChat.String(), sender, "x", sentAt, true, "", "", "", "", nil, nil, nil, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := author(store, session); err != nil || got != c.want {
+				t.Errorf("%q, %v, want %q", got, err, c.want)
+			}
+		})
+	}
 }
 
 func TestAStoreThatEndsWaitsForWhatStillUsesIt(t *testing.T) {
@@ -424,6 +510,45 @@ func TestOnlyThePageReachesItsServer(t *testing.T) {
 	}
 }
 
+// Every user of the computer can see the key in the arguments of the program that opens the browser.
+func TestThePageIsForItsOwnUserOnly(t *testing.T) {
+	const table = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F9A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 54321 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:C35A 0100007F:1F9A 01 00000000:00000000 02:000A7A5C 00000000  1001        0 54322 2 0000000000000000 20 4 30 10 -1
+   2: 0100007F:1F9A 0100007F:C35A 01 00000000:00000000 00:00000000 00000000  1000        0 54323 1 0000000000000000 20 4 30 10 -1
+`
+	const wide = `   3: 0000000000000000FFFF00000100007F:C35B 0000000000000000FFFF00000100007F:1F9A 01 00000000:00000000 00:00000000 00000000  1002        0 1 1 0 20 4 30 10 -1
+`
+	server := netip.MustParseAddrPort("127.0.0.1:8090")
+	for port, want := range map[uint16]int{0xC35A: 1001, 0xC35B: 1002, 0xC35C: -1} {
+		user, found := userOfConnection(table+wide, netip.AddrPortFrom(server.Addr(), port), server)
+		if found != (want >= 0) || found && user != want {
+			t.Errorf("port %d: user %d, %v, want %d", port, user, found, want)
+		}
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if fromAnotherUser(client.LocalAddr().String(), listener.Addr().String()) {
+		t.Error("my own browser is kept out")
+	}
+	if runtime.GOOS == "linux" {
+		lines, _ := os.ReadFile("/proc/net/tcp")
+		from, to := netip.MustParseAddrPort(client.LocalAddr().String()), netip.MustParseAddrPort(listener.Addr().String())
+		if user, found := userOfConnection(string(lines), from, to); !found || user != os.Getuid() {
+			t.Errorf("user %d, %v, want %d", user, found, os.Getuid())
+		}
+	}
+}
+
 func TestAKeyOpensOnePage(t *testing.T) {
 	page := newTestPage(nil)
 	key := strings.TrimPrefix(page.newAddress(), "http://127.0.0.1:4567/#")
@@ -552,7 +677,7 @@ func TestTheStateSaysOnlyWhatIsKnown(t *testing.T) {
 	board := newLinkBoard()
 	board.step(stepScan, func(s *linkState) { s.QR = []string{"1"} })
 	got, err := json.Marshal(board.now())
-	if want := `{"v":` + strconv.Itoa(board.now().Version) + `,"step":"scan","qr":["1"],"read_only":false,"can_unlink":false}`; err != nil || string(got) != want {
+	if want := `{"v":` + strconv.Itoa(board.now().Version) + `,"step":"scan","qr":["1"],"read_only":false,"can_unlink":false,"by_number":false,"settled":false}`; err != nil || string(got) != want {
 		t.Errorf("%s\nwant %s", got, want)
 	}
 	version := board.now().Version
@@ -1565,9 +1690,15 @@ func TestEndingsAfterLinking(t *testing.T) {
 		lt.want(stepLinking)
 		leave := lt.lookAtIt()
 		defer leave()
+		if state := lt.want(stepLinking); state.Problem != nil {
+			lt.Errorf("%+v", state.Problem)
+		}
 		time.Sleep(11 * time.Second)
 		if lt.attempts() != 2 || lt.client(0) != lt.client(1) {
 			lt.Error("the login is saved, but nothing connects with it")
+		}
+		if state := lt.want(stepLinking); state.Problem == nil || !strings.Contains(state.Problem.Text, "internet connection") {
+			lt.Errorf("nothing says why it takes so long: %+v", state.Problem)
 		}
 		if code := <-lt.ended; code != 1 {
 			lt.Errorf("exit code %d", code)
@@ -1669,6 +1800,9 @@ func TestUnlinkingTheWrongAccount(t *testing.T) {
 				if lt.attempts() != 2 || state.CanUnlink || state.Messages != nil || state.Account != nil || state.Chats != nil || state.Again != nil {
 					lt.Errorf("%d attempts, %+v", lt.attempts(), state)
 				}
+				if state.Problem == nil || !strings.Contains(state.Problem.Text, taken+"-2. ") && !strings.HasSuffix(state.Problem.Text, taken+"-2.") {
+					lt.Errorf("where did the messages go? %+v", state.Problem)
+				}
 				if noted := state.Problem != nil && strings.Contains(state.Problem.Text, "Linked devices"); noted == reached {
 					lt.Errorf("%+v", state.Problem)
 				}
@@ -1739,10 +1873,29 @@ func TestUnlinkingWaitsForAPlaceForTheMessages(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Getuid() == 0 {
 		t.Skip("needs a folder that cannot be written to")
 	}
+	// Beside the store there may be no place, such as with a disk of its own.
 	inLinkTest(t, true, nil, func(lt *linkTest) {
 		lt.want(stepScan)
 		sendEvent(lt.link(otherPhone), liveEvent("THEIRS", sentChat, sentChat, text("not mine")))
 		if err := os.Chmod(".", 0o500); err != nil {
+			lt.Fatal(err)
+		}
+		if err := lt.order("unlink"); err != nil {
+			lt.Fatal(err)
+		}
+		state := lt.want(stepScan)
+		folders, _ := filepath.Glob("store/store-other-account-*/messages.db")
+		if len(folders) != 1 || state.Problem == nil || !strings.Contains(state.Problem.Text, filepath.Dir(folders[0])) {
+			lt.Errorf("the messages are in %v: %+v", folders, state.Problem)
+		}
+		if err := os.Chmod(".", 0o700); err != nil {
+			lt.Fatal(err)
+		}
+	})
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		sendEvent(lt.link(otherPhone), liveEvent("THEIRS", sentChat, sentChat, text("not mine")))
+		if err := os.Chmod("store", 0o500); err != nil {
 			lt.Fatal(err)
 		}
 		err := lt.order("unlink")
@@ -1755,7 +1908,7 @@ func TestUnlinkingWaitsForAPlaceForTheMessages(t *testing.T) {
 		}
 		lt.order("retry")
 		lt.want(stepProblem)
-		if err := os.Chmod(".", 0o700); err != nil {
+		if err := os.Chmod("store", 0o700); err != nil {
 			lt.Fatal(err)
 		}
 		if err := lt.order("retry"); err != nil {
@@ -1782,7 +1935,7 @@ func TestLinkingByNumber(t *testing.T) {
 			lt.Fatal(err)
 		}
 		state := lt.want(stepPhone)
-		if state.Code != "CODE-0001" || state.QR != nil || lt.attempts() != 2 || lt.numbers[0] != "15550102890" {
+		if state.Code != "CODE-0001" || !state.ByNumber || state.QR != nil || lt.attempts() != 2 || lt.numbers[0] != "15550102890" {
 			lt.Errorf("%+v, %d attempts for %v", state, lt.attempts(), lt.numbers)
 		}
 		time.Sleep(159 * time.Second) // it has all of its time
@@ -1790,7 +1943,9 @@ func TestLinkingByNumber(t *testing.T) {
 			lt.Errorf("%+v, asked %d times", state, len(lt.numbers))
 		}
 		time.Sleep(2 * time.Second)
-		lt.want(stepExpired)
+		if !lt.want(stepExpired).ByNumber {
+			lt.Error("the page goes away from the number")
+		}
 		if err := lt.order("retry"); err != nil {
 			lt.Fatal(err)
 		}
@@ -1800,7 +1955,7 @@ func TestLinkingByNumber(t *testing.T) {
 		if err := lt.order("scan"); err != nil {
 			lt.Fatal(err)
 		}
-		if state := lt.want(stepScan); state.Code != "" || state.QR == nil {
+		if state := lt.want(stepScan); state.Code != "" || state.QR == nil || state.ByNumber {
 			lt.Errorf("%+v", state)
 		}
 		if err := lt.order("scan"); err != nil || lt.attempts() != 4 {
@@ -1821,14 +1976,16 @@ func TestLinkingByNumber(t *testing.T) {
 			if err := lt.order("phone", "15550102890"); err != nil {
 				lt.Fatal(err)
 			}
-			if state := lt.want(stepProblem); !strings.Contains(state.Problem.Text, c.says) || !state.Problem.Retry {
-				lt.Errorf("%v: %+v", c.err, state.Problem)
+			if state := lt.want(stepProblem); !strings.Contains(state.Problem.Text, c.says) || !state.Problem.Retry || !state.ByNumber {
+				lt.Errorf("%v: %+v", c.err, state)
 			}
 			lt.set(func() { lt.phoneErr = nil })
 			if err := lt.order("retry"); err != nil {
 				lt.Fatal(err)
 			}
-			lt.want(c.again)
+			if state := lt.want(c.again); state.ByNumber != (c.again == stepPhone) {
+				lt.Errorf("%v: %+v", c.err, state)
+			}
 		}
 		lt.link(myPhone)
 	})
@@ -1880,13 +2037,15 @@ func TestWhenThePageEnds(t *testing.T) {
 		lt.want(stepScan)
 		leave := lt.lookAtIt()
 		client := lt.link(myPhone)
-		leave()
-		time.Sleep(10 * time.Minute)
-		if !lt.pageEnd().IsZero() {
-			lt.Fatal("the page ended before the first chats came")
-		}
-		leave = lt.lookAtIt()
 		arrive(lt, client)
+		time.Sleep(59 * time.Second)
+		if lt.want(stepLinked).Settled {
+			lt.Error("more of the history may come")
+		}
+		time.Sleep(3 * time.Second)
+		if !lt.want(stepLinked).Settled {
+			lt.Error("the page still waits for more")
+		}
 		time.Sleep(10 * time.Minute)
 		if !lt.pageEnd().IsZero() {
 			lt.Fatal("the page ended although somebody looks at it")
@@ -1898,8 +2057,11 @@ func TestWhenThePageEnds(t *testing.T) {
 			lt.Error("the page ended too early")
 		}
 		time.Sleep(3 * time.Second)
-		if took := lt.pageEnd().Sub(left); took < 60*time.Second || took > 62*time.Second {
+		if took := lt.pageEnd().Sub(left); took < 59*time.Second || took > 62*time.Second {
 			lt.Errorf("the page ended %v after the last question", took)
+		}
+		if !lt.want(stepLinked).Over {
+			lt.Error("the page would say that the bridge has stopped")
 		}
 		if !strings.Contains(lt.output(), "keeps running") {
 			lt.Errorf("said %q", lt.output())
@@ -1908,6 +2070,16 @@ func TestWhenThePageEnds(t *testing.T) {
 		wantStored(lt.T, lt.store, "AFTER", sentChat.User+"|x||")
 		if !strings.Contains(lt.output(), "AFTER") {
 			lt.Error("the usual lines do not come back")
+		}
+	})
+	inLinkTest(t, true, nil, func(lt *linkTest) { // without any history
+		lt.want(stepScan)
+		leave := lt.lookAtIt()
+		lt.link(myPhone)
+		leave()
+		time.Sleep(62 * time.Second)
+		if lt.pageEnd().IsZero() {
+			lt.Error("the page goes on although nobody looks at it")
 		}
 	})
 	inLinkTest(t, true, nil, func(lt *linkTest) {
@@ -2006,6 +2178,7 @@ func (lt *linkTest) front(browser bool, columns, rows int) (typeLine func(string
 	if columns < 0 {
 		front.lines = nil
 	}
+	front.greet()
 	go func() { front.run(opened, lt.over); close(done) }()
 	synctest.Wait()
 	return func(line string) { lines <- line + "\n"; synctest.Wait() }, opened, func() { <-done }
@@ -2035,7 +2208,7 @@ func TestLinkingInTheTerminal(t *testing.T) {
 		lt.closePage = nil
 		mark := 0
 		typeLine, _, over := lt.front(false, 80, 50)
-		wantSaid(lt.T, lt.since(&mark), "\nsaidinchat\n\nsaidinchat is unofficial, and WhatsApp can ban accounts", "can't afford to lose",
+		wantSaid(lt.T, lt.since(&mark), "\nsaidinchat\n\nSending is on (WHATSAPP_READ_ONLY=1 turns it off)\n\nsaidinchat is unofficial, and WhatsApp can ban accounts", "can't afford to lose",
 			"Your stored messages stay (1 message). Link the number ending in 2890 again.", "just Enter for a QR code: ")
 		time.Sleep(10 * time.Minute)
 		if lt.attempts() != 0 {
@@ -2046,7 +2219,7 @@ func TestLinkingInTheTerminal(t *testing.T) {
 			lt.Errorf("said %q", said)
 		}
 		typeLine("+1 555 010 2890")
-		wantSaid(lt.T, lt.since(&mark), "Link with phone number instead", "No text message", "    CODE-0001\n")
+		wantSaid(lt.T, lt.since(&mark), "Link with phone number instead", "No text message", "    CODE-0001\n", "Press Enter for a QR code instead.\n")
 		time.Sleep(161 * time.Second)
 		wantSaid(lt.T, lt.since(&mark), "The code has run out. Press Enter for a new code.\n")
 		typeLine("")
@@ -2058,7 +2231,7 @@ func TestLinkingInTheTerminal(t *testing.T) {
 		typeLine("")
 		lt.want(stepPhone)
 		lt.agree(lt.client(-1), otherPhone)
-		wantSaid(lt.T, lt.since(&mark), "belong to the number ending in 2890, and this was the one ending in 1111")
+		wantSaid(lt.T, lt.since(&mark), "belong to the number ending in 2890, and this was the one ending in 1111", "rename the folder "+lt.want(stepOther).Store)
 
 		typeLine("") // now a QR code
 		lt.want(stepScan)
@@ -2098,6 +2271,115 @@ func TestLinkingInTheTerminal(t *testing.T) {
 	}
 }
 
+// Without a page, too, there is a way back from a link with the wrong account.
+func TestUnlinkingInTheTerminal(t *testing.T) {
+	inLinkTest(t, false, nil, func(lt *linkTest) {
+		lt.closePage = nil
+		mark := 0
+		typeLine, _, over := lt.front(false, 80, 50)
+		typeLine("15550101111")
+		lt.want(stepPhone)
+		typeLine("") // the QR code instead
+		lt.want(stepScan)
+		wantSaid(lt.T, lt.since(&mark), "Scan this in WhatsApp")
+		lt.link(otherPhone)
+		wantSaid(lt.T, lt.since(&mark), "\nLinked, number ending in 1111.\nIf that is the wrong account, type unlink and press Enter.\n")
+		typeLine("something else")
+		lt.want(stepLinked)
+		typeLine("Unlink")
+		lt.want(stepScan)
+		wantSaid(lt.T, lt.since(&mark), "Unlinking...", "What came with the other account is now in ", "Scan this in WhatsApp")
+		lt.link(myPhone)
+		wantOwner(lt.T, lt.store, myPhone.User)
+		lt.stop <- os.Interrupt
+		over()
+	})
+}
+
+// whatsmeow connects with the new login while the end of the pairing is still being noted.
+func TestALogoutWhileAPhoneAgrees(t *testing.T) {
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		client := lt.client(0)
+		if !client.PrePairCallback(myPhone, "android", "") {
+			lt.Fatal("refused")
+		}
+		lt.save(client, myPhone)
+		go client.DangerousInternals().DispatchEvent(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true})
+		synctest.Wait()
+		client.DangerousInternals().DispatchEvent(&events.PairSuccess{ID: myPhone})
+		if code := <-lt.ended; code != exitNeedsLink {
+			lt.Errorf("exit code %d, want %d", code, exitNeedsLink)
+		}
+		if state := lt.want(stepProblem); state.Problem.Retry || !strings.Contains(state.Problem.Text, "logged") {
+			lt.Errorf("%+v", state.Problem)
+		}
+		lt.ended <- exitNeedsLink
+	})
+}
+
+// A login can be stored although the pairing fails right after it, for example on a full disk.
+func TestALoginThatDidNotWorkIsForgotten(t *testing.T) {
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		client := lt.client(0)
+		client.PrePairCallback(myPhone, "android", "")
+		lt.save(client, myPhone)
+		sendEvent(client, &events.PairError{ID: myPhone, Error: errors.New("disk full")})
+		lt.want(stepProblem)
+		if left := logins(lt.T, lt.session); len(left) != 0 {
+			lt.Errorf("logins: %v", left)
+		}
+		saveLogin(lt.T, lt.session, otherPhone) // it could not even be deleted
+		lt.order("retry")
+		lt.want(stepScan)
+		lt.link(myPhone)
+		if left := logins(lt.T, lt.session); len(left) != 1 || left[0] != myPhone.String() {
+			lt.Errorf("logins: %v", left)
+		}
+	})
+}
+
+// An agent may be sending a large file at that moment.
+func TestUnlinkingDoesNotWaitForWhatHangs(t *testing.T) {
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		lt.link(otherPhone)
+		store := lt.store
+		if !store.begin() {
+			lt.Fatal("the store has ended")
+		}
+		go func() {
+			defer store.done()
+			deliverMessage(hangingSender{}, store, sentToPN, "1", text("x"), noChatName, waLog.Noop)
+		}()
+		if err := lt.order("unlink"); err != nil {
+			lt.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		lt.want(stepScan)
+
+		lt.link(otherPhone)
+		store = lt.store
+		store.begin() // and something that never ends
+		start := time.Now()
+		lt.order("unlink")
+		for lt.board.now().Step != stepScan && time.Since(start) < time.Minute {
+			time.Sleep(time.Second)
+		}
+		if took := time.Since(start); took > 12*time.Second {
+			lt.Errorf("took %v", took)
+		}
+	})
+}
+
+type hangingSender struct{}
+
+func (hangingSender) SendMessage(ctx context.Context, _ types.JID, _ *waProto.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	<-ctx.Done()
+	return whatsmeow.SendResponse{}, ctx.Err()
+}
+
 func TestAWindowThatIsTooSmallForTheCode(t *testing.T) {
 	inLinkTest(t, false, nil, func(lt *linkTest) {
 		lt.closePage = nil
@@ -2127,9 +2409,9 @@ func TestTheBrowserAndTheTerminal(t *testing.T) {
 	// The usual way needs nothing in the terminal.
 	inLinkTest(t, true, nil, func(lt *linkTest) {
 		mark := 0
-		_, opened, over := lt.front(true, 80, 50)
+		typeLine, opened, over := lt.front(true, 80, 50)
 		opened <- nil
-		if said := lt.since(&mark); said != "\nsaidinchat\n\nYour browser opens to link WhatsApp. If it doesn't, press Enter and link here instead.\nLeave this terminal open.\n" {
+		if said := lt.since(&mark); said != "\nsaidinchat\n\nSending is on (WHATSAPP_READ_ONLY=1 turns it off)\n\nYour browser opens to link WhatsApp. If it doesn't, press Enter and link here instead.\nLeave this terminal open.\n" {
 			lt.Errorf("said %q", said)
 		}
 		lt.lookAtIt()()
@@ -2140,10 +2422,15 @@ func TestTheBrowserAndTheTerminal(t *testing.T) {
 		if said := lt.since(&mark); strings.Contains(said, "Enter") {
 			lt.Errorf("said %q", said)
 		}
+		commands := commandsFor("linux", "/srv/whatsapp-mcp-server", "uv", nil)
+		lt.board.change(func(s *linkState) { s.Commands = &commands })
 		lt.link(myPhone)
-		if said := lt.since(&mark); said != "\nLinked, number ending in 2890.\n\n" {
+		if said := lt.since(&mark); said != "\nLinked, number ending in 2890.\nIf that is the wrong account, type unlink and press Enter.\n"+
+			"The page has the command for your agent. Press Enter to see it here.\n\n" {
 			lt.Errorf("said %q", said)
 		}
+		typeLine("")
+		wantSaid(lt.T, lt.since(&mark), "To connect your agent, run this in a second terminal:\n\ncd ", "claude mcp add", "codex mcp add")
 		lt.stop <- os.Interrupt
 		over()
 	})

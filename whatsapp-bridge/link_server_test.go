@@ -423,7 +423,7 @@ func TestLinkingWithTheRealProtocol(t *testing.T) {
 
 				order("unlink", "")
 				state := reach(stepScan)
-				if !server.wasAsked("remove-companion-device") || (state.Problem != nil) != refuses {
+				if !server.wasAsked("remove-companion-device") || state.Problem == nil || strings.Contains(state.Problem.Text, "Linked devices") != refuses {
 					t.Errorf("the phone still lists this computer, or a warning too many: %+v", state.Problem)
 				}
 				if left := logins(t, l.session); len(left) != 0 {

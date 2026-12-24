@@ -17,6 +17,12 @@ func apart(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
 
+// lockedElsewhere takes the lock on file for as long as it is open, unless another program has it.
+// A file system without locks does not keep the bridge from running.
+func lockedElsewhere(file *os.File) bool {
+	return errors.Is(unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK)
+}
+
 // windowSize returns 0, 0 if it is not known.
 func windowSize(file *os.File) (columns, rows int) {
 	size, err := unix.IoctlGetWinsize(int(file.Fd()), unix.TIOCGWINSZ)
