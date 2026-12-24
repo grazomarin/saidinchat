@@ -1039,18 +1039,25 @@ func mediaHTTPClient(transport http.RoundTripper) *http.Client {
 }
 
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) error {
-	chatJID := msg.Info.Chat.String()
+	chat := msg.Info.Chat
+	// The phone shows a message through a broadcast list in the chat with its sender, but
+	// one of mine in the chat of the list. msg keeps the list, because whatsmeow needs it
+	// to read an encrypted edit.
+	if msg.Info.IsIncomingBroadcast() && !msg.Info.IsFromMe {
+		chat = historySyncChat(context.Background(), client.Store.LIDs, msg.Info.Sender.ToNonAD())
+	}
+	chatJID := chat.String()
 	// Skip WhatsApp Status/Stories (status@broadcast): not a real chat, and it
 	// spams sender-key decrypt errors and clutters the DB with story media.
 	if chatJID == "status@broadcast" {
 		return nil
 	}
 
-	kind, mediaBytes, err := fileMessage(client, messageStore, msg, func() error {
+	kind, mediaBytes, err := fileMessage(client, messageStore, msg, chatJID, func() error {
 		// Update chat in database with the message timestamp (keeps last message time
 		// updated). Only for messages we actually store, so a reaction/edit with no
 		// stored content doesn't float an empty chat to the top of the list.
-		name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, msg.Info.Sender.User, logger)
+		name := GetChatName(client, messageStore, chat, chatJID, nil, msg.Info.Sender.User, logger)
 		return messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	})
 	if err != nil {
@@ -1079,13 +1086,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	return nil
 }
 
-// fileMessage stores a message, live or from history, or applies the edit or
-// deletion it carries. It calls makeChat before it adds a row, and returns what
+// fileMessage stores a message, live or from history, in the given chat, or applies the
+// edit or deletion it carries. It calls makeChat before it adds a row, and returns what
 // kind of message it was, "" if there was nothing to store, and the declared size
 // of a newly stored file.
-func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, makeChat func() error) (kind string, mediaBytes uint64, err error) {
-	chatJID := msg.Info.Chat.String()
-
+func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chatJID string, makeChat func() error) (kind string, mediaBytes uint64, err error) {
 	// REVOKE is the zero value, so a message without this part would match too.
 	if revoke := msg.Message.GetProtocolMessage(); revoke.GetKey() != nil && revoke.GetType() == waProto.ProtocolMessage_REVOKE {
 		author := msg.Info.Sender
@@ -2443,7 +2448,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				kind := ""
 				evt, err := parseHistoryMessage(client, jid, msg.Message)
 				if err == nil {
-					kind, _, err = fileMessage(client, messageStore, evt, func() error { return nil })
+					kind, _, err = fileMessage(client, messageStore, evt, chatJID, func() error { return nil })
 				}
 				if errors.Is(err, errNotSaved) {
 					return err

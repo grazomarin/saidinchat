@@ -1353,18 +1353,24 @@ func TestEditKeepsMediaAndTime(t *testing.T) {
 // WhatsApp also sends edits encrypted with a key that came with the original.
 func TestEncryptedEdit(t *testing.T) {
 	key := &waCommon.MessageKey{ID: proto.String("M"), RemoteJID: proto.String(sentChat.String()), FromMe: proto.Bool(true)}
-	for name, content := range map[string]*waProto.Message{
-		"bare": text("meet at 7"),
-		"wrapped": {ProtocolMessage: &waProto.ProtocolMessage{
-			Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key, EditedMessage: text("meet at 7")}},
+	list := types.NewJID("1700000001", types.BroadcastServer)
+	bare, inProtocol := text("meet at 7"), &waProto.Message{ProtocolMessage: &waProto.ProtocolMessage{
+		Type: waProto.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key, EditedMessage: text("meet at 7")}}
+	for name, c := range map[string]struct {
+		chat    types.JID
+		content *waProto.Message
+	}{
+		"bare":                     {sentChat, bare},
+		"wrapped":                  {sentChat, inProtocol},
+		"through a broadcast list": {list, bare},
 	} {
 		store, client := newTestStore(t), newTestClient(t)
-		handleMessage(client, store, liveEvent("M", sentChat, sentChat, text("meet at 5")), waLog.Noop)
+		handleMessage(client, store, liveEvent("M", c.chat, sentChat, text("meet at 5")), waLog.Noop)
 		secret, iv := make([]byte, 32), make([]byte, 12)
-		if err := client.Store.MsgSecrets.PutMessageSecret(context.Background(), sentChat, sentChat, "M", secret); err != nil {
+		if err := client.Store.MsgSecrets.PutMessageSecret(context.Background(), c.chat, sentChat, "M", secret); err != nil {
 			t.Fatal(err)
 		}
-		plain, err := proto.Marshal(content)
+		plain, err := proto.Marshal(c.content)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1374,7 +1380,7 @@ func TestEncryptedEdit(t *testing.T) {
 		}
 		block, _ := aes.NewCipher(editKey)
 		gcm, _ := cipher.NewGCM(block)
-		handleMessage(client, store, liveEvent("E", sentChat, sentChat, &waProto.Message{SecretEncryptedMessage: &waProto.SecretEncryptedMessage{
+		handleMessage(client, store, liveEvent("E", c.chat, sentChat, &waProto.Message{SecretEncryptedMessage: &waProto.SecretEncryptedMessage{
 			TargetMessageKey: key, SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(),
 			EncIV: iv, EncPayload: gcm.Seal(nil, iv, plain, nil)}}), waLog.Noop)
 		if got, want := storedMessage(t, store, "M"), sentChat.User+"|meet at 7||edited"; got != want {
@@ -2610,5 +2616,38 @@ func TestAnUnreadableHistoryIsGivenUp(t *testing.T) {
 	announce("A3", good)
 	if err := importHistories(nil, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 { // panics without a client
 		t.Errorf("after a panic: %v, %d histories left", err, pendingHistories(t, store))
+	}
+}
+
+// On the phone such a message is in the chat with the person who sent it.
+func TestBroadcastListMessagesAreInTheChatWithTheSender(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	list := types.NewJID("1700000001", types.BroadcastServer)
+	through := func(id string, sender types.JID, m *waProto.Message) *events.Message {
+		evt := liveEvent(id, list, sender, m)
+		evt.Info.IsGroup = true // as whatsmeow has it
+		return evt
+	}
+	device := memberA
+	device.Device = 7
+	handleMessage(client, store, through("LID", device, text("sale today")), waLog.Noop)
+	handleMessage(client, store, through("PN", sentToPN, text("no lesson today")), waLog.Noop)
+	handleMessage(client, store, through("EDIT", device, editOf("LID", text("sale tomorrow"))), waLog.Noop)
+	mine := through("MINE", sentByMe, text("to my own list"))
+	mine.Info.IsFromMe = true
+	handleMessage(client, store, mine, waLog.Noop)
+	handleMessage(client, store, liveEvent("STATUS", types.StatusBroadcastJID, memberA, text("a status")), waLog.Noop)
+
+	wantStored(t, store, "LID", memberA.User+"|sale tomorrow||edited")
+	wantStored(t, store, "STATUS", "")
+	for id, want := range map[string]types.JID{"LID": memberA, "PN": sentChat, "MINE": list} {
+		var chat string
+		if err := store.db.QueryRow("SELECT chat_jid FROM messages WHERE id = ?", id).Scan(&chat); err != nil || chat != want.String() {
+			t.Errorf("%s is in chat %q (%v), want %s", id, chat, err, want)
+		}
+	}
+	var chats int
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM chats").Scan(&chats); err != nil || chats != 3 {
+		t.Errorf("%d chats (%v), want 3", chats, err)
 	}
 }
