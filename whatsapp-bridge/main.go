@@ -2104,9 +2104,14 @@ func run() int {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
+	renaming, stopRenaming := context.WithCancel(context.Background())
+	defer stopRenaming()
 	return waitForEnd(logger, client, qrCodes, offline, connected, endings, stop, func() {
 		fmt.Println("\n✓ Connected to WhatsApp. Press Ctrl+C to disconnect and exit.")
-		if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
+		n, err := refreshChatNames(renaming, messageStore, client.Store.Contacts, client.Store.LIDs)
+		if renaming.Err() != nil {
+			return
+		} else if err != nil {
 			logger.Warnf("Failed to refresh chat names: %v", err)
 		} else if n > 0 {
 			logger.Infof("Renamed %d chats from the contact store", n)
@@ -2280,7 +2285,7 @@ func keepTrying(client *whatsmeow.Client, offline chan<- struct{}) {
 	}
 }
 
-// waitForEnd shows the QR codes, if there are any, calls onConnected at the first
+// waitForEnd shows the QR codes, if there are any, starts onConnected at the first
 // connection, and returns the exit code once there is a reason to stop.
 func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <-chan whatsmeow.QRChannelItem,
 	offline, connected <-chan struct{}, endings <-chan ending, stop <-chan os.Signal, onConnected func()) int {
@@ -2311,7 +2316,7 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 		case <-connected:
 			tooLate = nil
 			if onConnected != nil {
-				onConnected()
+				go onConnected() // it can take many seconds, and Ctrl+C must not wait
 				onConnected = nil
 			}
 
@@ -3054,6 +3059,9 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 
 	renamed := 0
 	for _, c := range chats {
+		if err := ctx.Err(); err != nil {
+			return renamed, err
+		}
 		jid, err := types.ParseJID(c.jid)
 		if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
 			continue

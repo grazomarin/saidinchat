@@ -2179,6 +2179,41 @@ func TestWaitForEnd(t *testing.T) {
 	}
 }
 
+// After linking, thousands of chats can get their names at the first connection.
+func TestCtrlCDoesNotWaitForTheNamesOfChats(t *testing.T) {
+	connected, stop, left := make(chan struct{}, 1), make(chan os.Signal, 1), make(chan int, 1)
+	renaming, renamed := make(chan struct{}), make(chan struct{})
+	defer close(renamed)
+	connected <- struct{}{}
+	go func() {
+		left <- waitForEnd(waLog.Noop, &fakeLink{}, nil, nil, connected, nil, stop, func() {
+			close(renaming)
+			<-renamed
+		})
+	}()
+	<-renaming
+	stop <- os.Interrupt
+	select {
+	case code := <-left:
+		if code != 0 {
+			t.Errorf("exit code %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("still there")
+	}
+
+	store := newTestStore(t)
+	if err := store.StoreChat(sentToPN.String(), sentToPN.User, sentAt); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	contacts := fakeContacts{sentToPN: {FullName: "Synthetic Contact"}}
+	if n, err := refreshChatNames(ctx, store, contacts, fakePNs{}); n != 0 || err == nil {
+		t.Errorf("after Ctrl+C: renamed %d, %v", n, err)
+	}
+}
+
 // Whatever starts the bridge again after exit code 1 would connect during the ban.
 func TestABanIsNotCutShort(t *testing.T) {
 	const ban = time.Second
