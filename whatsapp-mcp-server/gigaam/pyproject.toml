@@ -10,6 +10,8 @@ dependencies = [
     "soundfile==0.14.0",
     "torch==2.15.0",
     "torchaudio==2.11.1",
+    # The model's own code does not load with version 5. The known holes in version 4 need a manipulated
+    # model or parts that the worker does not use, and setup.sh fixes the exact model.
     "transformers==4.57.6",
 ]
 

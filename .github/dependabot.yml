@@ -8,6 +8,14 @@ updates:
     directory: /whatsapp-mcp-server
     schedule: {interval: monthly}
     groups: {server: {patterns: ["*"]}}
+  # Security updates only. The GigaAM model's own code fails to load with transformers 5, and no test here loads it.
+  - package-ecosystem: uv
+    directory: /whatsapp-mcp-server/gigaam
+    schedule: {interval: monthly}
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: transformers
+        versions: [">=5"]
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: monthly}
