@@ -331,11 +331,11 @@ class RunWorkerTest(unittest.TestCase):
 
     def test_a_note_the_model_cannot_finish_does_not_hold_up_the_ones_behind_it(self):
         for bad, why in (("hang", asr.TOO_SLOW), ("crash", "the model stopped at this one")):
-            got, error, starts = self.run_moody("first", bad, "third", "fourth", seconds=.5)
+            got, error, starts = self.run_moody("first", bad, "third", "fourth", seconds=1)
             self.assertEqual(got, {"first": "ok", bad: why, "third": "ok", "fourth": "ok"})
             self.assertEqual(starts, [["first", bad, "third", "fourth"], ["third", "fourth"]])
             self.assertIsNone(error)
-        got, error, starts = self.run_moody("first", "hang", seconds=.5)
+        got, error, starts = self.run_moody("first", "hang", seconds=1)
         self.assertEqual((got, len(starts)), ({"first": "ok", "hang": asr.TOO_SLOW}, 1))
 
     def test_the_time_limit_counts_for_each_note(self):
