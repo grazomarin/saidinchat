@@ -45,9 +45,9 @@ def _service():
     try:
         shown = subprocess.run(
             ["systemctl", "--user", "show", "whatsapp-bridge", "-p", "LoadState", "-p", "ActiveState", "-p", "ExecMainStatus"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=2,
         ).stdout
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return {}
     unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
     return {} if unit.get("LoadState") == "not-found" else unit
@@ -56,7 +56,8 @@ def _service():
 def bridge_status():
     """One line: whether the bridge is receiving, and when the last message was stored."""
     try:
-        response = whatsapp.direct("GET", f"{whatsapp.WHATSAPP_API_BASE_URL}/status", headers=whatsapp.bridge_headers(), timeout=2)
+        response = whatsapp.direct("GET", f"{whatsapp.WHATSAPP_API_BASE_URL}/status", headers=whatsapp.bridge_headers(),
+                                   timeout=(.5, 2))  # Windows takes two seconds to say that nobody listens
         reply = {} if response.status_code == 401 else response.json()
         if response.status_code == 401:
             state = f"running, but it refuses this server: {whatsapp.other_store()}."
@@ -65,7 +66,7 @@ def bridge_status():
         else:
             log = "journalctl --user -u whatsapp-bridge -n 20" if _service() else "its terminal"
             state = f"running but NOT connected to WhatsApp. It may be connecting. If this lasts, the reason is in {log}."
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError, AttributeError):  # the last two: something else has the port
         unit = _service()
         active = unit.get("ActiveState", "unknown")
         if not unit:
@@ -80,6 +81,13 @@ def bridge_status():
         return f"Bridge: {state} No messages stored."
     stored = f"{datetime.fromtimestamp(last):%Y-%m-%d %H:%M} ({_ago(datetime.now().timestamp() - last)})"
     return f"Bridge: {state} Last message stored {stored}."
+
+
+def bridge_problem(status=None):
+    """The status line when the bridge is not connected, so that messages may be missing, else None."""
+    status = status or bridge_status()
+    # The demo puts a line of its own in the place of the status.
+    return status if status.startswith("Bridge: ") and not status.startswith("Bridge: connected.") else None
 
 
 def resolve_chat(query):
@@ -141,7 +149,10 @@ def _fitting(messages, transcribe_voice):
 
 def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
     status = bridge_status()
-    name, jids = resolve_chat(chat)
+    try:
+        name, jids = resolve_chat(chat)
+    except LookupError as error:
+        raise LookupError("\n".join(filter(None, (bridge_problem(status), str(error))))) from None
     start, end, label = time_range(day, since, until)
     copies, copy_params = whatsapp.not_a_copy(jids)
     rows = _rows(

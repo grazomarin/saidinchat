@@ -285,11 +285,13 @@ class BridgeStatusTest(unittest.TestCase):
     def test_down_without_systemd_still_answers(self):
         def refused(*a, **k):
             raise requests.ConnectionError()
-        with mock.patch.object(whatsapp, "direct", refused), \
-                mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()):
-            line = read_chat.bridge_status()
-        self.assertIn("DOWN", line)
-        self.assertNotIn("systemctl", line)
+        for problem in (FileNotFoundError(), subprocess.TimeoutExpired("systemctl", 2)):
+            with mock.patch.object(whatsapp, "direct", refused), \
+                    mock.patch.object(subprocess, "run", side_effect=problem) as run:
+                line = read_chat.bridge_status()
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 2)
+            self.assertIn("DOWN", line)
+            self.assertNotIn("systemctl", line)
 
 
 if __name__ == "__main__":

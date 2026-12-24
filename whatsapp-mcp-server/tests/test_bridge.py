@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler
 from socketserver import TCPServer
@@ -112,6 +113,75 @@ class TokenTest(unittest.TestCase):
                 self.assertIn("do not share the same store folder", said)
                 self.assertIn("WHATSAPP_STORE", said)
                 self.assertNotIn("DOWN", said)
+
+
+class MissingMessagesTest(unittest.TestCase):
+    """While the bridge is not connected, an answer about messages may lack the newest, so it says so."""
+
+    def setUp(self):
+        self.store = Store(self)
+        self.store.chat("15550001@s.whatsapp.net", "Nora")
+        self.store.message("m1", "15550001@s.whatsapp.net", content="from yesterday")
+        self.service = {}
+        patcher = mock.patch.object(read_chat, "_service", lambda: self.service)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def answers(self):
+        """The first line of each answer, and all the rest."""
+        found = [main.list_chats(), main.list_messages(), main.get_last_interaction("15550001")]
+        nothing = [main.list_chats(query="Omar"), main.list_messages(query="Omar"), main.get_last_interaction("15559999"),
+                   main.read_chat("Omar"), main.read_chat("15559999@s.whatsapp.net")]
+        lines = [[str(item) for item in answer] if isinstance(answer, list) else (answer or "").splitlines()
+                 for answer in found + nothing]
+        for answer in lines[:3]:
+            self.assertIn("from yesterday", answer[-1])
+        for answer in lines[-2:]:
+            self.assertIn("No chat matches", answer[-1])
+        return lines
+
+    def check_warning(self, words):
+        for answer in self.answers():
+            self.assertTrue(answer[0].startswith(f"Bridge: {words}"), answer)
+            self.assertIn("Last message stored 2026-07-01", answer[0])
+            self.assertFalse([line for line in answer[1:] if "Bridge:" in line], answer)
+
+    def test_nothing_is_added_while_it_is_connected(self):
+        FakeBridge(self).body = {"connected": True, "logged_in": True}
+        for answer in self.answers():
+            self.assertNotIn("Bridge:", " ".join(answer))
+        self.assertEqual(len(main.list_chats()), 1)
+        self.assertEqual(main.read_chat("Omar"), "No chat matches 'Omar'.")
+
+    def test_not_connected_to_whatsapp(self):
+        FakeBridge(self).body = {"connected": False, "logged_in": True}
+        self.check_warning("running but NOT connected")
+
+    def test_another_store_folder(self):
+        FakeBridge(self).status = 401
+        self.check_warning("running, but it refuses this server")
+
+    def test_something_else_on_its_port(self):
+        bridge = FakeBridge(self)
+        for bridge.body in (b"<html>", ["a", "list"], "text"):
+            self.check_warning("DOWN")
+
+    def test_not_running_or_not_answering(self):
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            with mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", url):
+                started = time.monotonic()
+                self.assertIn("from yesterday", main.list_messages())
+                self.assertLess(time.monotonic() - started, 4)
+        with mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", url):
+            self.check_warning("DOWN")
+            self.service = {"ActiveState": "failed", "ExecMainStatus": "3"}
+            self.check_warning("DOWN: it is not linked")
+
+    def test_the_demo_has_no_bridge(self):
+        with mock.patch.object(read_chat, "bridge_status", lambda: "Demo: an invented chat."):
+            for answer in self.answers():
+                self.assertNotIn("Demo:", " ".join(answer))
 
 
 class DownloadTest(unittest.TestCase):

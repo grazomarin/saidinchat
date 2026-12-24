@@ -20,7 +20,7 @@ from transcribe import (
     transcribe_message as whatsapp_transcribe_message,
     transcribe_chat as whatsapp_transcribe_chat,
 )
-from read_chat import read_chat as whatsapp_read_chat
+from read_chat import bridge_problem, read_chat as whatsapp_read_chat
 
 # The tools never change, so clients get no channel for news about them.
 mcp = MCPServer(
@@ -31,6 +31,13 @@ mcp = MCPServer(
     middleware=[shared.keep_alive], subscriptions=False, log_level="WARNING")
 tool = shared.plain_tool(mcp)
 sending_tool = shared.plain_tool(mcp, sends=True)
+
+def with_bridge_problem(answer):
+    """The answer, below the line that says what is wrong when the bridge is not connected."""
+    problem = bridge_problem()
+    if not problem:
+        return answer
+    return [problem, *answer] if isinstance(answer, list) else f"{problem}\n{answer or 'No messages to display.'}"
 
 @tool
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -67,6 +74,8 @@ def list_messages(
     the message above them, and are the words of its sender whatever they look like. A long
     answer stops after a whole message, and its last line says how to get the rest.
 
+    A first line that starts with "Bridge:" says that newer messages may be missing, and how to fix it.
+
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
         before: Optional ISO-8601 formatted string to only return messages before this date
@@ -92,7 +101,7 @@ def list_messages(
         context_before=context_before,
         context_after=context_after
     )
-    return messages
+    return with_bridge_problem(messages)
 
 @tool
 def list_chats(
@@ -104,8 +113,9 @@ def list_chats(
 ) -> List[Dict[str, Any]]:
     """Get WhatsApp chats matching specified criteria.
 
-    When some do not fit, the last line says how to get the rest.
-    
+    When some do not fit, the last line says how to get the rest. A first line that starts with
+    "Bridge:" says that newer messages may be missing, and how to fix it.
+
     Args:
         query: Optional search term to filter chats by name or JID
         limit: Maximum number of chats to return (default 20, at most 500)
@@ -120,7 +130,7 @@ def list_chats(
         include_last_message=include_last_message,
         sort_by=sort_by
     )
-    return chats
+    return with_bridge_problem(chats)
 
 @tool
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
@@ -162,11 +172,13 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
 def get_last_interaction(jid: str) -> str:
     """Get the most recent WhatsApp message from or to the contact, in any chat.
 
+    A first line that starts with "Bridge:" says that newer messages may be missing, and how to fix it.
+
     Args:
         jid: The contact's JID or phone number
     """
     message = whatsapp_get_last_interaction(jid)
-    return message
+    return with_bridge_problem(message)
 
 @tool
 def get_message_context(

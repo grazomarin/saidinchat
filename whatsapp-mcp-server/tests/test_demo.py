@@ -44,6 +44,8 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
         async with Client(stdio_client(command)) as client:
             self.assertNotIn("send_message", {tool.name for tool in (await client.list_tools()).tools})
             chats = (await client.call_tool("list_chats", {})).content
+            for tool, arguments in (("list_messages", {}), ("get_last_interaction", {"jid": demo.NORA}), ("read_chat", {"chat": "Omar"})):
+                self.assertNotIn("Bridge:", (await client.call_tool(tool, arguments)).content[0].text)
         self.assertEqual(len(chats), 1)
         self.assertIn("Nora (bike shop)", chats[0].text)
 
