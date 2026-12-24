@@ -67,6 +67,25 @@ type MessageStore struct {
 	db *sql.DB
 	// When WhatsApp was last asked for the name of a group, by group.
 	groupsAsked sync.Map
+	// How often something was written, and how many parts of the history were stored.
+	writes, histories atomic.Int64
+
+	// life ends with the store. using is held by what works with it in the background.
+	life  context.Context
+	end   context.CancelFunc
+	using sync.RWMutex
+}
+
+// begin is for work in the background, which has to call done. It returns false once the
+// store ends: its folder may get the messages of another account then.
+func (store *MessageStore) begin() bool { return store.using.TryRLock() }
+
+func (store *MessageStore) done() { store.using.RUnlock() }
+
+// finish cuts short what still works with the store and waits until nothing does.
+func (store *MessageStore) finish() {
+	store.end()
+	store.using.Lock() // for good
 }
 
 // storeDir holds the messages, the media and the WhatsApp login. whatsapp.py in
@@ -188,6 +207,11 @@ func NewMessageStore() (*MessageStore, error) {
 			author TEXT,
 			PRIMARY KEY (id, chat_jid, author)
 		);
+
+		CREATE TABLE IF NOT EXISTS owner (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			account TEXT NOT NULL
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -213,12 +237,32 @@ func NewMessageStore() (*MessageStore, error) {
 		}
 	}
 
-	return &MessageStore{db: db}, nil
+	store := &MessageStore{db: db}
+	store.life, store.end = context.WithCancel(context.Background())
+	return store, nil
 }
 
 // Close the database connection
 func (store *MessageStore) Close() error {
+	store.end()
 	return store.db.Close()
+}
+
+// Owner returns the number of the account whose messages these are, "" if it is not known:
+// earlier versions did not note it.
+func (store *MessageStore) Owner() (account string, err error) {
+	err = store.db.QueryRow("SELECT account FROM owner").Scan(&account)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return account, err
+}
+
+// BelongsTo notes the owner. Whoever has messages here stays the owner.
+func (store *MessageStore) BelongsTo(account string) error {
+	_, err := store.write(`INSERT INTO owner (id, account) VALUES (1, ?)
+		ON CONFLICT DO UPDATE SET account = excluded.account WHERE NOT EXISTS (SELECT 1 FROM messages)`, account)
+	return err
 }
 
 // errNotSaved is about the database and not about one message: the next message would be
@@ -247,6 +291,7 @@ func (store *MessageStore) write(query string, args ...any) (sql.Result, error) 
 	if err != nil && !refused(err) {
 		err = fmt.Errorf("%w: %w", errNotSaved, err)
 	}
+	store.writes.Add(1)
 	return result, err
 }
 
@@ -695,7 +740,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
 				}
 			} else {
-				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
+				say("Not an Ogg Opus file: %s\n", mimeType)
 			}
 
 			msg.AudioMessage = &waProto.AudioMessage{
@@ -1020,12 +1065,20 @@ var automaticDownloads = make(chan struct{}, 3)
 // downloadAutomatically returns at once; the file waits its turn in the background.
 func downloadAutomatically(media mediaServer, messageStore *MessageStore, messageID, chatJID string, logger waLog.Logger) {
 	go func() {
-		automaticDownloads <- struct{}{}
-		defer func() { <-automaticDownloads }()
+		if !messageStore.begin() {
+			return
+		}
+		defer messageStore.done()
+		select {
+		case automaticDownloads <- struct{}{}:
+			defer func() { <-automaticDownloads }()
+		case <-messageStore.life.Done():
+			return
+		}
 		// The declared size may be a lie, and a stalled download would keep its place.
-		ctx, cancel := context.WithTimeout(withByteLimit(context.Background(), int64(maxEagerBytes())), 30*time.Minute)
+		ctx, cancel := context.WithTimeout(withByteLimit(messageStore.life, int64(maxEagerBytes())), 30*time.Minute)
 		defer cancel()
-		if _, _, _, _, err := downloadMedia(ctx, media, messageStore, messageID, chatJID); err != nil {
+		if _, _, _, _, err := downloadMedia(ctx, media, messageStore, messageID, chatJID); err != nil && messageStore.life.Err() == nil {
 			logger.Warnf("Eager media download failed for %s: %v", messageID, err)
 		}
 	}()
@@ -1127,7 +1180,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 	// Never the text, and nobody's name or number, here and everywhere else: a service
 	// manager keeps this output outside the store.
-	fmt.Printf("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
+	say("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
 
 	// Eager-download media now, while the CDN URL is still valid (best-effort,
 	// off the event path). Live messages only — history-sync media is usually
@@ -1510,7 +1563,7 @@ func downloadMedia(ctx context.Context, media mediaServer, messageStore *Message
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
-	fmt.Printf("Attempting to download media for message %s...\n", printable(messageID))
+	say("Attempting to download media for message %s...\n", printable(messageID))
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -1552,7 +1605,7 @@ func downloadMedia(ctx context.Context, media mediaServer, messageStore *Message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
-	fmt.Printf("Successfully downloaded %s media for message %s (%d bytes)\n", mediaType, printable(messageID), len(mediaData))
+	say("Successfully downloaded %s media for message %s (%d bytes)\n", mediaType, printable(messageID), len(mediaData))
 	return true, mediaType, filename, absPath, nil
 }
 
@@ -1620,6 +1673,10 @@ func requestMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, mes
 // path (which reads direct_path/media_key/hashes back out and writes the file to
 // store/<chat with : -> _>/<stored filename>).
 func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt *events.MediaRetry, logger waLog.Logger) {
+	if !messageStore.begin() {
+		return
+	}
+	defer messageStore.done()
 	messageID := evt.MessageID
 	chatJID := storedChat(client, messageStore, messageID, evt.ChatID).String()
 
@@ -1658,7 +1715,7 @@ func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt 
 		return
 	}
 
-	ok, mt, _, _, err := downloadMedia(context.Background(), client, messageStore, messageID, chatJID)
+	ok, mt, _, _, err := downloadMedia(messageStore.life, client, messageStore, messageID, chatJID)
 	if err != nil {
 		logger.Warnf("Media retry download failed for %s: %v", messageID, err)
 		return
@@ -1746,8 +1803,17 @@ func readOnly() bool {
 }
 
 func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/status", statusHandler(client))
+	api, mux := http.NewServeMux(), http.NewServeMux()
+	api.HandleFunc("/api/status", statusHandler(client))
+	api.HandleFunc("/api/agent", rememberAgent)
+	api.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !messageStore.begin() {
+			http.Error(w, "The store is being closed", http.StatusServiceUnavailable)
+			return
+		}
+		defer messageStore.done()
+		mux.ServeHTTP(w, r)
+	})
 
 	// Handler for sending messages
 	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
@@ -1781,15 +1847,15 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 		}
 
 		if req.MediaPath != "" {
-			fmt.Println("Received request to send a file")
+			say("Received request to send a file\n")
 		} else {
-			fmt.Println("Received request to send a message")
+			say("Received request to send a message\n")
 		}
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
 		if success {
-			fmt.Println("Message sent")
+			say("Message sent\n")
 		} else {
 			client.Log.Warnf("Message not sent: %s", message)
 		}
@@ -1830,7 +1896,7 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 		}
 
 		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(context.Background(), client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, err := downloadMedia(messageStore.life, client, messageStore, req.MessageID, req.ChatJID)
 
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1931,7 +1997,49 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 		})
 	})
 
-	return localOnly(requireToken(token, http.MaxBytesHandler(mux, 1<<20)))
+	return localOnly(requireToken(token, http.MaxBytesHandler(api, 1<<20)))
+}
+
+// lastAgent is the name of the agent that has connected last. The linking page shows it.
+var lastAgent atomic.Pointer[string]
+
+func rememberAgent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct{ Name string }
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request format", http.StatusBadRequest)
+		return
+	}
+	name := agentTitle(req.Name)
+	if name == "" {
+		http.Error(w, "Name is required", http.StatusBadRequest)
+		return
+	}
+	lastAgent.Store(&name)
+	w.Header().Set("Content-Type", "application/json")
+	io.WriteString(w, "{}\n")
+}
+
+// agentTitle is what people call the agent that says this name over MCP.
+func agentTitle(name string) string {
+	name = strings.TrimSpace(printable(readable(name)))
+	switch {
+	case name == "claude-code":
+		return "Claude Code"
+	case name == "claude-ai":
+		return "Claude Desktop"
+	case strings.HasPrefix(name, "codex"):
+		return "Codex"
+	case strings.HasPrefix(name, "cursor"):
+		return "Cursor"
+	}
+	if letters := []rune(name); len(letters) > 40 {
+		name = string(letters[:40])
+	}
+	return name
 }
 
 // Every user and program of this computer can reach a loopback port, so the caller
@@ -1984,6 +2092,11 @@ var stanza = regexp.MustCompile(`(?s)<([\w:]+) .*`)
 // lines that come up in normal use; an error may need them.
 type safeLogger struct{ waLog.Logger }
 
+// newLogger prints to the terminal, but not while that shows how to link.
+func newLogger(module string) waLog.Logger {
+	return safeLogger{consoleLogger{waLog.Stdout(module, "INFO", true)}}
+}
+
 func (l safeLogger) Errorf(msg string, args ...any) { l.Logger.Errorf("%s", printableLines(msg, args)) }
 func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", withoutPeople(msg, args)) }
 func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", withoutPeople(msg, args)) }
@@ -2008,7 +2121,7 @@ func main() {
 // run returns the exit code.
 func run() int {
 	// Set up logger
-	logger := waLog.Logger(safeLogger{waLog.Stdout("Client", "INFO", true)})
+	logger := newLogger("Client")
 	logger.Infof("Starting WhatsApp client...")
 	if readOnly() {
 		fmt.Println("Sending is off (WHATSAPP_READ_ONLY)")
@@ -2043,7 +2156,7 @@ func run() int {
 	}
 
 	// Create database connection for storing session data
-	container, err := openSession(safeLogger{waLog.Stdout("Database", "INFO", true)})
+	container, err := openSession(newLogger("Database"))
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return 1
@@ -2186,6 +2299,10 @@ func (b sessionBuffer) check(err error) error {
 // false for what must not be confirmed to WhatsApp.
 func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
 	connected chan<- struct{}, endings chan<- ending) func(any) bool {
+	var login atomic.Pointer[types.JID] // kept here, because whatsmeow empties the client's own at a logout
+	if own := client.Store.GetJID(); !own.IsEmpty() {
+		login.Store(&own)
+	}
 	var importing sync.Mutex
 	var waiting atomic.Bool
 	var again *time.Timer // one for all, so that every new connection does not add its own
@@ -2196,9 +2313,16 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 			return // the import that waits for the running one takes everything that came since
 		}
 		go func() {
+			if !messageStore.begin() {
+				return
+			}
+			defer messageStore.done()
 			importing.Lock()
 			defer importing.Unlock()
 			waiting.Store(false)
+			if own := login.Load(); own != nil { // for stores of earlier versions
+				saved(messageStore.BelongsTo(own.User), endings)
+			}
 			err := importHistories(client, client, messageStore, logger)
 			if saved(err, endings) && err != nil {
 				if again != nil {
@@ -2210,8 +2334,8 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 	}
 	return func(evt any) bool {
 		if code, reason, wait := fatalExit(evt); code != 0 {
-			if _, loggedOut := evt.(*events.LoggedOut); loggedOut {
-				if err := forgetSession(container); err != nil {
+			if _, loggedOut := evt.(*events.LoggedOut); loggedOut && login.Load() != nil {
+				if err := forgetSession(container, *login.Load()); err != nil {
 					logger.Errorf("Failed to delete the old login, so delete whatsapp.db in the store folder yourself: %v", err)
 				}
 			}
@@ -2242,6 +2366,10 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 
 		case *events.PairSuccess:
 			watchSession(client.Store, endings) // linking has just given it its stores
+			if !v.ID.IsEmpty() {
+				login.Store(&v.ID)
+				saved(messageStore.BelongsTo(v.ID.User), endings)
+			}
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -2260,12 +2388,12 @@ func tell[T any](c chan<- T, v T) {
 	}
 }
 
-// forgetSession deletes the login that WhatsApp has ended, so that the next start
-// shows a QR code. whatsmeow deletes it too, but only after it has told us, and the
-// process may be gone by then.
-func forgetSession(container *sqlstore.Container) error {
-	device, err := container.GetFirstDevice(context.Background())
-	if err != nil || device.ID == nil {
+// forgetSession deletes a login that WhatsApp has ended, so that the next start can link
+// again. whatsmeow deletes it too, but only after it has told us, and the process may be
+// gone by then. Another login in the store, from a newer link, has to stay.
+func forgetSession(container *sqlstore.Container, login types.JID) error {
+	device, err := container.GetDevice(context.Background(), login)
+	if err != nil || device == nil {
 		return err
 	}
 	return device.Delete(context.Background())
@@ -2540,7 +2668,7 @@ func importHistory(client *whatsmeow.Client, media mediaServer, messageStore *Me
 			logger.Errorf("Failed to read a history sync: %v\n%s", err, debug.Stack())
 		}
 	}()
-	ctx := context.Background()
+	ctx := messageStore.life
 	var history waE2E.HistorySyncNotification
 	err := proto.Unmarshal(notification, &history)
 	if err != nil {
@@ -2556,6 +2684,8 @@ func importHistory(client *whatsmeow.Client, media mediaServer, messageStore *Me
 		if goneForGood(err) {
 			logger.Errorf("Failed to download history sync: %v", err)
 			return nil
+		} else if ctx.Err() != nil {
+			return ctx.Err()
 		} else if err != nil {
 			logger.Warnf("Failed to download history sync, will try again: %v", err)
 			return err
@@ -2593,12 +2723,9 @@ func goneForGood(err error) bool {
 	return false
 }
 
-// Handle history sync events. It fails only if the database takes no writes.
+// Handle history sync events. It fails only if the database takes no writes or ends.
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) error {
-	fmt.Printf("Received history sync event (%s, chunk %d) with %d conversations\n",
-		historySync.Data.GetSyncType(), historySync.Data.GetChunkOrder(), len(historySync.Data.Conversations))
-
-	syncedCount := 0
+	syncedCount, chats := 0, map[types.JID]bool{}
 	for _, conversation := range historySync.Data.Conversations {
 		// Parse JID from the conversation
 		if conversation.ID == nil {
@@ -2618,8 +2745,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 		jid = historySyncChat(context.Background(), client.Store.LIDs, jid)
 		chatJID = jid.String()
-		fmt.Printf("History sync conversation: %d messages, end of history %v\n",
-			len(conversation.Messages), conversation.GetEndOfHistoryTransfer())
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "")
@@ -2653,6 +2778,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if msg == nil || msg.Message == nil || msg.Message.GetMessageTimestamp() == 0 {
 					continue
 				}
+				if err := messageStore.life.Err(); err != nil {
+					return err // the rest comes with the next import
+				}
 				kind := ""
 				evt, err := parseHistoryMessage(client, jid, msg.Message)
 				if err == nil {
@@ -2664,6 +2792,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 				} else if kind != "" {
 					syncedCount++
+					chats[jid] = true
 				}
 			}
 		}
@@ -2673,7 +2802,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	if historySync.Data.Progress != nil {
 		progress = fmt.Sprintf(", %d%% done", historySync.Data.GetProgress())
 	}
-	fmt.Printf("History sync: %d messages stored%s (%s)\n", syncedCount, progress, historySync.Data.GetSyncType())
+	if syncedCount > 0 {
+		messageStore.histories.Add(1)
+	}
+	say("History sync: %s from %s stored%s (%s)\n", counted(syncedCount, "message"), counted(len(chats), "chat"), progress, historySync.Data.GetSyncType())
 	return nil
 }
 
@@ -2741,7 +2873,7 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		return fmt.Errorf("failed to request history sync: %w", err)
 	}
 
-	fmt.Printf("History sync requested (%d messages before %s). Waiting for server response...\n", count, printable(anchor.ID))
+	say("History sync requested (%d messages before %s). Waiting for server response...\n", count, printable(anchor.ID))
 	return nil
 }
 
@@ -2838,7 +2970,7 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 					preSkip = binary.LittleEndian.Uint16(pageData[headPos+10 : headPos+12])
 					sampleRate = binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
 					foundOpusHead = true
-					fmt.Printf("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
+					say("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
 				}
 			}
 		}
@@ -2853,7 +2985,7 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	}
 
 	if !foundOpusHead {
-		fmt.Println("Warning: OpusHead not found, using default values")
+		say("Warning: OpusHead not found, using default values\n")
 	}
 
 	// Calculate duration based on granule position
@@ -2861,11 +2993,11 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 		// Formula for duration: (lastGranule - preSkip) / sampleRate
 		durationSeconds := float64(lastGranule-uint64(preSkip)) / float64(sampleRate)
 		duration = uint32(math.Ceil(durationSeconds))
-		fmt.Printf("Calculated Opus duration from granule: %f seconds (lastGranule=%d)\n",
+		say("Calculated Opus duration from granule: %f seconds (lastGranule=%d)\n",
 			durationSeconds, lastGranule)
 	} else {
 		// Fallback to rough estimation if granule position not found
-		fmt.Println("Warning: No valid granule position found, using estimation")
+		say("Warning: No valid granule position found, using estimation\n")
 		durationEstimate := float64(len(data)) / 2000.0 // Very rough approximation
 		duration = uint32(durationEstimate)
 	}
@@ -2880,7 +3012,7 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	// Generate waveform
 	waveform = placeholderWaveform(duration)
 
-	fmt.Printf("Ogg Opus analysis: size=%d bytes, calculated duration=%d sec, waveform=%d bytes\n",
+	say("Ogg Opus analysis: size=%d bytes, calculated duration=%d sec, waveform=%d bytes\n",
 		len(data), duration, len(waveform))
 
 	return duration, waveform, nil

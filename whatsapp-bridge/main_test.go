@@ -1718,7 +1718,7 @@ func TestHistorySyncReportsProgress(t *testing.T) {
 		syncHistory(client, store, sentChat, historyItem("H1", types.EmptyJID, text("a")), historyItem("H2", types.EmptyJID, text("b")),
 			historyItem("H3", types.EmptyJID, &waProto.Message{ReactionMessage: &waProto.ReactionMessage{Text: proto.String("+1")}}))
 	})
-	if want := "History sync: 2 messages stored, 40% done"; !strings.Contains(said, want) {
+	if want := "History sync: 2 messages from 1 chat stored, 40% done"; !strings.Contains(said, want) {
 		t.Errorf("no line %q in %q", want, said)
 	}
 }
