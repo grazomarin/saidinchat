@@ -153,6 +153,12 @@ class MissingMessagesTest(unittest.TestCase):
         self.assertEqual(len(main.list_chats()), 1)
         self.assertEqual(main.read_chat("Omar"), "No chat matches 'Omar'.")
 
+    def test_nothing_has_arrived_yet(self):
+        FakeBridge(self).body = {"connected": True, "logged_in": True}
+        self.store.con.executescript("DELETE FROM messages; DELETE FROM chats")
+        for answer in (main.list_chats()[0], main.list_messages(), main.get_last_interaction("15550001"), main.read_chat("Nora")):
+            self.assertTrue(answer.startswith("Bridge: connected. No messages stored yet. After linking, "), answer)
+
     def test_not_connected_to_whatsapp(self):
         FakeBridge(self).body = {"connected": False, "logged_in": True}
         self.check_warning("running but NOT connected")

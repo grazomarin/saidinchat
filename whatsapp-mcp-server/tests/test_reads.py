@@ -64,6 +64,16 @@ class ReadsTest(unittest.TestCase):
         for jid in (PHONE, LID, "15550001"):
             self.assertIn("under the LID", whatsapp.get_last_interaction(jid), jid)
 
+    def test_get_last_interaction_says_when_there_is_none(self):
+        for unknown in ("15559999", "Test Contact"):
+            self.assertEqual(whatsapp.get_last_interaction(unknown), "No messages from or to this number or id.")
+
+    def test_context_goes_on_where_the_chat_moved_to_the_other_id(self):
+        for id, jid in (("old", PHONE), ("new", LID)):
+            context = whatsapp.get_message_context(id, chat_jid=jid)
+            around = [m.content for m in (*context.before, context.message, *context.after)]
+            self.assertEqual(around, ["under the phone number", "under the LID"])
+
     def test_get_last_interaction_matches_the_sender_in_a_group(self):
         self.store.message("g1", GROUP, "2026-07-03 09:00:00+00:00", "said in the group", sender="99990001")
         self.assertIn("said in the group", whatsapp.get_last_interaction(PHONE))
@@ -275,7 +285,8 @@ class BrokenTextTest(unittest.TestCase):
         self.store.chat(PHONE, "15550001")
         self.store.message("m1", PHONE, content="hi")
         self.store.session(contacts=[(PHONE, self.CUT, "")])
-        self.check("list_messages", "search_contacts", "read_chat", "get_message_context", "get_last_interaction", "get_chat")
+        self.check("list_messages", "search_contacts", "read_chat", "get_message_context", "get_last_interaction", "get_chat",
+                   "get_contact_chats")
 
     def test_a_transcript_and_a_file_name(self):
         import transcribe
@@ -386,6 +397,15 @@ class MediaInJsonTest(unittest.TestCase):
                 self.transcript(f"m{minute}", transcript)
             self.assertEqual(self.last_messages(PHONE), {shown})
         self.assertEqual({chat.last_message for chat in whatsapp.list_chats(include_last_message=False)}, {None})
+
+    def test_who_sent_the_last_message(self):
+        self.store.message("m1", GROUP, "2026-07-01 09:00:00+00:00", "hello", sender="99990001")
+        def named():
+            chats = [whatsapp.get_chat(GROUP), *whatsapp.list_chats(), *whatsapp.get_contact_chats("99990001@lid")]
+            return {(chat.last_sender, chat.last_sender_name) for chat in chats if chat.jid == GROUP}
+        self.assertEqual(named(), {("99990001", "Nora")})
+        self.store.message("m2", GROUP, "2026-07-01 09:01:00+00:00", "hi", from_me=True, sender="15550009")
+        self.assertEqual(named(), {("15550009", "Me")})
 
     def test_the_messages_around_another(self):
         self.store.message("m1", GROUP, "2026-07-01 09:00:00+00:00", "about the website", sender="99990001")
@@ -576,7 +596,7 @@ class LimitsTest(unittest.TestCase):
         was_cut = False
         while (out := whatsapp.list_messages(**wanted)) != "No messages to display.":
             yield out
-            rest = re.search(r"\nLeft out: \d+ more messages\. " + self.GO_ON, out)
+            rest = re.search(r"\nThere are more messages\. " + self.GO_ON, out)
             if rest:
                 wanted |= {"limit": int(rest[1]), "page": int(rest[2])}
                 was_cut = True
@@ -601,18 +621,28 @@ class LimitsTest(unittest.TestCase):
                     wanted = 90 - start["limit"] * (start.get("page", 0) + 1)
                     self.assertLessEqual(set(range(wanted, 90 - start["limit"] * start.get("page", 0))), seen)
 
-    def test_says_how_many_are_missing(self):
-        self.messages(50, 5000)
-        first = next(self.pages(include_context=False, limit=50))
-        shown = len(re.findall(r"<\d+>", first))
-        self.assertIn(f"Left out: {50 - shown} more messages. Continue with limit={shown}, page=1 and", first)
+    def test_a_list_that_ends_at_the_limit_says_so(self):
+        self.messages(50, 1)
+        for context in (False, True):
+            for start, more in (({}, True), ({"limit": 25, "page": 1}, False), ({"limit": 49}, True), ({"limit": 50}, False), ({"limit": 0}, False)):
+                with self.subTest(context=context, **start):
+                    out = whatsapp.list_messages(include_context=context, **start)
+                    self.assertEqual("There are more messages. Continue with" in out, more, out[-200:])
+                    if not context:
+                        self.assertEqual(len(re.findall(r"<\d+>", out)), start.get("limit", 20))
+        for n in range(3):
+            self.store.chat(f"1556000{n}@s.whatsapp.net", f"Contact {n}")
+        for limit, texts in ((3, 1), (4, 0), (0, 0)):
+            chats = whatsapp.list_chats(limit=limit)
+            self.assertEqual((len(chats), sum(isinstance(chat, str) for chat in chats)), (limit + texts, texts))
+        self.assertEqual(whatsapp.list_chats(limit=3)[-1], "There are more chats. Continue with limit=3, page=1 and the pages after it.")
 
     def test_no_more_than_500_at_once(self):
         self.messages(700, 1)
         for limit in (700, 100_000):
             answers = list(self.pages(include_context=False, limit=limit))
             self.assertEqual([len(re.findall(r"<\d+>", out)) for out in answers], [500, 200])
-        self.assertNotIn("Left out", whatsapp.list_messages(include_context=False, limit=500))
+        self.assertNotIn("There are more", whatsapp.list_messages(include_context=False, limit=700, page=1))
 
     def test_a_message_longer_than_an_answer_is_shown_whole_with_the_context_that_fits(self):
         self.messages(5, 60_000)
@@ -635,7 +665,7 @@ class LimitsTest(unittest.TestCase):
             while chats := tool(**wanted):
                 wanted["page"] = wanted.get("page", 0) + 1
                 if isinstance(chats[-1], str):
-                    rest = re.match(r"Left out: \d+ more chats\. " + self.GO_ON, chats.pop())
+                    rest = re.match(r"There are more chats\. " + self.GO_ON, chats.pop())
                     wanted = {"limit": int(rest[1]), "page": int(rest[2])}
                 self.assertLess(sum(len(chat.last_message or "") for chat in chats), 100_000)
                 seen += [chat.jid for chat in chats]

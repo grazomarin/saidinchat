@@ -55,6 +55,7 @@ class Chat:
     last_message: Optional[str] = None
     last_sender: Optional[str] = None
     last_is_from_me: Optional[bool] = None
+    last_sender_name: Optional[str] = None
 
     @property
     def is_group(self) -> bool:
@@ -115,9 +116,14 @@ def refuse_negative(**numbers) -> None:
             raise ValueError(f"{name} must not be negative")
 
 
-def _left_out(count: int, what: str, shown: int, offset: int) -> str:
+def _one_more(limit: int) -> int:
+    """How many rows to fetch: one more than the answer may hold shows that it is not complete."""
+    return min(limit, MAX_ROWS) + 1 if limit else 0
+
+
+def _more(what: str, shown: int, offset: int) -> str:
     """The last line of an answer that is not complete. The page it names may repeat a few, but skips none."""
-    return (f"Left out: {count} more {what}. Continue with limit={shown}, page={(offset + shown) // shown} "
+    return (f"There are more {what}. Continue with limit={shown}, page={(offset + shown) // shown} "
             "and the pages after it.")
 
 
@@ -300,6 +306,10 @@ def _get_transcription(message_id: str, chat_jid: str) -> Optional[str]:
             conn.close()
 
 
+def _name_of(sender: Optional[str], is_from_me: Optional[bool]) -> Optional[str]:
+    return "Me" if is_from_me else inline(get_sender_name(sender)) if sender else None
+
+
 def _transcript_of(message: Message) -> Optional[str]:
     return _get_transcription(message.id, message.chat_jid) if message.media_type == "audio" else None
 
@@ -452,7 +462,7 @@ def list_messages(
         offset = page * limit
         query_parts.append(f"ORDER BY {_epoch('messages.timestamp')} DESC, messages.id DESC")
         query_parts.append("LIMIT ? OFFSET ?")
-        params.extend([limit, offset])
+        params.extend([_one_more(limit), offset])
         
         cursor.execute(" ".join(query_parts), tuple(params))
         messages = cursor.fetchall()
@@ -477,7 +487,7 @@ def list_messages(
 
         # Newest match first, until the answer is full.
         texts, shown, used, answered, trimmed = {}, [], 0, 0, 0
-        for match in result[:MAX_ROWS]:
+        for match in result[:min(limit, MAX_ROWS)]:
             block = [match]
             if include_context:
                 # Pass chat_jid so context is scoped to the correct chat (id
@@ -510,7 +520,7 @@ def list_messages(
         if trimmed:
             output += f"Left out: {trimmed} messages around this one, too long for one answer.\n"
         if answered < len(result):
-            output += _left_out(len(result) - answered, "messages", answered, offset)
+            output += _more("messages", answered, offset)
         return output
 
     except sqlite3.Error as e:
@@ -531,7 +541,7 @@ def get_message_context(
     """The messages around one, with the names, transcripts and kinds of media that read_chat shows."""
     context = _stored_context(message_id, before, after, chat_jid)
     for message in (context.message, *context.before, *context.after):
-        message.sender_name = "Me" if message.is_from_me else inline(get_sender_name(message.sender))
+        message.sender_name = _name_of(message.sender, message.is_from_me)
         message.content = _brief(message.content, message.media_type, _transcript_of(message))
     return context
 
@@ -587,10 +597,9 @@ def _stored_context(message_id: str, before: int, after: int, chat_jid: Optional
         )
 
         target_ts = int(datetime.fromisoformat(msg_data[0]).timestamp())
-        target_jid = msg_data[7]
         target_id = msg_data[6]
-        # Neighbours leave out copies of the person's LID-chat messages.
-        copies, copy_params = not_a_copy(person_jids(target_jid) if target_jid.endswith("@s.whatsapp.net") else None)
+        jids = person_jids(msg_data[7])  # the chat may go on under the person's other id
+        copies, copy_params = not_a_copy(jids)
 
         # Get messages before. Timestamps are second-granular, so a strict `<`
         # would drop messages sharing the target's exact second. Compare on the
@@ -600,13 +609,13 @@ def _stored_context(message_id: str, before: int, after: int, chat_jid: Optional
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, {status}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid = ?
+            WHERE messages.chat_jid IN ({chats})
               AND ({ts} < ? OR ({ts} = ? AND messages.id < ?))
               AND {copies}
             ORDER BY {ts} DESC, messages.id DESC
             LIMIT ?
-        """.format(ts=_epoch("messages.timestamp"), copies=copies, status=status),
-            (target_jid, target_ts, target_ts, target_id, *copy_params, before))
+        """.format(ts=_epoch("messages.timestamp"), chats=_placeholders(jids), copies=copies, status=status),
+            (*jids, target_ts, target_ts, target_id, *copy_params, before))
 
         before_messages = []
         for msg in cursor.fetchall():
@@ -627,13 +636,13 @@ def _stored_context(message_id: str, before: int, after: int, chat_jid: Optional
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, {status}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid = ?
+            WHERE messages.chat_jid IN ({chats})
               AND ({ts} > ? OR ({ts} = ? AND messages.id > ?))
               AND {copies}
             ORDER BY {ts} ASC, messages.id ASC
             LIMIT ?
-        """.format(ts=_epoch("messages.timestamp"), copies=copies, status=status),
-            (target_jid, target_ts, target_ts, target_id, *copy_params, after))
+        """.format(ts=_epoch("messages.timestamp"), chats=_placeholders(jids), copies=copies, status=status),
+            (*jids, target_ts, target_ts, target_id, *copy_params, after))
 
         after_messages = []
         for msg in cursor.fetchall():
@@ -715,10 +724,10 @@ def list_chats(
         # Add pagination
         offset = (page ) * limit
         query_parts.append("LIMIT ? OFFSET ?")
-        params.extend([limit, offset])
+        params.extend([_one_more(limit), offset])
         
         cursor.execute(" ".join(query_parts), tuple(params))
-        return _fitting_chats(cursor.fetchall(), offset)
+        return _fitting_chats(cursor.fetchall(), limit, offset)
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -729,10 +738,10 @@ def list_chats(
             conn.close()
 
 
-def _fitting_chats(rows, offset: int) -> List[Union[Chat, str]]:
+def _fitting_chats(rows, limit: int, offset: int) -> List[Union[Chat, str]]:
     """The chats that fit in one answer, and a last line on how to get the rest."""
     chats, used = [], 0
-    for chat_data in rows[:MAX_ROWS]:
+    for chat_data in rows[:min(limit, MAX_ROWS)]:
         last_message = _brief(*chat_data[3:7])
         used += 200 + len(chat_data[1] or "") + len(last_message or "")
         if chats and used > ANSWER_LIMIT:
@@ -743,10 +752,11 @@ def _fitting_chats(rows, offset: int) -> List[Union[Chat, str]]:
             last_message_time=_when(chat_data[2]) if chat_data[2] else None,
             last_message=last_message,
             last_sender=chat_data[7],
-            last_is_from_me=chat_data[8]
+            last_is_from_me=chat_data[8],
+            last_sender_name=_name_of(*chat_data[7:9])
         ))
     if len(chats) < len(rows):
-        chats.append(_left_out(len(rows) - len(chats), "chats", len(chats), offset))
+        chats.append(_more("chats", len(chats), offset))
     return chats
 
 
@@ -838,9 +848,9 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Union[Ch
                OR c.jid IN (SELECT chat_jid FROM messages WHERE sender IN ({_placeholders(users)}))
             ORDER BY {_epoch("c.last_message_time")} DESC
             LIMIT ? OFFSET ?
-        """, (*jids, *users, limit, page * limit))
+        """, (*jids, *users, _one_more(limit), page * limit))
 
-        return _fitting_chats(cursor.fetchall(), page * limit)
+        return _fitting_chats(cursor.fetchall(), limit, page * limit)
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -870,7 +880,7 @@ def get_last_interaction(jid: str) -> str:
         msg_data = cursor.fetchone()
 
         if not msg_data:
-            return None
+            return "No messages from or to this number or id."
 
         message = Message(
             timestamp=_when(msg_data[0]),
@@ -921,6 +931,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
             last = cursor.fetchone()
             if last:
                 chat.last_message, chat.last_sender, chat.last_is_from_me = _brief(*last[:4]), last[4], last[5]
+                chat.last_sender_name = _name_of(*last[4:6])
         return chat
 
     except sqlite3.Error as e:

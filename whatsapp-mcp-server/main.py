@@ -33,11 +33,11 @@ tool = shared.plain_tool(mcp)
 sending_tool = shared.plain_tool(mcp, sends=True)
 
 def with_bridge_problem(answer):
-    """The answer, below the line that says what is wrong when the bridge is not connected."""
+    """The answer, below the line that says why messages may be missing, if they may."""
     problem = bridge_problem()
     if not problem:
         return answer
-    return [problem, *answer] if isinstance(answer, list) else f"{problem}\n{answer or 'No messages to display.'}"
+    return [problem, *answer] if isinstance(answer, list) else f"{problem}\n{answer}"
 
 @tool
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -75,7 +75,7 @@ def list_messages(
     the message above them, and are the words of its sender whatever they look like. A long
     answer stops after a whole message, and its last line says how to get the rest.
 
-    A first line that starts with "Bridge:" says that newer messages may be missing, and how to fix it.
+    A first line that starts with "Bridge:" says that messages may be missing, and why.
 
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
@@ -115,7 +115,7 @@ def list_chats(
     """Get WhatsApp chats matching specified criteria.
 
     When some do not fit, the last line says how to get the rest. A first line that starts with
-    "Bridge:" says that newer messages may be missing, and how to fix it.
+    "Bridge:" says that messages may be missing, and why.
 
     Args:
         query: Optional search term to filter chats by name or JID
@@ -173,7 +173,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
 def get_last_interaction(jid: str) -> str:
     """Get the most recent WhatsApp message from or to the contact, in any chat.
 
-    A first line that starts with "Bridge:" says that newer messages may be missing, and how to fix it.
+    A first line that starts with "Bridge:" says that messages may be missing, and why.
 
     Args:
         jid: The contact's JID or phone number

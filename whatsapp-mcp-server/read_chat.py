@@ -21,6 +21,7 @@ EXIT_ADVICE = {
     4: "WhatsApp rejected the build as outdated. Update it as in the section Update of docs/keep-it-running.md",
 }
 EPOCH = "CAST(strftime('%s', timestamp) AS INTEGER)"
+NOTHING_YET = "No messages stored yet. After linking, WhatsApp takes some minutes to send the history."
 TRANSCRIPT_ROOM = 1000  # characters kept free for a note not transcribed yet, about a minute of speech
 
 
@@ -78,16 +79,17 @@ def bridge_status():
             state = f"DOWN: {advice or f'the service is {active}. Try: systemctl --user start whatsapp-bridge'}."
     last = _rows(f"SELECT MAX({EPOCH}) FROM messages")[0][0]
     if last is None:
-        return f"Bridge: {state} No messages stored."
+        return f"Bridge: {state} {NOTHING_YET}"
     stored = f"{datetime.fromtimestamp(last):%Y-%m-%d %H:%M} ({_ago(datetime.now().timestamp() - last)})"
     return f"Bridge: {state} Last message stored {stored}."
 
 
 def bridge_problem(status=None):
-    """The status line when the bridge is not connected, so that messages may be missing, else None."""
+    """The status line when messages may be missing, because the bridge is not connected or has stored none yet, else None."""
     status = status or bridge_status()
     # The demo puts a line of its own in the place of the status.
-    return status if status.startswith("Bridge: ") and not status.startswith("Bridge: connected.") else None
+    complete = status.startswith("Bridge: connected.") and not status.endswith(NOTHING_YET)
+    return status if status.startswith("Bridge: ") and not complete else None
 
 
 def resolve_chat(query):
