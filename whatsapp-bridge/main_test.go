@@ -2870,7 +2870,7 @@ func TestTheTimeToAnswerBeginsWithTheNetwork(t *testing.T) {
 }
 
 // The first history can name chats by phone number and bring the hidden ids beside them.
-// Filed too early, a chat stays under the number, where later edits and deletions miss it.
+// Filed too early, a chat stays under the number, beside the one with the live messages.
 func TestHistoryUsesTheIdsItBrings(t *testing.T) {
 	store, client := newTestStore(t), newTestClient(t)
 	const people = 300
@@ -2980,6 +2980,102 @@ type historyServer func(path string) ([]byte, error)
 func (s historyServer) Download(_ context.Context, history whatsmeow.DownloadableMessage) ([]byte, error) {
 	return s(history.GetDirectPath())
 }
+
+func rows(t *testing.T, store *MessageStore, query string, args ...any) (list []string) {
+	t.Helper()
+	found, err := store.db.Query(query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer found.Close()
+	for found.Next() {
+		var row string
+		if err := found.Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, row)
+	}
+	return list
+}
+
+// WhatsApp may address a person by phone number although their hidden id is known.
+func TestAPersonHasOneChatUnderBothIDs(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "true")
+	store, client := newTestStore(t), newTestClient(t)
+	const all = "SELECT id || ' ' || chat_jid || ' ' || content || ' ' || COALESCE(status, '') FROM messages ORDER BY id, chat_jid"
+	want := func(want ...string) {
+		t.Helper()
+		if got := rows(t, store, all); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("stored:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	fromMe := func(evt *events.Message) *events.Message {
+		evt.Info.IsFromMe = true
+		return evt
+	}
+	hidden, number := sentChat.String(), sentToPN.String()
+	handleMessage(client, store, liveEvent("A", sentToPN, sentToPN, text("one")), waLog.Noop)
+	handleMessage(client, store, fromMe(liveEvent("B", sentToPN, sentByMe, text("two"))), waLog.Noop)
+	syncHistory(client, store, sentToPN, historyItem("A", types.EmptyJID, text("one")))
+	want("A "+hidden+" one ", "B "+hidden+" two ")
+	handleMessage(client, store, liveEvent("E", sentToPN, sentToPN, editOf("A", text("three"))), waLog.Noop)
+	handleMessage(client, store, fromMe(liveEvent("D", sentToPN, sentByMe, revokeOf("B", sentByMe))), waLog.Noop)
+	want("A "+hidden+" three edited", "B "+hidden+" two deleted")
+
+	// Earlier versions filed such messages under the number.
+	for _, table := range []string{"messages", "chats"} {
+		if _, err := store.db.Exec("DELETE FROM " + table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.StoreChat(number, "c", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"A", "B", "C"} {
+		if err := store.StoreMessage(id, number, sentToPN.User, "old "+id, sentAt, false, "document", id+".pdf", "", "/v/"+id, make([]byte, 32), []byte("h"), []byte("e"), 9); err != nil {
+			t.Fatal(err)
+		}
+	}
+	document := &waProto.Message{DocumentMessage: &waProto.DocumentMessage{Caption: proto.String("old C"), FileName: proto.String("C.pdf"), DirectPath: proto.String("/v/new"),
+		MediaKey: make([]byte, 32), FileSHA256: []byte("h"), FileEncSHA256: []byte("e"), FileLength: proto.Uint64(9)}}
+	handleMessage(client, store, liveEvent("E", sentChat, sentChat, editOf("A", text("new A"))), waLog.Noop)
+	handleMessage(client, store, liveEvent("D", sentToPN, sentToPN, revokeOf("B", sentToPN)), waLog.Noop)
+	syncHistory(client, store, sentChat, historyItem("A", types.EmptyJID, text("old A")))
+	want("A "+number+" new A edited", "B "+number+" old B deleted", "C "+number+" old C ")
+	said := make(chan string, 1)
+	handleMessage(client, store, liveEvent("C", sentChat, sentChat, document), spoken{waLog.Noop, said})
+	want("A "+number+" new A edited", "B "+number+" old B deleted", "C "+number+" old C ")
+	if warning := <-said; !strings.Contains(warning, "not connected") && !strings.Contains(warning, "websocket") {
+		t.Errorf("the automatic download did not find the message: %s", warning)
+	}
+
+	// They also stored the copy from a history a second time.
+	storeTestFile(t, store, "C")
+	for _, chat := range []types.JID{sentChat, sentToPN} {
+		if got := storedChat(client, store, "C", chat); got != chat {
+			t.Errorf("the message asked for is in %s, got the one in %s", chat, got)
+		}
+	}
+	if _, err := store.db.Exec("DELETE FROM messages WHERE chat_jid = ?", hidden); err != nil {
+		t.Fatal(err)
+	}
+
+	// The phone answers with the id it uses itself.
+	for _, chat := range []types.JID{sentChat, sentToPN} {
+		handleMediaRetry(client, store, &events.MediaRetry{MessageID: "C", ChatID: chat, Error: &events.MediaRetryError{Code: 2}}, spoken{waLog.Noop, said})
+		if warning := <-said; strings.Contains(warning, "unknown message") {
+			t.Errorf("answer for %s: %s", chat, warning)
+		}
+	}
+}
+
+// spoken passes warnings on.
+type spoken struct {
+	waLog.Logger
+	said chan<- string
+}
+
+func (s spoken) Warnf(msg string, args ...any) { s.said <- fmt.Sprintf(msg, args...) }
 
 // WhatsApp announces a history once, so it may only be forgotten when it can never come.
 func TestOnlyAHistoryThatCanNeverComeIsGivenUp(t *testing.T) {

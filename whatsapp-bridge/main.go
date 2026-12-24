@@ -1086,21 +1086,21 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// one of mine in the chat of the list. msg keeps the list, because whatsmeow needs it
 	// to read an encrypted edit.
 	if msg.Info.IsIncomingBroadcast() && !msg.Info.IsFromMe {
-		chat = historySyncChat(context.Background(), client.Store.LIDs, msg.Info.Sender.ToNonAD())
+		chat = msg.Info.Sender.ToNonAD()
 	}
-	chatJID := chat.String()
+	chat = historySyncChat(context.Background(), client.Store.LIDs, chat)
 	// Skip WhatsApp Status/Stories (status@broadcast): not a real chat, and it
 	// spams sender-key decrypt errors and clutters the DB with story media.
-	if chatJID == "status@broadcast" {
+	if chat == types.StatusBroadcastJID {
 		return nil
 	}
 
-	kind, mediaBytes, err := fileMessage(client, messageStore, msg, chatJID, func() error {
+	kind, mediaBytes, err := fileMessage(client, messageStore, msg, chat, func(chat types.JID) error {
 		// Update chat in database with the message timestamp (keeps last message time
 		// updated). Only for messages we actually store, so a reaction/edit with no
 		// stored content doesn't float an empty chat to the top of the list.
-		name := GetChatName(client, messageStore, chat, chatJID, nil, msg.Info.Sender.User)
-		return messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
+		name := GetChatName(client, messageStore, chat, chat.String(), nil, msg.Info.Sender.User)
+		return messageStore.StoreChat(chat.String(), name, msg.Info.Timestamp)
 	})
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
@@ -1124,7 +1124,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// off the event path). Live messages only — history-sync media is usually
 	// already expired. See eagerDownloadEnabled for the why.
 	if wantsAutomaticDownload(msg, mediaBytes) {
-		downloadAutomatically(client, messageStore, msg.Info.ID, chatJID, logger)
+		downloadAutomatically(client, messageStore, msg.Info.ID, storedChat(client, messageStore, msg.Info.ID, chat).String(), logger)
 	}
 	return nil
 }
@@ -1133,7 +1133,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 // edit or deletion it carries. It calls makeChat before it adds a row, and returns what
 // kind of message it was, "" if there was nothing to store, and the declared size
 // of a newly stored file.
-func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chatJID string, makeChat func() error) (kind string, mediaBytes uint64, err error) {
+func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chat types.JID, makeChat func(types.JID) error) (kind string, mediaBytes uint64, err error) {
 	// REVOKE is the zero value, so a message without this part would match too.
 	if revoke := msg.Message.GetProtocolMessage(); revoke.GetKey() != nil && revoke.GetType() == waProto.ProtocolMessage_REVOKE {
 		author := msg.Info.Sender
@@ -1143,6 +1143,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 			}
 		}
 		id := revoke.GetKey().GetID()
+		chatJID := storedChat(client, messageStore, id, chat).String()
 		found, err := messageStore.MarkDeleted(id, chatJID, storedSender(client, messageStore, id, chatJID, author, false))
 		if err != nil || !found {
 			return "", 0, err
@@ -1155,6 +1156,8 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		return "", 0, err
 	}
 	id := msg.Info.ID
+	chat = storedChat(client, messageStore, id, chat)
+	chatJID := chat.String()
 	content := extractTextContent(msg.Message)
 	mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
@@ -1177,7 +1180,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		filename = uniqueMediaFilename(id, filename)
 	}
 
-	if err := makeChat(); err != nil {
+	if err := makeChat(chat); err != nil {
 		return "", 0, err
 	}
 	err = messageStore.StoreMessage(id, chatJID, sender, content, msg.Info.Timestamp, msg.Info.IsFromMe,
@@ -1217,6 +1220,23 @@ func resolveEdit(client *whatsmeow.Client, msg *events.Message) (bool, error) {
 		edited = true
 	}
 	return edited, nil
+}
+
+// storedChat returns the chat that already has this message, or the given one. A message is
+// under the phone number of a person if their LID was not known when it came, and in
+// stores of earlier versions.
+func storedChat(client *whatsmeow.Client, messageStore *MessageStore, id string, chat types.JID) types.JID {
+	other, err := client.Store.GetAltJID(context.Background(), chat)
+	if err != nil || other.IsEmpty() {
+		return chat
+	}
+	var found string
+	err = messageStore.db.QueryRow("SELECT chat_jid FROM messages WHERE id = ? AND chat_jid IN (?, ?) ORDER BY chat_jid = ? DESC",
+		id, chat.String(), other.String(), chat.String()).Scan(&found)
+	if err != nil || found == chat.String() {
+		return chat
+	}
+	return other
 }
 
 // storedSender returns the sender the way the stored copy of this message has it,
@@ -1556,8 +1576,8 @@ func requestMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, mes
 // path (which reads direct_path/media_key/hashes back out and writes the file to
 // store/<chat with : -> _>/<stored filename>).
 func handleMediaRetry(client *whatsmeow.Client, messageStore *MessageStore, evt *events.MediaRetry, logger waLog.Logger) {
-	chatJID := evt.ChatID.String()
 	messageID := evt.MessageID
+	chatJID := storedChat(client, messageStore, messageID, evt.ChatID).String()
 
 	// The media key is intrinsic to the file and is what we requested the retry
 	// with; it's required to decrypt the notification.
@@ -2580,7 +2600,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				kind := ""
 				evt, err := parseHistoryMessage(client, jid, msg.Message)
 				if err == nil {
-					kind, _, err = fileMessage(client, messageStore, evt, chatJID, func() error { return nil })
+					kind, _, err = fileMessage(client, messageStore, evt, jid, func(types.JID) error { return nil })
 				}
 				if errors.Is(err, errNotSaved) {
 					return err
@@ -2871,8 +2891,8 @@ type lidForPN interface {
 	GetLIDForPN(ctx context.Context, pn types.JID) (types.JID, error)
 }
 
-// historySyncChat files a phone-number conversation under the contact's LID when
-// one is known: live messages for that contact arrive under the LID.
+// historySyncChat files a phone-number conversation, live or from history, under the
+// contact's LID when one is known: most messages for that contact arrive under the LID.
 func historySyncChat(ctx context.Context, lids lidForPN, jid types.JID) types.JID {
 	if jid.Server != types.DefaultUserServer {
 		return jid
