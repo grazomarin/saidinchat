@@ -2633,6 +2633,34 @@ func TestAMessageThatCannotBeSavedIsNotConfirmed(t *testing.T) {
 	}
 }
 
+// The MCP server reads names from whatsapp.db, and whatsmeow reads and writes it all the time.
+func TestReadingTheLoginHoldsUpNoMessage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("store", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	container, err := openSession(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	reader, err := sql.Open("sqlite", storeDSN("whatsapp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	rows, err := reader.Query("SELECT name FROM sqlite_master")
+	if err != nil || !rows.Next() {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	lid, number := types.NewJID("99990001", types.HiddenUserServer), types.NewJID("15550001", types.DefaultUserServer)
+	if err := container.LIDMap.PutLIDMapping(context.Background(), lid, number); err != nil {
+		t.Errorf("not saved while someone reads: %v", err)
+	}
+}
+
 // When whatsapp.db takes no writes, whatsmeow cannot read messages and only logs it.
 func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 	ctx := context.Background()

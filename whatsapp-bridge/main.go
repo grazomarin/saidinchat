@@ -91,11 +91,13 @@ func makeStoreDir() error {
 }
 
 // storeDSN is the SQLite address of a file in the store. _time_format keeps times
-// in the form that existing stores and the MCP server use.
+// in the form that existing stores and the MCP server use. WAL: someone reading does not
+// hold up an arriving message, and saving waits far less for the disk. In the other mode a
+// busy disk can keep a file locked until _busy_timeout, which stops the bridge.
 func storeDSN(file string) string {
 	path := filepath.ToSlash(filepath.Join(storeDir(), file))
 	return "file:" + strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path) +
-		"?_foreign_keys=on&_busy_timeout=10000&_time_format=sqlite"
+		"?_foreign_keys=on&_busy_timeout=10000&_time_format=sqlite&_journal_mode=WAL"
 }
 
 // openSession opens the login of the linked device. Its transactions read before they
@@ -137,9 +139,7 @@ func NewMessageStore() (*MessageStore, error) {
 	}
 
 	// Open SQLite database for messages
-	// WAL: someone reading does not hold up an arriving message, and a first
-	// history sync is several times faster.
-	db, err := sql.Open("sqlite", storeDSN("messages.db")+"&_journal_mode=WAL")
+	db, err := sql.Open("sqlite", storeDSN("messages.db"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
