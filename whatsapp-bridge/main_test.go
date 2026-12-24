@@ -2817,3 +2817,12 @@ func TestHistoryUsesTheIdsItBrings(t *testing.T) {
 		editOf("OLD0", text("7 Main St"))), waLog.Noop)
 	wantStored(t, store, "OLD0", "200000000000000|7 Main St||edited")
 }
+
+// A setting that never reached the bridge would otherwise go unnoticed.
+func TestTheStartSaysWhetherSendingIsOn(t *testing.T) {
+	for value, want := range map[string]string{"": "Sending is on", "0": "Sending is on", "1": "Sending is off"} {
+		if _, said := startBridge(t, "WHATSAPP_READ_ONLY="+value); strings.Count(said, "Sending is") != 1 || !strings.Contains(said, want) {
+			t.Errorf("WHATSAPP_READ_ONLY=%q: %q is not in the output:\n%s", value, want, said)
+		}
+	}
+}

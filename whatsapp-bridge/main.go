@@ -1901,6 +1901,11 @@ func run() int {
 	// Set up logger
 	logger := waLog.Logger(safeLogger{waLog.Stdout("Client", "INFO", true)})
 	logger.Infof("Starting WhatsApp client...")
+	if readOnly() {
+		fmt.Println("Sending is off (WHATSAPP_READ_ONLY)")
+	} else {
+		fmt.Println("Sending is on (WHATSAPP_READ_ONLY=1 turns it off)")
+	}
 
 	port, err := restPort()
 	if err != nil {
