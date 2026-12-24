@@ -108,7 +108,7 @@ WHATSAPP_STORE="$HOME/whatsapp-second" WHATSAPP_BRIDGE_PORT=8091 ./whatsapp-brid
 
 In PowerShell, run `$env:WHATSAPP_STORE = "$HOME\whatsapp-second"` and `$env:WHATSAPP_BRIDGE_PORT = "8091"` before you start the bridge.
 
-The commands on its page already have both settings in them. Only change the name `whatsapp` in them to another one, such as `whatsapp-second`, because your agent already uses the first name.
+The commands on its page already include both settings. You only have to change the name `whatsapp` to another one, such as `whatsapp-second`, because your agent already uses the first.
 
 ## One server for many sessions
 
