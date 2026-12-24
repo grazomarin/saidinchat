@@ -20,6 +20,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
+from mcp.types import Implementation
 
 import shared
 
@@ -266,6 +267,31 @@ class StartTest(unittest.IsolatedAsyncioTestCase):
             names = {tool.name for tool in (await client.list_tools()).tools}
         self.assertLessEqual({"read_chat", "list_messages", "send_message", "transcribe_chat"}, names)
         self.assertEqual(len(names), 15)
+
+
+class NameOfTheAgentTest(unittest.IsolatedAsyncioTestCase):
+    """The bridge's page for linking says which agent has connected."""
+
+    async def connect(self, server, name="claude-code"):
+        async with Client(server, client_info=Implementation(name=name, version="1")) as client:
+            await client.list_tools()
+            await client.list_tools()
+
+    async def test_the_bridge_hears_every_name_once(self):
+        heard = []
+        server = MCPServer("test", middleware=[shared.introduce(heard.append)])
+        for name in ("claude-code", "claude-code", "codex-mcp-client"):
+            await self.connect(server, name)
+        for _ in range(100):
+            if len(heard) == 2:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(sorted(heard), ["claude-code", "codex-mcp-client"])
+
+    async def test_the_agent_does_not_wait_for_it(self):
+        started = time.monotonic()
+        await self.connect(MCPServer("test", middleware=[shared.introduce(lambda name: time.sleep(3))]))
+        self.assertLess(time.monotonic() - started, 2)
 
 
 if __name__ == "__main__":

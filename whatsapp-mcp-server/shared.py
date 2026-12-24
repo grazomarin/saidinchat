@@ -34,6 +34,21 @@ async def keep_alive(ctx, call_next):
         beating.cancel()
 
 
+def introduce(tell):
+    """Middleware that gives tell() the name of every client, once each. It waits until the client asks
+    for the tools: some only knock to see whether the server starts."""
+    met = set()
+
+    async def middleware(ctx, call_next):
+        client = getattr(ctx.session.client_params, "client_info", None) if ctx.method == "tools/list" else None
+        if client and client.name not in met:
+            met.add(client.name)
+            threading.Thread(target=tell, args=(client.name,), daemon=True).start()
+        return await call_next(ctx)
+
+    return middleware
+
+
 def read_only():
     """Whether the user turned sending off. readOnly in the bridge's main.go reads it the same way."""
     return os.environ.get("WHATSAPP_READ_ONLY", "").strip().lower() not in ("", "0", "false", "no", "off")

@@ -983,6 +983,14 @@ def direct(method: str, url: str, **options) -> requests.Response:
         return session.request(method, url, **options)
 
 
+def tell_bridge_agent(name: str) -> None:
+    """While somebody links their account, the bridge's page waits for this to say that the agent is there."""
+    try:
+        direct("POST", f"{WHATSAPP_API_BASE_URL}/agent", json={"name": name}, headers=bridge_headers(), timeout=(.5, 2))
+    except requests.RequestException:
+        pass
+
+
 def other_store() -> str:
     """What a 401 from the bridge means."""
     return ("the bridge and this server do not share the same store folder. This server uses "

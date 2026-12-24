@@ -19,11 +19,11 @@ class FakeBridge:
     """Answers every call with `status` and `body`, and keeps the Authorization header of each."""
 
     def __init__(self, test):
-        self.seen, self.status, self.body = [], 200, {"success": True, "message": "ok", "path": "/some/file"}
+        self.seen, self.asked, self.status, self.body = [], [], 200, {"success": True, "message": "ok", "path": "/some/file"}
 
         class Handler(BaseHTTPRequestHandler):
             def answer(handler):
-                handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+                self.asked.append((handler.path, handler.rfile.read(int(handler.headers.get("Content-Length") or 0)).decode()))
                 self.seen.append(handler.headers.get("Authorization"))
                 body = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
                 handler.send_response(self.status)
@@ -88,6 +88,13 @@ class TokenTest(unittest.TestCase):
                 self.token("")
                 call()
                 self.assertEqual(self.bridge.seen, ["Bearer first", "Bearer second", None, None])
+
+    def test_the_name_of_the_agent(self):
+        self.token("first")
+        whatsapp.tell_bridge_agent("claude-code")
+        self.assertEqual((self.bridge.asked, self.bridge.seen), ([("/api/agent", '{"name": "claude-code"}')], ["Bearer first"]))
+        with mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", "http://127.0.0.1:9/api"):
+            whatsapp.tell_bridge_agent("claude-code")  # nobody there, and nobody has to know
 
     def test_neither_a_proxy_nor_a_netrc_file_comes_between(self):
         proxy = FakeBridge(self)  # last, so it holds the address of the "bridge"; the real one goes back below
