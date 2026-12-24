@@ -2214,6 +2214,18 @@ func TestCtrlCDoesNotWaitForTheNamesOfChats(t *testing.T) {
 	}
 }
 
+func TestAConnectedBridgeStays(t *testing.T) {
+	usual := connectTimeout
+	defer func() { connectTimeout = usual }()
+	connectTimeout = 200 * time.Millisecond
+	connected, stop := make(chan struct{}, 1), make(chan os.Signal, 1)
+	connected <- struct{}{}
+	time.AfterFunc(3*connectTimeout, func() { stop <- os.Interrupt })
+	if code := waitForEnd(waLog.Noop, &fakeLink{}, nil, nil, connected, nil, stop, nil); code != 0 {
+		t.Errorf("exit code %d, want to stay until Ctrl+C", code)
+	}
+}
+
 // Whatever starts the bridge again after exit code 1 would connect during the ban.
 func TestABanIsNotCutShort(t *testing.T) {
 	const ban = time.Second
@@ -2636,7 +2648,12 @@ func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 	}
 	client, endings := whatsmeow.NewClient(container.NewDevice(), waLog.Noop), make(chan ending, 4)
 	store := newTestStore(t)
-	listen(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)
+	var handle whatsmeow.EventHandlerWithSuccessStatus
+	register := func(handler whatsmeow.EventHandlerWithSuccessStatus) uint32 {
+		handle = handler
+		return 1
+	}
+	listen(client, register, store, container, waLog.Noop, make(chan struct{}, 1), endings)
 	if !client.EnableDecryptedEventBuffer {
 		t.Error("whatsmeow cannot read a message a second time")
 	}
@@ -2654,7 +2671,7 @@ func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 	if err := container.PutDevice(ctx, device); err != nil {
 		t.Fatal(err)
 	}
-	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.PairSuccess{})
+	handle(&events.PairSuccess{})
 
 	read := func(hash byte, failure error) error {
 		if buffered, err := device.EventBuffer.GetBufferedEvent(ctx, [32]byte{hash}); err != nil || buffered != nil {
@@ -2695,14 +2712,32 @@ func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 		t.Errorf("ending %+v", end)
 	}
 
-	// A logout deletes the device. That has its own ending.
-	if _, err := db.Exec("PRAGMA query_only = OFF"); err != nil {
+	// Before it reads a message, whatsmeow looks for the text from an earlier attempt.
+	if _, err := db.Exec("PRAGMA query_only = OFF; ALTER TABLE whatsmeow_event_buffer RENAME TO gone"); err != nil {
 		t.Fatal(err)
 	}
+	if err := read(4, nil); !errors.Is(err, whatsmeow.ErrEventBufferDB) || len(endings) != 1 {
+		t.Fatalf("err = %v, %d endings", err, len(endings))
+	}
+	<-endings
+	if _, err := db.Exec("ALTER TABLE gone RENAME TO whatsmeow_event_buffer"); err != nil {
+		t.Fatal(err)
+	}
+
+	// What the handler says about messages.db has to reach whatsmeow as well.
+	if _, err := store.db.Exec("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	if handle(liveEvent("M", sentChat, sentChat, text("x"))) || len(endings) != 1 {
+		t.Fatalf("confirmed a message that is not stored, or %d endings", len(endings))
+	}
+	<-endings
+
+	// A logout deletes the device. That has its own ending.
 	if err := container.DeleteDevice(ctx, device); err != nil {
 		t.Fatal(err)
 	}
-	if err := read(4, nil); err == nil || len(endings) != 0 {
+	if err := read(5, nil); err == nil || len(endings) != 0 {
 		t.Errorf("after a logout: err = %v, %d endings", err, len(endings))
 	}
 }

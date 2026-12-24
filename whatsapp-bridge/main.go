@@ -2068,7 +2068,7 @@ func run() int {
 
 	connected := make(chan struct{}, 1)
 	endings := make(chan ending, 4)
-	listen(client, messageStore, container, logger, connected, endings)
+	listen(client, client.AddEventHandlerWithSuccessStatus, messageStore, container, logger, connected, endings)
 
 	linked := client.Store.ID != nil
 	if out := os.Stdout.Fd(); !linked && !isatty.IsTerminal(out) && !isatty.IsCygwinTerminal(out) {
@@ -2120,8 +2120,10 @@ func run() int {
 }
 
 // listen has whatsmeow hand over what arrives, and confirm to WhatsApp only what is stored.
-func listen(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
-	connected chan<- struct{}, endings chan<- ending) {
+// register is AddEventHandlerWithSuccessStatus: for a handler that only listens, whatsmeow
+// confirms everything.
+func listen(client *whatsmeow.Client, register func(whatsmeow.EventHandlerWithSuccessStatus) uint32, messageStore *MessageStore,
+	container *sqlstore.Container, logger waLog.Logger, connected chan<- struct{}, endings chan<- ending) {
 	// The key of a message works only once, so whatsmeow has to keep the text of one that
 	// is not stored: WhatsApp will send the same message again.
 	client.EnableDecryptedEventBuffer = true
@@ -2131,7 +2133,7 @@ func listen(client *whatsmeow.Client, messageStore *MessageStore, container *sql
 	client.SynchronousAck = true
 	client.ManualHistorySyncDownload = true // see importHistories
 	watchSession(client.Store, endings)
-	client.AddEventHandlerWithSuccessStatus(eventHandler(client, messageStore, container, logger, connected, endings))
+	register(eventHandler(client, messageStore, container, logger, connected, endings))
 }
 
 // saved reports whether WhatsApp may forget what has just arrived. If the database takes
