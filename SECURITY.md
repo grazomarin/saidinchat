@@ -15,7 +15,7 @@ Everything stays in the store folder on your computer (`whatsapp-bridge/store/`,
 - `api-token`: the password for the bridge's local interface.
 - One folder per chat with its photos, voice notes and documents.
 
-If you link the wrong account and unlink it on the page, what came with it moves to a folder `store-other-account-…` beside the store. It stays there until you delete it.
+If you link the wrong account and unlink it right away, on the page or in the terminal, what came with it moves to a folder `store-other-account-…` beside the store, or inside it if there's no room beside it. It stays there until you delete it.
 
 The bridge's own output never holds the text of a message. An error in it can name a phone number, so look through it before you share it.
 
@@ -35,10 +35,12 @@ Anyone who can write to you can write text that tries to steer your assistant ("
 
 - **Turn sending off** if you only want to read: set `WHATSAPP_READ_ONLY=1` for the bridge and for the MCP server ([how](README.md#install)). The bridge says at the start whether sending is on or off.
 - Let your assistant ask before it uses `send_message`, `send_file` or `send_audio_message`. The tools are marked so that it can tell them apart.
-- `send_file` can send any file you can read, except the databases, the login and the token in the store folder. A copy of that folder, such as a backup, is not protected this way.
+- `send_file` can send any file you can read, except the databases, the login and the token in the store folder. A copy of that folder, such as a backup, is not protected this way, and neither is what an unlinked account left behind.
 
 ## Who can reach the local interfaces
 
 The bridge listens on `127.0.0.1` only. It refuses web pages and foreign host names, and asks for the token in `api-token`. The optional shared server (`main.py --http`) listens on `127.0.0.1` too and asks for `WHATSAPP_MCP_TOKEN`. A program that runs as your own user can read both tokens, so they do not protect you from malware.
 
-While you link your account, the bridge also serves a page for your browser, on a random port of `127.0.0.1`. The address that opens holds a key that works once. The page can show the name on your account, the last four digits of your number and the names of your newest chats. It can't read or send messages, and it doesn't get the token. It ends a minute after you close it, at the latest two hours after linking.
+While you link your account, the bridge also serves a page for your browser, on a random port of `127.0.0.1`. The page can link an account and unlink it again. It shows the name on the account, the last four digits of your number and the names of your newest chats. It can't read or send messages, and it doesn't get the token. Once you're linked, it ends a minute after you close it, at the latest after two hours.
+
+The address that opens holds a key that works once. On Linux, it also works only for your own user. On a Mac, someone else who is logged in at the same moment could see the address and open the page before you. Yours then says that it has been opened before.

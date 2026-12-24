@@ -11,24 +11,28 @@
 @font-face { font-family: "Page head"; font-weight: 700; src: url(inter-display-bold.woff2) format("woff2") }
 * { box-sizing: border-box; margin: 0 }
 html, body { height: 100% }
+html { scrollbar-gutter: stable; background: var(--ground) }
 body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 400 17px/1.5 "Page", Inter, system-ui, sans-serif }
 :root { --ground: #e9eef5; --ink: #17202e; --soft: #4b586b; --line: #ccd6e4; --row: #eef2f8; --bar: #dfe6f0; --accent: #b93a08; --mono: ui-monospace, "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace }
 button { font: inherit; color: inherit; cursor: pointer }
+a { color: inherit; text-underline-offset: 3px }
 :focus-visible { outline: 3px solid #f0894f; outline-offset: 3px; border-radius: 8px }
 
-.app { flex: 1; display: grid; grid-template-rows: auto 1fr; padding: 28px clamp(20px, 5vw, 64px) }
+/* Everything hangs from the top edge of the tile, which never changes its size, so that nothing jumps. */
+.app { --tile: min(86vw, max(330px, min(36vw, 60vh, 560px))); --top: max(28px, calc((100vh - var(--tile)) / 2 - 56px)); flex: 1; display: grid; grid-template-rows: auto 1fr; padding: 28px clamp(20px, 5vw, 64px) }
 .mark { display: flex; align-items: center; gap: 10px; font: 700 20px/1 "Page head", "Page", sans-serif }
 .mark svg { width: 28px; height: 28px }
-.stage { display: grid; grid-template-columns: minmax(0, 38em) auto; align-items: center; justify-content: center; gap: 40px clamp(40px, 7vw, 104px); padding: 28px 0 }
-h1 { font: 700 clamp(32px, 4.4vw, 60px)/1.08 "Page head", "Page", sans-serif; letter-spacing: -.015em; text-wrap: balance }
+.stage { display: grid; grid-template-columns: minmax(0, 38em) auto; align-items: start; align-content: start; justify-content: center; gap: 40px clamp(40px, 7vw, 104px); padding: var(--top) 0 28px }
+h1 { font: 700 clamp(32px, 4.4vw, 60px)/1.08 "Page head", "Page", sans-serif; letter-spacing: -.015em; text-wrap: balance; margin-top: -.12em }
+h1:focus { outline: 0 }
 .lead, .note, .after { text-wrap: pretty }
 .lead { font-size: 19px; margin: 14px 0 24px; color: var(--soft); max-width: 29em }
-.notice { max-width: 33em; margin: 16px 0 0; padding-left: 14px; border-left: 3px solid var(--accent) }
+.notice { max-width: 33em; margin: 16px 0 0; padding-left: 14px; border-left: 3px solid var(--accent); overflow-wrap: anywhere }
 .steps { list-style: none; padding: 0; margin: 26px 0 30px; display: grid; gap: 14px; font-size: clamp(19px, 1.75vw, 24px); line-height: 1.4; counter-reset: n }
 .steps li { display: grid; grid-template-columns: 32px 1fr; align-items: baseline }
 .steps li::before { content: counter(n); counter-increment: n; color: var(--accent); font: 700 20px/1 "Page head", "Page", sans-serif }
 b { font-weight: 600 }
-.note { color: var(--soft); max-width: 33em; font-size: 16px }
+.note { color: var(--soft); max-width: 33em; font-size: 16px; overflow-wrap: anywhere }
 .other { margin-top: 14px; font-size: 16px }
 .quiet { background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px }
 .agents { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px }
@@ -46,38 +50,49 @@ b { font-weight: 600 }
 .main { background: var(--accent); color: #fff; border: 0; border-radius: 999px; font-weight: 600; font-size: 18px; padding: 16px 26px }
 
 [hidden] { display: none !important } /* the panel is a flex box otherwise */
-.tile { position: relative; width: min(86vw, max(330px, min(36vw, 60vh, 560px))); aspect-ratio: 1; background: #fff; border-radius: 22px; overflow: hidden; view-transition-name: tile }
+.tile { position: relative; width: var(--tile); aspect-ratio: 1; background: #fff; border-radius: 22px; overflow: hidden; view-transition-name: tile; container-type: inline-size }
 .tile canvas, .panel { position: absolute; inset: 0; width: 100%; height: 100% }
 .panel { padding: 22px 22px 0; display: flex; flex-direction: column }
 .panel > .main { margin: auto }
 .who { height: 62px; display: flex; gap: 12px; align-items: flex-start; flex: none }
 .face { width: 44px; height: 44px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 600; flex: none }
-.who span + span { min-width: 0 }
+.who span + span { min-width: 0; flex: 1 }
 .who b { display: block; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.who small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .who small, .sum { font-size: 15px; color: var(--soft) }
-.who button { margin-left: auto; font-size: 15px; color: var(--soft); white-space: nowrap; padding: 10px 0 10px 8px }
-.rows { list-style: none; padding: 0; display: grid; gap: 6px }
+.who button { font-size: 15px; color: var(--soft); white-space: nowrap; padding: 10px 0 10px 8px }
+@container (max-width: 380px) { .wide { display: none } }
+.rows { list-style: none; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px }
 .rows li { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; border-radius: 11px; background: var(--row) }
 .rows b { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .rows i { font-style: normal; margin-left: auto; color: var(--soft); font-size: 15px; white-space: nowrap; font-feature-settings: "tnum" }
 .sum { position: absolute; left: 22px; right: 22px; bottom: 15px; text-align: center; font-feature-settings: "tnum" }
-.letters { position: absolute; inset: 0; display: flex; gap: .5em; align-items: center; justify-content: center; font: 700 clamp(40px, 5vw, 68px)/1 var(--mono); letter-spacing: .06em }
+.letters { position: absolute; inset: 0; display: flex; gap: 6px; align-items: center; justify-content: center }
+.letters i { width: clamp(30px, 8.4vw, 46px); height: 64px; border-radius: 9px; background: var(--row); display: grid; place-items: center; font: 700 clamp(28px, 7vw, 38px)/1 var(--mono) }
+.letters i:nth-child(4) { margin-right: 14px }
+.letters[data-is=coming] i { animation: coming 1.2s ease-in-out infinite alternate }
+.letters[data-is=old] i { color: #a4b0c2 }
+@keyframes coming { to { background: #d9e2ee } }
+.said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 
 /* nothing to scan any more */
 .app[data-view=alone] .stage { grid-template-columns: minmax(0, 38em) }
 .app[data-view=alone] .tile { display: none }
 
 /* linking with the phone number: everything in one column, the code on top */
-.app[data-view=phone] .stage { grid-template-columns: minmax(0, 40em); justify-items: center; align-content: center; gap: 24px; text-align: center }
+.app[data-view=phone] .stage { grid-template-columns: minmax(0, 40em); justify-items: center; gap: 24px; text-align: center; padding-top: max(20px, calc(50vh - 340px)) }
+.app[data-view=phone] h1 { font-size: clamp(28px, 3.6vw, 46px) }
+.app[data-view=phone] .rest { width: 100% }
 .app[data-view=phone] .side { display: contents }
 .app[data-view=phone] .head { order: -2 }
 .app[data-view=phone] .tile { order: -1; width: min(500px, 88vw); aspect-ratio: auto; height: 132px }
-.app[data-view=phone] .steps { text-align: left; margin: 24px 0 6px }
+.app[data-view=phone] .steps { text-align: left; width: fit-content; margin: 12px auto 6px }
 .num label { display: block; margin-bottom: 8px; color: var(--soft); font-size: 16px }
 .num div { display: flex; gap: 10px; justify-content: center }
 .num input { font: inherit; font-size: 20px; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 11px; padding: 9px 14px; width: min(13em, 56vw) }
 .num .copy { width: 116px; height: 50px; background: var(--ink); color: #fff }
-.num p { margin-top: 8px; color: #a32c05 }
+.num .copy:disabled { opacity: .55; cursor: default }
+.num p { height: 52px; padding-top: 6px; font-size: 16px; line-height: 1.4; color: #a32c05; text-wrap: balance } /* there is room for two lines from the start */
 
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }
@@ -87,7 +102,8 @@ dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px
 
 .in { animation: in .42s cubic-bezier(.2, .8, .3, 1) both }
 @keyframes in { from { opacity: 0; transform: translateY(12px) } }
-@media (max-width: 900px) { .stage { grid-template-columns: minmax(0, 1fr); justify-items: center } .tile { order: -1 } }
+@media (max-width: 900px) { .app { --top: 28px } .stage { grid-template-columns: minmax(0, 1fr); justify-items: center } .side { width: 100% } .tile { order: -1 } }
+@media (max-width: 560px) { .num p { height: 76px } }
 @media (prefers-reduced-motion: reduce) { *, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: .01s !important; transition-duration: .01s !important } }
 </style>
 </head>
@@ -99,6 +115,7 @@ dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px
     <div class="tile"><canvas role="img" aria-label="QR code to scan with WhatsApp"></canvas><div class="panel" hidden></div></div>
   </main>
 </div>
+<p class="said" role="status"></p>
 <dialog></dialog>
 <noscript>This page needs JavaScript. Without it, press Enter in the terminal and link there.</noscript>
 <script nonce="__NONCE__">
@@ -130,29 +147,30 @@ async function act(what, more = {}) {
 }
 
 // So that the page survives being loaded again. Some browsers forbid it.
-function remembered(key) {
-  try { return key ? sessionStorage.setItem("session", key) : sessionStorage.getItem("session") } catch { return null }
+function remembered(name, value) {
+  try { return value ? sessionStorage.setItem(name, value) : sessionStorage.getItem(name) } catch { return null }
 }
 
 async function follow() {
   const key = location.hash.slice(1);
   history.replaceState(null, "", location.pathname); // the key must not stay in the address bar
   try {
-    session = remembered();
+    session = remembered("session");
     if (key) {
       const answer = await fetch("/session", { method: "POST", headers: { "X-Link-Key": key } });
-      if (answer.ok) remembered(session = (await answer.json()).session);
+      if (answer.ok) remembered("session", session = (await answer.json()).session);
     }
     if (!session) return show({ step: "used" });
     for (let misses = 0; ;) {
       try {
-        const answer = await call(`/state?after=${state.v}&seen=${document.hidden ? 0 : 1}`, { signal: AbortSignal.timeout(30000) });
+        const answer = await call(`/state?after=${misses ? -1 : state.v}&seen=${document.hidden ? 0 : 1}`, { signal: AbortSignal.timeout(30000) });
         if (answer.ok) show(await answer.json());
         misses = 0;
+        if (state.over) return show({ ...state, step: "gone", was: "linked" }); // the page ends here, and the bridge goes on
       } catch (error) {
         if (error.message === "not this page") return show({ step: "used" });
-        if (++misses === 3) return show({ ...state, step: "gone" });
-        await new Promise(done => setTimeout(done, 700));
+        if (++misses === 3) show({ ...state, step: "gone", was: state.step });
+        await new Promise(done => setTimeout(done, misses < 3 ? 700 : 2000));
       }
     }
   } catch { show({ step: "gone" }) }
@@ -165,14 +183,16 @@ document.addEventListener("visibilitychange", () => document.hidden || session &
 const how = `<ol class="steps"><li><span>Open <b>WhatsApp</b> on your phone</span></li><li><span>Go to <b>Linked devices</b>, then <b>Link a device</b></span></li><li><span>Point it at this code</span></li></ol>`;
 const risk = `<p class="note">saidinchat is unofficial, and WhatsApp can ban accounts for using tools like it. <button class="quiet" data-open="read">Read this before you link</button></p>`;
 const byNumber = `<p class="other"><button class="quiet" data-view="phone">Can’t scan it? Use your phone number</button></p>`;
-const typing = `<form class="num"><label for="number">Your number, with the country code</label><div><input id="number" type="tel" autocomplete="tel" placeholder="+1 555 014 2890" required><button class="copy" data-t="get"></button></div><p role="alert"></p></form>
+const typing = `<form class="num"><label for="number">Your number, with the country code</label><div><input id="number" type="tel" autocomplete="tel" placeholder="+1 555 014 2890" required><button class="copy">Get a code</button></div><p role="alert"></p></form>
 <ol class="steps"><li><span>In <b>WhatsApp</b>, go to <b>Linked devices</b> › <b>Link a device</b></span></li><li><span>Tap <b>Link with phone number instead</b></span></li><li><span>Type this code. It doesn’t come as a text message.</span></li></ol><p class="other"><button class="quiet" data-do="scan">Scan a code instead</button></p>`;
-const AGENTS = { claude: ["Claude Code", "Paste it into a second terminal, then start Claude Code."], codex: ["Codex", "Paste it into a second terminal, then start Codex."], other: ["Another agent", "Add it to your agent’s MCP servers and restart the agent."] };
-let agent = "claude", view = "code";
+const README = `<a href="https://github.com/grazomarin/saidinchat#install" target="_blank" rel="noopener">README</a>`;
+const TWO = `<a href="https://github.com/grazomarin/saidinchat/blob/main/docs/keep-it-running.md#use-two-accounts" target="_blank" rel="noopener">two accounts</a>`;
+const AGENTS = { claude: ["Claude Code", shell => `Paste it into ${shell}, then start Claude Code.`], codex: ["Codex", shell => `Paste it into ${shell}, then start Codex.`], other: ["Another agent", () => "Add it to your agent’s MCP servers and restart the agent."] };
+let agent = "claude";
 
 function commands() {
-  if (!state.commands) return el(`<p class="note">Your agent needs one command. It’s in step 3 of the <a href="https://github.com/grazomarin/saidinchat#install" target="_blank" rel="noopener">README</a>.</p>`);
-  const part = el(`<div class="agents"><div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><button class="copy" data-copy>Copy</button></div><div class="cmd"><code></code></div><p class="after">${AGENTS[agent][1]}</p>`);
+  if (!state.commands) return el(`<p class="note">Your agent needs one command. It’s in step 3 of the ${README}.</p>`);
+  const part = el(`<div class="agents"><div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><button class="copy" data-copy>Copy</button></div><div class="cmd"><code></code></div><p class="after">${AGENTS[agent][1](state.commands.shell || "a second terminal")}</p>`);
   // Lines break between words only, not after the dashes of an option.
   for (const [i, line] of state.commands[agent].split("\n").entries()) {
     if (i) $("code", part).append("\n");
@@ -187,28 +207,32 @@ function commands() {
 
 const sentence = text => /[.!?]$/.test(text) ? text : text + "."; // the terminal's lines end without one
 
+// Whoever wants to type the number stays there until a phone has agreed, whatever happens to the code.
+let typed = false;
+const byPhone = () => (typed || state.by_number) && ["scan", "starting", "phone", "expired"].includes(state.step) || (typed || state.by_number) && state.step === "problem" && state.problem.retry;
+
 // side gives what stands beside the tile: a key that changes when it has to be drawn anew, the
 // headline, a line under it and the rest.
 function side() {
   const s = state, saved = s.again && words.count(s.again.messages, "saved message is", "saved messages are");
+  if (byPhone()) return ["phone", "Link with your phone number", "", typing];
   switch (s.step) {
-    case "scan": case "starting": case "expired":
-      if (view === "phone") break;
-      if (s.again) return ["again", "Link this computer again", `Your ${saved} still here. Scan with the same account${s.again.ending ? `, the one ending in ${s.again.ending}` : ""}.`, how + byNumber];
-      return ["scan", "Link your WhatsApp", "", how + risk + byNumber];
-    case "phone": break;
     case "linking": return ["linking", "Almost there", "Keep WhatsApp open on your phone.", ""];
     case "linked":
       if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
-      return ["linked" + agent, "You’re linked", "Your chats are coming in. You can connect your agent right away.", commands];
-    case "other": return ["other", "That’s another account", `This folder holds the messages of the number ending in ${s.again?.ending}. You used the one ending in ${s.account?.ending}, so nothing was linked.`, `<p class="note">To link the other account as well, start a second bridge with <b>WHATSAPP_STORE</b> set to a folder of its own.</p>`];
+      return ["linked" + agent, "You’re linked", !s.commands ? "" : s.again ? "If your agent was connected before, it works again. If not, connect it now." : "Now connect your agent.", commands];
+    case "other": return ["other", "That’s another account", `This folder holds the messages of the number ending in ${s.again?.ending}. You used the one ending in ${s.account?.ending}, so nothing was linked.`,
+      () => el(`<p class="note">To switch to that one, stop the bridge, rename the folder <b data-t="store"></b> and start it again. You can also use ${TWO} side by side.</p>`, { store: s.store || "store" })];
     case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
-    case "used": return ["used", "This page has expired", "Stop the bridge with Ctrl+C in the terminal and start it again. A new page opens.", ""];
-    case "gone": return s.account ? ["gone", "You can close this page", "Your account is linked. Everything else happens between the bridge and your agent.", ""]
-      : s.problem && !s.problem.retry ? ["problem" + s.problem.text, "The bridge can’t go on", sentence(s.problem.text), ""] // it has ended since
-      : ["gone", "The bridge has stopped", "Start it again in the terminal. A new page opens.", ""];
+    case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
+    case "gone":
+      if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
+      if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
+      if (s.was === "problem" && !s.problem.retry) return ["problem" + s.problem.text, "The bridge can’t go on", sentence(s.problem.text), ""]; // it has ended since
+      return ["gone", "The bridge has stopped", "Start it again in the terminal. A new page opens.", ""];
   }
-  return ["phone", "Link with your phone number", "", typing];
+  if (s.again) return ["again", "Link this computer again", `Your ${saved} still here. Scan with the same account${s.again.ending ? `, the one ending in ${s.again.ending}` : ""}.`, how + byNumber];
+  return ["scan", "Link your WhatsApp", "", how + risk + byNumber];
 }
 
 // ---- the tile ----
@@ -327,7 +351,7 @@ function fill() {
   for (const chat of state.chats || []) {
     let row = listed.get(chat.id);
     if (!row && listed.size < room) {
-      row = el(`<li class="in"><b></b><i></i></li>`).firstChild;
+      row = el(`<li class="in"><b dir="auto"></b><i></i></li>`).firstChild;
       row.style.animationDelay = `${list.waiting = Math.max(0, (list.waiting || 0) - (performance.now() - (list.at || 0))) + 110}ms`;
       list.at = performance.now();
       list.append(row);
@@ -337,17 +361,19 @@ function fill() {
     $("b", row).textContent = chat.name;
     $("i", row).textContent = chat.voice ? words.count(chat.voice, "voice note", "voice notes") : words.count(chat.messages, "message", "messages");
   }
+  [...list.children].forEach((row, i) => row.hidden = i >= room); // the window may have become smaller
 }
 
 let late; // for a phone that takes its time
 function tile() {
   const s = state;
-  const scanned = ["linking", "linked"].includes(s.step) || s.step === "gone" && s.account;
+  const scanned = ["linking", "linked"].includes(s.step) || s.step === "gone" && ["linking", "linked"].includes(s.was);
   const button = s.step === "problem" && s.problem.retry ? "Try again" : s.step === "expired" || s.step === "other" ? "Show a new code" : "";
-  const kind = scanned ? "account" : button || (s.step === "phone" || view === "phone" ? "phone" : s.qr && s.step === "scan" ? "code" : "empty");
+  const kind = scanned ? "account" : byPhone() ? "phone" : button || (s.qr && s.step === "scan" ? "code" : "empty");
   const fresh = kind !== tile.kind;
   tile.kind = kind;
   canvas.hidden = kind === "phone";
+  canvas.ariaHidden = kind !== "code";
   if (fresh && kind !== "account") { stopPlaying(); listed.clear(); clearTimeout(late) }
   panel.hidden = kind === "code" || kind === "empty";
   if (kind === "code") return drawCode(s.qr);
@@ -363,53 +389,94 @@ function tile() {
     if (tile.qr) drawCode(tile.qr, true);
     return;
   }
-  if (kind === "phone") return panel.replaceChildren(s.code ? el(`<div class="letters"><span data-t="a"></span><span data-t="b"></span></div>`, { a: s.code.slice(0, 4), b: s.code.slice(-4) }) : "");
+  if (kind === "phone") return letters();
   if (fresh) {
     panel.replaceChildren(el(`<div class="who"></div><ul class="rows"></ul><p class="sum"></p>`));
-    late = setTimeout(() => $(".sum").textContent ||= "Open WhatsApp on your phone, then it goes faster", 15000);
+    late = setTimeout(() => state.problem || ($(".sum").textContent ||= "Open WhatsApp on your phone, then it goes faster"), 15000);
     play();
   }
-  if (s.account) whose(s.account, s.can_unlink);
+  if (s.account) whose(s.account, s.can_unlink && s.step !== "gone");
   fill();
   sum();
+}
+
+// The code for the phone stays in sight after its time, so that nobody wonders where it went.
+let code = "";
+function letters() {
+  const s = state, had = code;
+  if (s.code) code = s.code;
+  else if (s.step === "phone") code = "";
+  const is = s.code ? "good" : code ? "old" : s.step === "phone" ? "coming" : "none";
+  if (!$(".letters", panel)) panel.replaceChildren(el(`<div class="letters" role="img">${"<i></i>".repeat(8)}</div>`));
+  const box = $(".letters", panel), signs = code.replace("-", "");
+  box.dataset.is = is;
+  box.ariaLabel = is === "good" ? `Your code: ${[...signs].join(" ")}` : is === "coming" ? "Your code is on its way" : "No code yet";
+  [...box.children].forEach((slot, i) => slot.textContent = signs[i] || "");
+  if (s.code && s.code !== had) say(box.ariaLabel);
+}
+
+// What the form says and offers. Its number stays, so that it can be corrected or used again.
+let refusal = "";
+function form() {
+  const s = state, asking = s.step === "phone" && !s.code, field = $("#number"), button = $(".num .copy");
+  if (!field.value && document.activeElement !== field) field.value = remembered("number") || "";
+  button.disabled = asking;
+  button.textContent = asking ? "Asking…" : code ? "New code" : "Get a code";
+  const text = refusal || (s.by_number && s.step === "problem" ? s.problem.text : s.by_number && s.step === "expired" ? "This code has run out." : "");
+  if ($(".num p").textContent !== text) $(".num p").textContent = text;
 }
 
 const PERSON = `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4.2"/><path d="M4 20.2a8 8 0 0 1 16 0z"/></svg>`;
 
 // The phone tells the number first, and the name some seconds later.
 function whose({ name, ending }, canUnlink) {
-  const box = $(".who");
-  if (!$(".face")) box.append(el(`<span class="face in"></span><span class="in"><b></b><small></small></span>`));
+  const box = $(".who"), wait = phase === "enter" ? `${scene.takes * .7}ms` : ""; // not over the code
+  if (!$(".face")) box.append(el(`<span class="face in"></span><span class="in"><b dir="auto"></b><small><span class="wide">number </span>ending in <span data-t="ending"></span></small></span>`));
   $("b", box).textContent = name || "Your account";
-  $("small", box).textContent = `number ending in ${ending}`;
+  $("[data-t=ending]", box).textContent = ending;
   $(".face").replaceChildren(name ? [...name][0].toUpperCase() : el(PERSON));
   if (!canUnlink) $("button", box)?.remove();
   else if (!$("button", box)) box.append(el(`<button class="quiet in" data-open="wrong">Not you?</button>`));
+  if (wait) for (const part of box.children) part.style.animationDelay = wait;
 }
 
 function sum() {
   if (!state.messages) return;
-  const more = (state.chat_count || 0) - listed.size, total = words.count(state.messages, "message", "messages");
-  $(".sum").textContent = phase === "done" && more > 0 && listed.size ? `and ${words.count(more, "more chat", "more chats")}, ${total} so far` : `${total} so far`;
+  const more = (state.chat_count || 0) - $(".rows", panel).querySelectorAll("li:not([hidden])").length, total = words.count(state.messages, "message", "messages");
+  $(".sum").textContent = phase === "done" && more > 0 && listed.size ? `and ${words.count(more, "more chat", "more chats")}, ${total}` : total;
+  if (!state.settled) $(".sum").append(el(`<span class="wide"> so far</span>`));
 }
 
+const say = text => $(".said").textContent = text; // for a screen reader
+
+let refocus = -Infinity; // when something was pressed that may go away
 function show(next) {
   if (next.v < state.v) return; // an older answer that took longer
+  const last = state.step;
   state = next;
   if (state.qr) tile.qr = state.qr;
-  if (state.step !== "scan" && state.step !== "starting" && state.step !== "phone") view = "code";
+  if (state.step !== last) refusal = "";
+  if (["linking", "linked", "other"].includes(state.step)) typed = false, code = "";
+  if (state.step !== last && !["starting", "scan", "expired"].includes(state.step)) $("dialog").close(); // it was about something else
   const [name, title, lead, rest] = side();
-  const notice = state.step === "problem" || state.step === "gone" ? "" : state.problem?.text || "", key = name + notice;
-  const layout = name === "phone" ? "phone" : ["used", "gone", "problem"].includes(state.step) && !state.account && !state.problem?.retry ? "alone" : "code";
+  const notice = name === "phone" && state.by_number && state.step === "problem" || ["problem", "gone"].includes(state.step) ? "" : state.problem?.text || "", key = name + notice;
+  const ended = ["used", "gone", "problem"].includes(state.step) && !state.problem?.retry && !["linking", "linked"].includes(state.was);
+  const layout = name === "phone" ? "phone" : ended ? "alone" : "code";
+  const turn = show.turn = (show.turn || 0) + 1;
   const change = () => {
+    if (turn !== show.turn) return; // the switch to another layout waits a moment, and something newer has come
     $(".app").dataset.view = layout;
+    if ($("h1") && document.activeElement === $("h1")) refocus = performance.now(); // it is drawn anew
     if (key !== show.key) {
-      $(".head").replaceChildren(el(`<div class="in"><h1 data-t="title"></h1>${lead ? `<p class="lead" data-t="lead"></p>` : ""}${notice ? `<p class="notice" data-t="notice"></p>` : ""}</div>`, { title, ...lead && { lead }, ...notice && { notice } }));
-      $(".rest").replaceChildren(typeof rest === "function" ? rest() : rest === typing ? el(typing, { get: "Get a code" }) : el(rest));
+      const kept = show.key?.startsWith("phone") && name === "phone"; // the form, with what is typed in it
+      $(".head").replaceChildren(el(`<div class="in"><h1 tabindex="-1" data-t="title"></h1>${lead ? `<p class="lead" data-t="lead"></p>` : ""}${notice ? `<p class="notice" data-t="notice"></p>` : ""}</div>`, { title, ...lead && { lead }, ...notice && { notice } }));
+      if (!kept) $(".rest").replaceChildren(typeof rest === "function" ? rest() : el(rest));
       show.key = key;
+      document.title = `${title} · saidinchat`;
     }
-    if (layout === "phone" && state.code) $(".num .copy").textContent = "New code";
     tile();
+    if (name === "phone") form();
+    if (performance.now() - refocus < 8000 && (document.activeElement === document.body || !document.activeElement)) (name === "phone" ? $("#number") : $("h1")).focus({ preventScroll: true });
   };
   if (show.key && layout !== $(".app").dataset.view && document.startViewTransition && !still.matches) document.startViewTransition(change);
   else change();
@@ -417,29 +484,47 @@ function show(next) {
 
 const INFO = {
   read: () => `<h2>Before you link</h2><p>WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. So don’t link a number you can’t afford to lose.</p><p>Your messages are saved on this computer, in a folder that isn’t encrypted. Your agent sees the messages it reads, and so does the company behind its model.</p><p>${state.read_only ? "Sending is turned off, so your agent can only read." : "Right now your agent could also send messages. To turn that off, stop the bridge and start it with <b>WHATSAPP_READ_ONLY=1</b>."}</p><button class="do" data-close>Close</button>`,
-  wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>The messages that already came in move to a separate folder, so the two accounts don’t get mixed. You can delete it whenever you like.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
+  wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>What already came in moves to a separate folder. This page then says where it is, and you can delete it.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
 };
 
 document.addEventListener("click", async event => {
   const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
   if (!button) return event.target === box && box.close();
-  if (data.view) { view = data.view; show(state); $("#number")?.focus() }
+  if (data.view) { typed = true; refocus = performance.now(); show(state) }
   else if (data.agent) { agent = data.agent; show.key = side()[0] + (state.problem?.text || ""); $(".rest").replaceChildren(commands()); $(`[data-agent=${agent}]`).focus() }
   else if ("copy" in data) {
-    const code = button.closest(".agents") && $(".cmd code"), from = code || button.previousElementSibling;
-    await navigator.clipboard.writeText(code ? state.commands[agent] : from.textContent).then(() => button.textContent = "Copied", () => getSelection().selectAllChildren(from));
-    setTimeout(() => button.textContent = "Copy", 1600);
+    const command = button.closest(".agents") && $(".cmd code"), from = command || button.previousElementSibling;
+    const done = await navigator.clipboard.writeText(command ? state.commands[agent] : from.textContent).then(() => true, () => { getSelection().selectAllChildren(from); return document.execCommand("copy") });
+    button.textContent = done ? "Copied" : "Ctrl+C"; // it is selected
+    if (done) say("Copied");
+    setTimeout(() => button.textContent = "Copy", done ? 1600 : 6000);
   }
   else if (data.open) { box.replaceChildren(el(INFO[data.open](), data.open === "wrong" ? { ending: state.account.ending } : {})); box.showModal() }
   else if ("close" in data) box.close();
-  else if (data.do === "scan" && state.step !== "phone") { view = "code"; show(state) }
-  else if (data.do) { box.close(); view = "code"; button.disabled = true; await act(data.do).catch(() => {}); button.disabled = false }
+  else if (data.do) {
+    box.close();
+    refocus = performance.now();
+    if (data.do === "scan" && !state.by_number) { typed = false; return show(state) }
+    typed = false;
+    button.disabled = true;
+    await act(data.do).catch(() => {});
+    button.disabled = false;
+  }
 });
 document.addEventListener("submit", async event => {
   event.preventDefault();
-  $(".num p").textContent = await act("phone", { number: $("#number").value }).catch(() => "The bridge doesn’t answer. Look into its terminal.");
+  const number = $("#number").value;
+  refusal = "";
+  remembered("number", number);
+  refusal = await act("phone", { number }).catch(() => "The bridge doesn’t answer. Look into its terminal.");
+  if (byPhone()) form();
 });
-addEventListener("resize", () => { if (tile.kind === "code") drawCode(state.qr); else if (tile.qr && !phase && tile.kind !== "account") drawCode(tile.qr, true); else if (phase === "wait") measure(), scene.prepare?.() });
+addEventListener("resize", () => {
+  if (tile.kind === "code") drawCode(state.qr);
+  else if (tile.kind === "account") { if (phase !== "enter") measure(), fill(), phase === "done" && sum(), scene.prepare?.() }
+  else if (tile.qr && !phase) drawCode(tile.qr, true);
+  else if (phase === "wait") measure(), scene.prepare?.();
+});
 
 show(state);
 follow();

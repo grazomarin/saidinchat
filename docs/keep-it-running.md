@@ -96,7 +96,19 @@ WhatsApp turns away versions that are too old. If the newest version of this pro
 
 Everything is in the store folder. Stop the bridge before you copy it, and treat the copy like the original: it holds your messages and your login.
 
-To link again, for example with another phone, stop the bridge, remove the device in WhatsApp and delete `whatsapp.db` in the store folder. Your messages are in `messages.db` and stay. The number has to be the same one, because a store only takes the messages of one account. For another account, set `WHATSAPP_STORE` to a folder of its own.
+To link again, for example with another phone, stop the bridge, remove the device in WhatsApp and delete `whatsapp.db` in the store folder. Your messages are in `messages.db` and stay. The number has to be the same one, because a store only takes the messages of one account. To switch to another account, stop the bridge, rename the store folder and start it again.
+
+## Use two accounts
+
+Each account needs a bridge with a store folder and a port of its own. Start the second one like this:
+
+```bash
+WHATSAPP_STORE="$HOME/whatsapp-second" WHATSAPP_BRIDGE_PORT=8091 ./whatsapp-bridge
+```
+
+In PowerShell, run `$env:WHATSAPP_STORE = "$HOME\whatsapp-second"` and `$env:WHATSAPP_BRIDGE_PORT = "8091"` before you start the bridge.
+
+The commands on its page already have both settings in them. Only change the name `whatsapp` in them to another one, such as `whatsapp-second`, because your agent already uses the first name.
 
 ## One server for many sessions
 
