@@ -2087,7 +2087,7 @@ func TestLogoutForgetsTheSession(t *testing.T) {
 	}
 	endings := make(chan ending, 1)
 	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.LoggedOut{})
-	if code := waitForEnd(waLog.Noop, client, nil, nil, nil, endings, nil, nil); code != exitNeedsLink {
+	if code := waitForEnd(waLog.Noop, client, nil, nil, endings, nil, nil); code != exitNeedsLink {
 		t.Errorf("exit code %d, want %d", code, exitNeedsLink)
 	}
 	if next, err := container.GetFirstDevice(ctx); err != nil || next.ID != nil {
@@ -2102,12 +2102,9 @@ func (f *fakeLink) Disconnect() { f.gone = true }
 func TestWaitForEnd(t *testing.T) {
 	usual := connectTimeout
 	defer func() { connectTimeout = usual }()
-	code := whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "synthetic-code"}
-	item := func(event string) whatsmeow.QRChannelItem { return whatsmeow.QRChannelItem{Event: event} }
 	soon := 30 * time.Millisecond
 	cases := []struct {
 		name      string
-		qr        []whatsmeow.QRChannelItem // nil: linked before
 		connected bool
 		ending    *ending
 		stop      bool
@@ -2117,34 +2114,14 @@ func TestWaitForEnd(t *testing.T) {
 	}{
 		{name: "linked, connected, Ctrl+C", connected: true, stop: true, want: 0, says: "connected!"},
 		{name: "linked, never connected", timeout: soon, want: 1, says: "did not answer"},
-		{name: "scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelSuccess}, connected: true, stop: true, want: 0, says: "connected!"},
-		{name: "scanned, never connected", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelSuccess}, timeout: soon, want: 1, says: "did not answer"},
-		{name: "nobody scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelTimeout}, want: 1, says: "Start the bridge again"},
-		{name: "phone too old, then nobody scanned", qr: []whatsmeow.QRChannelItem{code, whatsmeow.QRChannelScannedWithoutMultidevice, whatsmeow.QRChannelTimeout}, want: 1, says: "Update WhatsApp on your phone"},
-		{name: "pairing failed", qr: []whatsmeow.QRChannelItem{code, {Event: whatsmeow.QRChannelEventError, Error: errors.New("synthetic reason")}}, want: 1, says: "synthetic reason"},
-		{name: "passkey asked for", qr: []whatsmeow.QRChannelItem{code, item(whatsmeow.QRChannelEventPasskeyRequest)}, want: 1, says: "passkey"},
-		{name: "passkey to confirm", qr: []whatsmeow.QRChannelItem{code, item(whatsmeow.QRChannelEventPasskeyResponse)}, want: 1, says: "passkey"},
-		{name: "outdated", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelClientOutdated}, want: exitOutdated, says: "outdated"},
-		{name: "unexpected", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelErrUnexpectedEvent}, want: 1, says: "Start the bridge again"},
-		{name: "new kind of event", qr: []whatsmeow.QRChannelItem{item("brand-new")}, want: 1, says: "brand-new"},
-		{name: "codes stop without a word", qr: []whatsmeow.QRChannelItem{code}, want: 1, says: "Start the bridge again"},
 		{name: "logged out", ending: &ending{code: 3, reason: "test reason"}, want: 3, says: "test reason"},
 		{name: "refused, after a wait", ending: &ending{code: 1, reason: "test reason", wait: soon}, timeout: soon / 3, want: 1, says: "test reason"},
-		{name: "refused while pairing", qr: []whatsmeow.QRChannelItem{whatsmeow.QRChannelErrUnexpectedEvent}, ending: &ending{code: 3, reason: "test reason"}, want: 3, says: "test reason"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			connectTimeout = 10 * time.Second
 			if c.timeout > 0 {
 				connectTimeout = c.timeout
-			}
-			var qr chan whatsmeow.QRChannelItem
-			if c.qr != nil {
-				qr = make(chan whatsmeow.QRChannelItem, len(c.qr))
-				for _, i := range c.qr {
-					qr <- i
-				}
-				close(qr)
 			}
 			connected, endings, stop := make(chan struct{}, 1), make(chan ending, 1), make(chan os.Signal, 1)
 			offline := make(chan struct{}, 1)
@@ -2156,7 +2133,7 @@ func TestWaitForEnd(t *testing.T) {
 			}
 			start, got, link := time.Now(), -1, &fakeLink{}
 			said := captureStdout(t, func() {
-				got = waitForEnd(waLog.Stdout("Client", "INFO", false), link, qr, offline, connected, endings, stop, func() {
+				got = waitForEnd(waLog.Stdout("Client", "INFO", false), link, offline, connected, endings, stop, func() {
 					os.Stdout.WriteString("connected!")
 					if c.stop {
 						stop <- os.Interrupt
@@ -2186,7 +2163,7 @@ func TestCtrlCDoesNotWaitForTheNamesOfChats(t *testing.T) {
 	defer close(renamed)
 	connected <- struct{}{}
 	go func() {
-		left <- waitForEnd(waLog.Noop, &fakeLink{}, nil, nil, connected, nil, stop, func() {
+		left <- waitForEnd(waLog.Noop, &fakeLink{}, nil, connected, nil, stop, func() {
 			close(renaming)
 			<-renamed
 		})
@@ -2221,7 +2198,7 @@ func TestAConnectedBridgeStays(t *testing.T) {
 	connected, stop := make(chan struct{}, 1), make(chan os.Signal, 1)
 	connected <- struct{}{}
 	time.AfterFunc(3*connectTimeout, func() { stop <- os.Interrupt })
-	if code := waitForEnd(waLog.Noop, &fakeLink{}, nil, nil, connected, nil, stop, nil); code != 0 {
+	if code := waitForEnd(waLog.Noop, &fakeLink{}, nil, connected, nil, stop, nil); code != 0 {
 		t.Errorf("exit code %d, want to stay until Ctrl+C", code)
 	}
 }
@@ -2249,7 +2226,7 @@ func TestABanIsNotCutShort(t *testing.T) {
 			}()
 			start, code := time.Now(), 0
 			said := captureStdout(t, func() {
-				code = waitForEnd(waLog.Stdout("Client", "INFO", false), &fakeLink{}, nil, nil, nil, endings, nil, nil)
+				code = waitForEnd(waLog.Stdout("Client", "INFO", false), &fakeLink{}, nil, nil, endings, nil, nil)
 			})
 			if took := time.Since(start); code != c.want || (took >= max(ban, c.next.wait)) != c.stay {
 				t.Errorf("exit code %d after %v", code, took)
@@ -3055,7 +3032,7 @@ func TestTheTimeToAnswerBeginsWithTheNetwork(t *testing.T) {
 		}
 	}()
 	start := time.Now()
-	code := waitForEnd(waLog.Noop, client, nil, offline, nil, nil, nil, nil)
+	code := waitForEnd(waLog.Noop, client, offline, nil, nil, nil, nil)
 	if took := time.Since(start); code != 1 || took < failures*pause {
 		t.Errorf("exit code %d after %v", code, took)
 	}

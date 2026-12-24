@@ -3,6 +3,7 @@ claude_desktop_config.json
 whatsapp.log
 whatsapp-bridge/whatsapp-bridge
 whatsapp-bridge/store/
+whatsapp-bridge/store-other-account-*/
 whatsapp-mcp-server/gigaam/model/
 whatsapp-bridge/whatsapp-bridge.exe
 store-backup-*/

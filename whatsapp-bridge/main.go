@@ -33,7 +33,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
-	"github.com/mdp/qrterminal"
 	"modernc.org/sqlite" // pure Go, so building needs no C compiler
 	sqlite3 "modernc.org/sqlite/lib"
 
@@ -2122,89 +2121,97 @@ func main() {
 func run() int {
 	// Set up logger
 	logger := newLogger("Client")
-	logger.Infof("Starting WhatsApp client...")
-	if readOnly() {
-		fmt.Println("Sending is off (WHATSAPP_READ_ONLY)")
-	} else {
-		fmt.Println("Sending is on (WHATSAPP_READ_ONLY=1 turns it off)")
+	onTerminal := isTerminal(os.Stdout)
+	start := sync.OnceFunc(func() {
+		logger.Infof("Starting WhatsApp client...")
+		if readOnly() {
+			fmt.Println("Sending is off (WHATSAPP_READ_ONLY)")
+		} else {
+			fmt.Println("Sending is on (WHATSAPP_READ_ONLY=1 turns it off)")
+		}
+	})
+	fail := func(format string, args ...any) int {
+		start()
+		logger.Errorf(format, args...)
+		return 1
+	}
+	if !onTerminal {
+		start() // in a terminal, linking has its own first lines
 	}
 
 	port, err := restPort()
 	if err != nil {
-		logger.Errorf("%v", err)
-		return 1
+		return fail("%v", err)
 	}
 	if err := makeStoreDir(); err != nil {
-		logger.Errorf("Failed to create store directory: %v", err)
-		return 1
+		return fail("Failed to create store directory: %v", err)
 	}
 
 	// Before anything else touches WhatsApp: a second copy would take the connection
 	// away from the first and then fail to get the port.
 	listener, err := net.Listen("tcp", listenAddr(port))
 	if err != nil {
-		logger.Errorf("Cannot listen on port %d: %v. Is the bridge already running? "+
+		return fail("Cannot listen on port %d: %v. Is the bridge already running? "+
 			"If another program uses this port, set WHATSAPP_BRIDGE_PORT to a free one, for the bridge and for the MCP server", port, err)
-		return 1
 	}
 	defer listener.Close()
 
 	token, err := apiToken()
 	if err != nil {
-		logger.Errorf("Failed to prepare the API token in %s: %v", apiTokenFile(), err)
-		return 1
+		return fail("Failed to prepare the API token in %s: %v", apiTokenFile(), err)
 	}
 
 	// Create database connection for storing session data
 	container, err := openSession(newLogger("Database"))
 	if err != nil {
-		logger.Errorf("Failed to connect to database: %v", err)
-		return 1
+		return fail("Failed to connect to database: %v", err)
 	}
 
 	// Get device store - This contains session information, or is empty before linking
 	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
-		logger.Errorf("Failed to get device: %v", err)
-		return 1
+		return fail("Failed to get device: %v", err)
 	}
-
-	// Create client instance
-	client := whatsmeow.NewClient(deviceStore, logger)
-	client.SetMediaHTTPClient(mediaHTTPClient(http.DefaultTransport.(*http.Transport).Clone()))
 
 	// Initialize message store
 	messageStore, err := NewMessageStore()
 	if err != nil {
-		logger.Errorf("Failed to initialize message store: %v", err)
-		return 1
+		return fail("Failed to initialize message store: %v", err)
 	}
+
+	stop := make(chan os.Signal, 1)
+	endings := make(chan ending, 4)
+	api := &currentAPI{}
+	serve := func() {
+		err := http.Serve(listener, api)
+		tell(endings, ending{code: 1, reason: fmt.Sprintf("REST API server error: %v", err)})
+	}
+	if deviceStore.ID == nil {
+		if !onTerminal {
+			messageStore.Close()
+			logger.Errorf("Not linked to WhatsApp; run the bridge in a terminal and scan the QR code")
+			return exitNeedsLink
+		}
+		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+		l, err := newLinker(logger, token, api, stop, endings, messageStore, container)
+		if err != nil {
+			return fail("Failed to read the store: %v", err)
+		}
+		go serve()
+		return linkInteractively(l)
+	}
+	start()
 	defer messageStore.Close()
 
+	// Create client instance
+	client := newClient(deviceStore, logger)
 	connected := make(chan struct{}, 1)
-	endings := make(chan ending, 4)
 	listen(client, client.AddEventHandlerWithSuccessStatus, messageStore, container, logger, connected, endings)
 
-	linked := client.Store.ID != nil
-	if out := os.Stdout.Fd(); !linked && !isatty.IsTerminal(out) && !isatty.IsCygwinTerminal(out) {
-		logger.Errorf("Not linked to WhatsApp; run the bridge in a terminal and scan the QR code")
-		return exitNeedsLink
-	}
-
 	fmt.Printf("Starting REST API server on %s...\n", listener.Addr())
-	go func() {
-		err := http.Serve(listener, restHandler(client, messageStore, token))
-		tell(endings, ending{code: 1, reason: fmt.Sprintf("REST API server error: %v", err)})
-	}()
+	api.use(restHandler(client, messageStore, token))
+	go serve()
 
-	// Connect to WhatsApp. Without a stored login this gives QR codes to scan.
-	var qrCodes <-chan whatsmeow.QRChannelItem
-	if !linked {
-		if qrCodes, err = client.GetQRChannel(context.Background()); err != nil {
-			logger.Errorf("Failed to prepare the QR code: %v", err)
-			return 1
-		}
-	}
 	offline := make(chan struct{}, 1)
 	keepTrying(client, offline)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2216,22 +2223,40 @@ func run() int {
 	defer client.Disconnect()
 	defer time.AfterFunc(time.Second, cancel) // Disconnect would wait for a connection attempt
 
-	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	renaming, stopRenaming := context.WithCancel(context.Background())
 	defer stopRenaming()
-	return waitForEnd(logger, client, qrCodes, offline, connected, endings, stop, func() {
+	return waitForEnd(logger, client, offline, connected, endings, stop, func() {
 		fmt.Println("\n✓ Connected to WhatsApp. Press Ctrl+C to disconnect and exit.")
-		n, err := refreshChatNames(renaming, messageStore, client.Store.Contacts, client.Store.LIDs)
-		if renaming.Err() != nil {
-			return
-		} else if err != nil {
-			logger.Warnf("Failed to refresh chat names: %v", err)
-		} else if n > 0 {
-			logger.Infof("Renamed %d chats from the contact store", n)
-		}
+		nameChats(renaming, messageStore, client, logger)
 	})
+}
+
+func isTerminal(file *os.File) bool {
+	return isatty.IsTerminal(file.Fd()) || isatty.IsCygwinTerminal(file.Fd())
+}
+
+// newClient makes a client whose downloads end when they stall or grow too large.
+func newClient(device *waStore.Device, logger waLog.Logger) *whatsmeow.Client {
+	client := whatsmeow.NewClient(device, logger)
+	client.SetMediaHTTPClient(mediaHTTPClient(http.DefaultTransport.(*http.Transport).Clone()))
+	return client
+}
+
+func nameChats(ctx context.Context, store *MessageStore, client *whatsmeow.Client, logger waLog.Logger) {
+	if !store.begin() {
+		return
+	}
+	defer store.done()
+	n, err := refreshChatNames(ctx, store, client.Store.Contacts, client.Store.LIDs)
+	if ctx.Err() != nil {
+		return
+	} else if err != nil {
+		logger.Warnf("Failed to refresh chat names: %v", err)
+	} else if n > 0 {
+		logger.Infof("Renamed %d chats from the contact store", n)
+	}
 }
 
 // listen has whatsmeow hand over what arrives, and confirm to WhatsApp only what is stored.
@@ -2417,34 +2442,16 @@ func keepTrying(client *whatsmeow.Client, offline chan<- struct{}) {
 	}
 }
 
-// waitForEnd shows the QR codes, if there are any, starts onConnected at the first
-// connection, and returns the exit code once there is a reason to stop.
-func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <-chan whatsmeow.QRChannelItem,
-	offline, connected <-chan struct{}, endings <-chan ending, stop <-chan os.Signal, onConnected func()) int {
-	var tooLate, check <-chan time.Time
-	if qrCodes == nil {
-		tooLate = time.After(connectTimeout)
-	}
+// waitForEnd starts onConnected at the first connection, and returns the exit code once
+// there is a reason to stop.
+func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, offline, connected <-chan struct{},
+	endings <-chan ending, stop <-chan os.Signal, onConnected func()) int {
+	tooLate := time.After(connectTimeout)
+	var check <-chan time.Time
 	var last ending
 	var leaveAt time.Time
 	for {
 		select {
-		case item, open := <-qrCodes:
-			if item == whatsmeow.QRChannelErrUnexpectedEvent && len(endings) > 0 {
-				qrCodes = nil // the ending says what happened
-				continue
-			}
-			if !open {
-				item.Event = "closed"
-			}
-			switch code := showPairing(logger, item); {
-			case code != 0:
-				return code
-			case item == whatsmeow.QRChannelSuccess:
-				qrCodes = nil
-				tooLate = time.After(connectTimeout)
-			}
-
 		case <-connected:
 			tooLate = nil
 			if onConnected != nil {
@@ -2462,6 +2469,9 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 			return 1
 
 		case next := <-endings:
+			if next.code == startOver {
+				return startOver
+			}
 			logger.Errorf("%s", next.reason)
 			// Code 1 has a service manager start the bridge again, and a ban must be over by then.
 			if next.code == 1 && time.Now().Add(next.wait).Before(leaveAt) {
@@ -2472,7 +2482,7 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 				return last.code
 			}
 			client.Disconnect()
-			qrCodes, tooLate = nil, nil
+			tooLate = nil
 			// Round drops the monotonic clock, which stands still while a laptop sleeps.
 			leaveAt = time.Now().Round(0).Add(last.wait)
 			check = time.After(0)
@@ -2488,44 +2498,10 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 			check = time.After(left)
 
 		case <-stop:
-			fmt.Println("Disconnecting...")
+			terminal.print("Disconnecting...\n")
 			return 0
 		}
 	}
-}
-
-// showPairing tells the person at the terminal what an item from the QR channel
-// means. It returns an exit code when this attempt to link is over.
-func showPairing(logger waLog.Logger, item whatsmeow.QRChannelItem) int {
-	const again = "Start the bridge again to get a new QR code"
-	switch item.Event {
-	case whatsmeow.QRChannelEventCode:
-		fmt.Println("\nScan this QR code with WhatsApp on your phone (Linked devices > Link a device):")
-		qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, os.Stdout)
-		return 0
-	case whatsmeow.QRChannelSuccess.Event:
-		fmt.Println("\nLinked. Waiting for WhatsApp to connect...")
-		return 0
-	case whatsmeow.QRChannelScannedWithoutMultidevice.Event:
-		logger.Warnf("The phone scanned the code but cannot link devices. Update WhatsApp on your phone and scan the code again")
-		return 0
-	case whatsmeow.QRChannelTimeout.Event:
-		logger.Errorf("No phone scanned the QR code in time, or the connection broke. %s", again)
-	case whatsmeow.QRChannelClientOutdated.Event:
-		code, reason, _ := fatalExit(&events.ClientOutdated{})
-		logger.Errorf("%s", reason)
-		return code
-	case whatsmeow.QRChannelEventPasskeyRequest, whatsmeow.QRChannelEventPasskeyResponse:
-		logger.Errorf("WhatsApp asks for the passkey of this account, and the bridge cannot answer that. " +
-			"It may help to remove the passkey in WhatsApp on your phone, link the bridge, and add the passkey again")
-	case whatsmeow.QRChannelEventError:
-		logger.Errorf("Linking failed: %v. %s", item.Error, again)
-	case whatsmeow.QRChannelErrUnexpectedEvent.Event, "closed":
-		logger.Errorf("WhatsApp stopped the linking without a reason. %s", again)
-	default:
-		logger.Errorf("Linking stopped with %q, which this version of the bridge does not know. %s", item.Event, again)
-	}
-	return 1
 }
 
 // groupName asks for the name of a group, at most once an hour: a group may have
