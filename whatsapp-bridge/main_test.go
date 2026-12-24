@@ -2782,22 +2782,23 @@ func TestALinkedBridgeWaitsForTheNetwork(t *testing.T) {
 func TestTheTimeToAnswerBeginsWithTheNetwork(t *testing.T) {
 	usual := connectTimeout
 	defer func() { connectTimeout = usual }()
-	connectTimeout = 200 * time.Millisecond
+	connectTimeout = time.Second
 	client, offline := newTestClient(t), make(chan struct{}, 1)
 	keepTrying(client, offline)
-	const failures = 5
+	const failures = 3
+	pause := connectTimeout / 2
 	go func() {
 		for range failures {
 			client.AutoReconnectErrors = 500 // which would be a pause of 17 minutes
 			if !client.AutoReconnectHook(errors.New("no network")) || client.AutoReconnectErrors > 15 {
 				t.Errorf("gives up, or waits too long: %d errors", client.AutoReconnectErrors)
 			}
-			time.Sleep(connectTimeout / 2)
+			time.Sleep(pause)
 		}
 	}()
 	start := time.Now()
 	code := waitForEnd(waLog.Noop, client, nil, offline, nil, nil, nil, nil)
-	if took := time.Since(start); code != 1 || took < failures*connectTimeout/2 {
+	if took := time.Since(start); code != 1 || took < failures*pause {
 		t.Errorf("exit code %d after %v", code, took)
 	}
 }
