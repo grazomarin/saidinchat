@@ -2054,6 +2054,10 @@ func listen(client *whatsmeow.Client, messageStore *MessageStore, container *sql
 	// The key of a message works only once, so whatsmeow has to keep the text of one that
 	// is not stored: WhatsApp will send the same message again.
 	client.EnableDecryptedEventBuffer = true
+	// Posts in channels are confirmed at once otherwise. The sync of settings and the requests
+	// for a second copy of a sent message now also have to be done before the next message
+	// is read. whatsmeow reads on after five minutes if one of them hangs.
+	client.SynchronousAck = true
 	client.ManualHistorySyncDownload = true // see importHistories
 	watchSession(client.Store, endings)
 	client.AddEventHandlerWithSuccessStatus(eventHandler(client, messageStore, container, logger, connected, endings))

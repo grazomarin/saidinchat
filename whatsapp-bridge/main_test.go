@@ -2510,6 +2510,9 @@ func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
 	if !client.EnableDecryptedEventBuffer {
 		t.Error("whatsmeow cannot read a message a second time")
 	}
+	if !client.SynchronousAck {
+		t.Error("whatsmeow confirms a channel post before it is stored")
+	}
 	if !client.ManualHistorySyncDownload {
 		t.Error("whatsmeow deletes a history from the server whether it is stored or not")
 	}
