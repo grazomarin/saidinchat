@@ -96,7 +96,7 @@ WhatsApp turns away versions that are too old. If the newest version of this pro
 
 Everything is in the store folder. Stop the bridge before you copy it, and treat the copy like the original: it holds your messages and your login.
 
-To link again, for example with another phone, stop the bridge, remove the device in WhatsApp and delete `whatsapp.db` in the store folder. Your messages are in `messages.db` and stay.
+To link again, for example with another phone, stop the bridge, remove the device in WhatsApp and delete `whatsapp.db` in the store folder. Your messages are in `messages.db` and stay. The number has to be the same one, because a store only takes the messages of one account. For another account, set `WHATSAPP_STORE` to a folder of its own.
 
 ## One server for many sessions
 

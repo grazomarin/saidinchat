@@ -185,6 +185,8 @@ function commands() {
   return part;
 }
 
+const sentence = text => /[.!?]$/.test(text) ? text : text + "."; // the terminal's lines end without one
+
 // side gives what stands beside the tile: a key that changes when it has to be drawn anew, the
 // headline, a line under it and the rest.
 function side() {
@@ -200,10 +202,10 @@ function side() {
       if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
       return ["linked" + agent, "You’re linked", "Your chats are coming in. You can connect your agent right away.", commands];
     case "other": return ["other", "That’s another account", `This folder holds the messages of the number ending in ${s.again?.ending}. You used the one ending in ${s.account?.ending}, so nothing was linked.`, `<p class="note">To link the other account as well, start a second bridge with <b>WHATSAPP_STORE</b> set to a folder of its own.</p>`];
-    case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", s.problem.text, ""];
+    case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
     case "used": return ["used", "This page has expired", "Stop the bridge with Ctrl+C in the terminal and start it again. A new page opens.", ""];
     case "gone": return s.account ? ["gone", "You can close this page", "Your account is linked. Everything else happens between the bridge and your agent.", ""]
-      : s.problem && !s.problem.retry ? ["problem" + s.problem.text, "The bridge can’t go on", s.problem.text, ""] // it has ended since
+      : s.problem && !s.problem.retry ? ["problem" + s.problem.text, "The bridge can’t go on", sentence(s.problem.text), ""] // it has ended since
       : ["gone", "The bridge has stopped", "Start it again in the terminal. A new page opens.", ""];
   }
   return ["phone", "Link with your phone number", "", typing];
