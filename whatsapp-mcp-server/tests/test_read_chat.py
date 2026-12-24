@@ -107,6 +107,26 @@ class ReadChatTest(ChatTestCase):
         self.assertIn("120363000000000001@g.us", str(raised.exception))
         self.assertEqual(read_chat.resolve_chat("test contact")[0], "Test Contact")
 
+    def test_a_chat_name_may_hold_an_at_sign(self):
+        self.store.chat("120363000000000001@g.us", "Lunch @ Noon")
+        self.store.chat("120363000000000002@g.us", "someone@example.com")
+        for query, name in (("Lunch @ Noon", "Lunch @ Noon"), ("@ noon", "Lunch @ Noon"), ("Someone@example.com", "someone@example.com")):
+            self.assertEqual(read_chat.resolve_chat(query)[0], name)
+
+    def test_an_id_that_is_not_stored_is_not_an_empty_chat(self):
+        for unknown in ("15559999@s.whatsapp.net", "99999999@lid", "120363000000000009@g.us", "@"):
+            with self.assertRaisesRegex(LookupError, "No chat matches"):
+                read_chat.resolve_chat(unknown)
+
+    def test_a_person_is_found_by_either_id(self):
+        self.store.session(lids=[("99990001", "15550001"), ("99990002", "15550002")])
+        self.store.chat("15550002@s.whatsapp.net", "Old Name")
+        self.store.chat("99990002@lid", "Both Ids")
+        for query, name in ((LID, "Test Contact"), (PHONE, "Test Contact"), (f" {PHONE} ", "Test Contact"),
+                            ("99990002@lid", "Both Ids"), ("15550002@s.whatsapp.net", "Old Name")):
+            found, jids = read_chat.resolve_chat(query)
+            self.assertEqual((found, len(jids)), (name, 2), query)
+
     def test_bad_input_is_a_lookup_error(self):
         for kwargs in ({"day": "last friday"}, {"since": "noon"}):
             with self.assertRaises(LookupError):

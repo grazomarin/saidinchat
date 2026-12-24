@@ -85,10 +85,11 @@ def bridge_status():
 def resolve_chat(query):
     """(name, jids) for a chat name, part of one, or a JID. Raises LookupError unless exactly one chat matches."""
     chats = _rows("SELECT jid, name FROM chats ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC")
-    if "@" in query:
-        matches = [c for c in chats if c[0] == query] or [(query, query)]
-    else:
-        wanted, number = whatsapp._fold(query.strip()), whatsapp.bare_number(query.strip())
+    query = query.strip()
+    ids = whatsapp.person_jids(query) if "@" in query else []
+    matches = sorted((c for c in chats if c[0] in ids), key=lambda c: c[0] != query)  # the name under the id asked for
+    if not matches:
+        wanted, number = whatsapp._fold(query), whatsapp.bare_number(query)
         if not wanted:
             raise LookupError("Give a chat name or JID.")
         matches = [c for c in chats if wanted in whatsapp._fold(c[1]) or number in (c[1] or "")]
