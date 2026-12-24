@@ -2179,6 +2179,41 @@ func TestWaitForEnd(t *testing.T) {
 	}
 }
 
+// Whatever starts the bridge again after exit code 1 would connect during the ban.
+func TestABanIsNotCutShort(t *testing.T) {
+	const ban = time.Second
+	for _, c := range []struct {
+		name string
+		next ending
+		want int
+		stay bool
+	}{
+		{"the disk is full", ending{1, "cannot save", ban / 10}, 1, true},
+		{"the REST API fails", ending{1, "no API", 0}, 1, true},
+		{"a longer ban", ending{1, "banned for longer", 2 * ban}, 1, true},
+		{"logged out", ending{exitNeedsLink, "logged out", 0}, exitNeedsLink, false}, // not started again
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			endings := make(chan ending, 4)
+			endings <- ending{1, "banned", ban}
+			go func() {
+				time.Sleep(ban / 20)
+				endings <- c.next
+			}()
+			start, code := time.Now(), 0
+			said := captureStdout(t, func() {
+				code = waitForEnd(waLog.Stdout("Client", "INFO", false), &fakeLink{}, nil, nil, nil, endings, nil, nil)
+			})
+			if took := time.Since(start); code != c.want || (took >= max(ban, c.next.wait)) != c.stay {
+				t.Errorf("exit code %d after %v", code, took)
+			}
+			if !strings.Contains(said, c.next.reason) {
+				t.Errorf("%q is not in the output: %s", c.next.reason, said)
+			}
+		})
+	}
+}
+
 // bridgeProgram is the program on its own store. Its only way out is a proxy that does
 // not exist, so it cannot reach WhatsApp.
 func bridgeProgram(t *testing.T, env ...string) *exec.Cmd {

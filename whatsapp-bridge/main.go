@@ -2324,8 +2324,13 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 			logger.Errorf("WhatsApp did not answer within %v. Check the internet connection and start the bridge again", connectTimeout)
 			return 1
 
-		case last = <-endings:
-			logger.Errorf("%s", last.reason)
+		case next := <-endings:
+			logger.Errorf("%s", next.reason)
+			// Code 1 has a service manager start the bridge again, and a ban must be over by then.
+			if next.code == 1 && time.Now().Add(next.wait).Before(leaveAt) {
+				continue
+			}
+			last = next
 			if last.wait == 0 {
 				return last.code
 			}
