@@ -292,7 +292,7 @@ def transcribe_message(message_id: str, chat_jid: str, force: bool = False) -> D
     Args:
         message_id: The ID of the voice (audio) message
         chat_jid: The JID of the chat the message is in
-        force: Re-transcribe even if a cached transcript exists (default False)
+        force: Transcribe again even if there is a saved transcript, or an earlier try took too long (default False)
     """
     return whatsapp_transcribe_message(message_id, chat_jid, force=force)
 

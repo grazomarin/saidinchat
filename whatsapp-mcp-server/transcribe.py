@@ -15,6 +15,13 @@ import whatsapp
 # does not start GigaAM for it again. Every model name with "gigaam" in it is final.
 GIGAAM_FAILED = " after gigaam failed"
 NO_TEXT_YET = "none" + GIGAAM_FAILED  # Whisper has not managed it either
+# Whisper does not get such a note again by itself, because every read of the chat would wait that long for it.
+WHISPER_TOO_SLOW = "none after whisper took too long"
+
+
+def _missing(text, model):
+    """Whether a note has no transcript. That of a note without speech is empty."""
+    return not text and (model or "none").startswith("none")
 
 
 def _connect():
@@ -62,7 +69,7 @@ def transcribe_messages(keys, language=None, force=False):
     con = _connect()
     try:
         can_upgrade = asr.gigaam_blocker() is None
-        fresh, upgrade, owner, unavailable, failed = [], [], {}, Counter(), set()
+        fresh, upgrade, owner, unavailable, failed, skipped = [], [], {}, Counter(), set(), []
         for message_id, chat_jid in keys:
             row = con.execute(
                 "SELECT filename, transcription, transcription_model FROM messages "
@@ -74,6 +81,8 @@ def transcribe_messages(keys, language=None, force=False):
             filename, text, model = row
             done = (bool(text) or model not in (None, NO_TEXT_YET)) and not force
             if done and ("gigaam" in (model or "") or not can_upgrade):
+                if _missing(text, model):
+                    skipped.append(message_id)
                 continue
             path, reason = _audio_path(message_id, chat_jid, filename)
             if not path:
@@ -92,7 +101,7 @@ def transcribe_messages(keys, language=None, force=False):
                                       owner[path]).fetchone()
             if force or ("gigaam" not in (model or "") if path in upgrade else not text and model in (None, NO_TEXT_YET)):
                 return True
-            done_elsewhere.append(path)
+            (skipped if _missing(text, model) else done_elsewhere).append(path)
             return False
 
         def save(path, text, model):
@@ -112,15 +121,24 @@ def transcribe_messages(keys, language=None, force=False):
                             (NO_TEXT_YET, *owner[path]))
             con.commit()
 
+        def whisper_too_slow(path):
+            con.execute("UPDATE messages SET transcription_model=? WHERE id=? AND chat_jid=? AND transcription IS NULL",
+                        (WHISPER_TOO_SLOW + GIGAAM_FAILED if path in failed else WHISPER_TOO_SLOW, *owner[path]))
+            con.commit()
+
         notes = [f"no audio for {count} voice note(s): {reason}" for reason, count in unavailable.most_common(5)]
         if len(unavailable) > 5:
             shown = sum(count for _, count in unavailable.most_common(5))
             notes.append(f"no audio for {unavailable.total() - shown} voice note(s), for other reasons")
         if owner:
             notes += asr.transcribe(fresh, save, language=language, upgrade=upgrade, wanted=wanted,
-                                    on_gigaam_failure=gigaam_failed, not_gigaam=failed_before)
+                                    on_gigaam_failure=gigaam_failed, not_gigaam=failed_before,
+                                    on_whisper_timeout=whisper_too_slow)
         if done_elsewhere:
             notes.append(f"{len(done_elsewhere)} voice note(s) were transcribed by another call meanwhile")
+        if skipped:
+            notes.append(f"{len(skipped)} voice note(s) skipped, because an earlier try took too long. "
+                         "transcribe_message with force=true tries again")
         return {"transcribed": len(models), "unavailable": unavailable.total(), "models": sorted(set(models)), "notes": notes}
     finally:
         con.close()
@@ -136,7 +154,7 @@ def transcribe_message(message_id, chat_jid, language=None, force=False):
     result = transcribe_messages([(message_id, chat_jid)], language, force)
     text, model = _query("SELECT transcription, transcription_model FROM messages WHERE id=? AND chat_jid=?",
                          (message_id, chat_jid))[0]
-    if not text and model in (None, NO_TEXT_YET):
+    if _missing(text, model):
         problem = [] if result["unavailable"] else ["not transcribed"]
         return {"success": False, "message": "; ".join(problem + result["notes"])}
     return {"success": True, "transcription": text, "model": model,

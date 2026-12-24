@@ -21,7 +21,8 @@ class TranscribeMessagesTest(unittest.TestCase):
         self.gigaam_can_run = True
         self.no_audio = "the media link has expired"
 
-        def fake_transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_gigaam_failure=None, not_gigaam=()):
+        def fake_transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_gigaam_failure=None, not_gigaam=(),
+                            on_whisper_timeout=None):
             self.calls.append((list(paths), list(upgrade)))
             for path in list(paths) + list(upgrade):
                 on_result(path, "salam", "gigaam")
@@ -232,6 +233,72 @@ class SeveralChatsTest(unittest.TestCase):
         self.assertFalse(said["success"])
         self.assertIn("not transcribed; GigaAM could not do 1 voice note(s): odd audio; Whisper could not do", said["message"])
         self.assertEqual(transcribe.transcribe_message("n1", CHAT, force=True)["transcription"], "salam")
+
+    def test_a_note_whisper_cannot_finish_costs_the_wait_once(self):
+        """The time limit is long, so without a mark every read of that day would take as long."""
+        def whisper(paths, language, on_text):
+            self.runs.append([os.path.basename(path) for path in paths])
+            for path in paths:
+                on_text(path, *((None, asr.TOO_SLOW) if "long" in path else ("hello",)))
+
+        keys = [("long", CHAT), ("later", CHAT)]
+        for name, _ in keys:
+            self.store.message(name, CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "gigaam_blocker", lambda: "low memory"), mock.patch.object(asr, "_whisper", whisper):
+            first = transcribe.transcribe_messages(keys)
+            self.assertEqual(self.store.transcript("later"), ("hello", "whisper"))
+            self.assertIn(f"Whisper could not do 1 voice note(s): {asr.TOO_SLOW}", first["notes"])
+            again = transcribe.transcribe_messages(keys)
+            self.assertEqual(len(again["notes"]), 1)
+            self.assertIn("1 voice note(s) skipped", again["notes"][0])
+            self.assertIn("force=true", again["notes"][0])
+            self.assertEqual(transcribe.transcribe_chat(CHAT)["pending_found"], 0)
+            said = transcribe.transcribe_message("long", CHAT)
+            self.assertFalse(said["success"])
+            self.assertIn("force=true", said["message"])
+            self.assertEqual(self.runs, [["long.ogg", "later.ogg"]])
+            self.assertFalse(transcribe.transcribe_message("long", CHAT, force=True)["success"])
+            self.assertEqual(self.runs[1:], [["long.ogg"]])
+        self.runs.clear()
+        self.assertEqual(transcribe.transcribe_messages(keys)["transcribed"], 2)  # once GigaAM can run, it gets its turn
+        self.assertEqual(self.store.transcript("long"), ("salam", "gigaam"))
+
+    def test_a_note_neither_model_can_finish_is_left_alone(self):
+        def step(name):
+            def run(paths, language, on_text):
+                self.runs.append(name)
+                for path in paths:
+                    on_text(path, None, asr.TOO_SLOW)
+            return run
+
+        for name in ("long", "long2"):
+            self.store.message(name, CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "_gigaam", step("gigaam")), mock.patch.object(asr, "_whisper", step("whisper")):
+            transcribe.transcribe_messages([("long", CHAT)])
+            with mock.patch.object(asr, "gigaam_blocker", lambda: "low memory"):
+                transcribe.transcribe_messages([("long2", CHAT)])  # GigaAM gets this one later
+            transcribe.transcribe_messages([("long2", CHAT)])
+            self.assertEqual(self.runs, ["gigaam", "whisper", "whisper", "gigaam"])
+            for name in ("long", "long2"):
+                self.assertFalse(transcribe.transcribe_message(name, CHAT)["success"])
+            self.assertEqual(transcribe.transcribe_chat(CHAT)["pending_found"], 0)
+            self.assertEqual(len(self.runs), 4)
+
+    def test_a_call_that_waited_for_another_does_not_say_that_the_note_was_done(self):
+        def whisper(paths, language, on_text):
+            self.runs.extend(paths)
+            time.sleep(.3)
+            for path in paths:
+                on_text(path, None, asr.TOO_SLOW)
+
+        transcribe.transcribe_messages([])  # adds the columns
+        self.store.message("long", CHAT, media_type="audio", audio=True)
+        with mock.patch.object(asr, "gigaam_blocker", lambda: "low memory"), mock.patch.object(asr, "_whisper", whisper):
+            results = self.ask_together(*[lambda: transcribe.transcribe_messages([("long", CHAT)])] * 2)
+        self.assertEqual(len(self.runs), 1)
+        said = [note for result in results for note in result["notes"]]
+        self.assertFalse([note for note in said if "transcribed by another call" in note], said)
+        self.assertTrue([note for note in said if "1 voice note(s) skipped" in note], said)
 
     def ask_together(self, *calls):
         results = [None] * len(calls)

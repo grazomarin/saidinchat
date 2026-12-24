@@ -46,13 +46,11 @@ NPU_DEFAULT_ENDPOINT = "http://127.0.0.1:52625/v1/audio/transcriptions"
 # One model in memory at a time across every session on this machine.
 LOCK_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "whatsapp-mcp-asr.lock")
 LOADING_SECONDS = 3600  # the first use downloads the model
+NOTE_SECONDS = 600  # for one note, once the model is loaded
+TOO_SLOW = f"it took longer than {NOTE_SECONDS // 60} minutes"
+STOPS_IN_A_ROW = 3  # after which it is the model that does not work, and not the notes
 # How a worker ends when someone else stops it: Ctrl+C, a service manager, or a system out of memory.
 STOPPED_FROM_OUTSIDE = (-2, -15, -9, 0xC000013A)
-
-
-def worker_seconds(notes):
-    """How long a worker may take over this many notes once its model is loaded."""
-    return 300 + 120 * notes
 
 
 @contextlib.contextmanager
@@ -122,17 +120,26 @@ def whisper_blocker(codes):
 
 
 def _run_worker(argv, paths, language, on_text, env=None):
-    """Run one worker over paths, calling on_text(path, text) per finished note and
-    on_text(path, None, why) per note it could not do.
-    Returns None, or what went wrong when the worker did not exit cleanly."""
-    try:
-        return _collect(argv, paths, language, on_text, env)
-    except OSError as e:
-        return f"{type(e).__name__}: {e}"
+    """Run a worker over paths, calling on_text(path, text) per finished note and
+    on_text(path, None, why) per note it could not do. When the model stops at a note, another
+    worker does the ones behind it.
+    Returns None, or what went wrong when the last worker did not exit cleanly."""
+    left, in_vain = list(paths), 0
+    while True:
+        before = len(left)
+        try:
+            problem, stopped = _collect(argv, left, language, on_text, env)
+        except OSError as e:
+            return f"{type(e).__name__}: {e}"
+        in_vain = in_vain + 1 if before - len(left) == 1 else 1  # one gone: it finished none before it stopped
+        if not stopped or not left or in_vain == STOPS_IN_A_ROW:
+            return problem
 
 
-def _collect(argv, paths, language, on_text, env):
-    left, ready, too_slow = list(paths), False, threading.Event()
+def _collect(argv, left, language, on_text, env):
+    """One worker. Takes the notes off the list as they are dealt with, and returns what went wrong, and
+    whether the model stopped at a note."""
+    ready, too_slow = False, threading.Event()
 
     def give_up():
         too_slow.set()
@@ -147,16 +154,17 @@ def _collect(argv, paths, language, on_text, env):
             # A worker that is already gone says why with its exit code. Each step fails by itself, and
             # Windows does not call it a broken pipe.
             with contextlib.suppress(OSError):
-                proc.stdin.write(json.dumps({"paths": paths, "language": language}))
+                proc.stdin.write(json.dumps({"paths": left, "language": language}))
             with contextlib.suppress(OSError):
                 proc.stdin.close()
             for line in proc.stdout:
                 item = json.loads(line)
-                if "ready" in item:
-                    ready = True
+                ready = ready or "ready" in item
+                if ready:
                     watchdog.cancel()
-                    watchdog = threading.Timer(worker_seconds(len(paths)), give_up)
+                    watchdog = threading.Timer(NOTE_SECONDS, give_up)
                     watchdog.start()
+                if "ready" in item:
                     continue
                 left.remove(item["path"])
                 if "error" in item:
@@ -169,12 +177,13 @@ def _collect(argv, paths, language, on_text, env):
             if proc.poll() is None:
                 proc.kill()
         if code == 0:
-            return None
-        if ready and left and (too_slow.is_set() or code not in STOPPED_FROM_OUTSIDE):
-            on_text(left[0], None, "the model stopped at this one")
+            return None, False
+        stopped = bool(ready and left and (too_slow.is_set() or code not in STOPPED_FROM_OUTSIDE))
+        if stopped:
+            on_text(left.pop(0), None, TOO_SLOW if too_slow.is_set() else "the model stopped at this one")
         stderr.seek(0)
         last = stderr.read().decode(errors="replace").strip().splitlines()[-1:]
-        return f"exit {code}" + (f": {last[0][:200]}" if last else "")
+        return f"exit {code}" + (f": {last[0][:200]}" if last else ""), stopped
 
 
 def _gigaam(paths, language, on_text):
@@ -183,7 +192,7 @@ def _gigaam(paths, language, on_text):
 
 
 def _npu(paths, language, on_text):
-    address = NPU_ENDPOINT or NPU_DEFAULT_ENDPOINT
+    address, in_vain = NPU_ENDPOINT or NPU_DEFAULT_ENDPOINT, 0
     for path in paths:
         data = {"model": "whisper-v3"}
         if language:
@@ -192,11 +201,18 @@ def _npu(paths, language, on_text):
             with open(path, "rb") as f, requests.Session() as session:
                 # A proxy cannot reach this computer, and would get the voice note.
                 session.trust_env = urlsplit(address).hostname not in ("127.0.0.1", "::1", "localhost")
-                r = session.post(address, headers={"Authorization": "Bearer flm"}, files={"file": f}, data=data, timeout=300)
+                r = session.post(address, headers={"Authorization": "Bearer flm"}, files={"file": f}, data=data, timeout=NOTE_SECONDS)
             r.raise_for_status()
             text = (r.json().get("text") or "").strip()
-        except (requests.RequestException, ValueError) as e:
+        except requests.ConnectionError as e:
             return type(e).__name__
+        except (requests.RequestException, ValueError) as e:
+            on_text(path, None, TOO_SLOW if isinstance(e, requests.Timeout) else type(e).__name__)
+            in_vain += 1
+            if in_vain == STOPS_IN_A_ROW:
+                return type(e).__name__
+            continue
+        in_vain = 0
         if text:
             on_text(path, text)
     return None
@@ -206,13 +222,15 @@ def _whisper(paths, language, on_text):
     return _run_worker([sys.executable, WORKER, "whisper"], paths, language, on_text)
 
 
-def transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_gigaam_failure=None, not_gigaam=()):
+def transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_gigaam_failure=None, not_gigaam=(),
+               on_whisper_timeout=None):
     """Transcribe audio files, calling on_result(path, text, model) as each one finishes.
 
     `upgrade` holds notes that already have a Whisper transcript, so only GigaAM gets them.
     `wanted(path)` is asked once it is this call's turn, because another call may have done the note meanwhile.
     `on_gigaam_failure(path)` is called for each note that GigaAM tried and could not do.
     `not_gigaam` names the paths that it could not do earlier, which only Whisper gets.
+    `on_whisper_timeout(path)` is called for each note that Whisper took too long over.
     Returns a list of notes on anything that did not go to plan.
     """
     codes = list(dict.fromkeys(named_languages(language or WHISPER_LANGUAGE)))
@@ -228,6 +246,8 @@ def transcribe(paths, on_result, language=None, upgrade=(), wanted=None, on_giga
                 failed.append(error)
                 if model == "gigaam" and on_gigaam_failure:
                     on_gigaam_failure(path)
+                if model != "gigaam" and error == TOO_SLOW and on_whisper_timeout:
+                    on_whisper_timeout(path)
                 return
             if path in todo:
                 todo.remove(path)

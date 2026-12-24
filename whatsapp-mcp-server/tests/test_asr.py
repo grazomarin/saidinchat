@@ -109,6 +109,22 @@ class TranscribeTest(unittest.TestCase):
                     NPU([__file__], None, None)
         self.assertEqual(seen, [False, False, False, True])
 
+    def test_a_note_the_npu_server_cannot_do_does_not_hold_up_the_others(self):
+        def ask(*answers):
+            got, folder = [], self.enterContext(tempfile.TemporaryDirectory())
+            paths = [os.path.join(folder, str(n)) for n in range(len(answers))]
+            for path in paths:
+                open(path, "wb").close()
+            replies = [answer if isinstance(answer, Exception) else mock.Mock(json=lambda: {"text": "ok"}) for answer in answers]
+            with mock.patch.object(requests.Session, "post", side_effect=replies):
+                error = NPU(paths, None, lambda path, text, why=None: got.append(text or why))
+            return got, error
+
+        slow, refused, gone = requests.ReadTimeout(), requests.HTTPError(), requests.ConnectionError()
+        self.assertEqual(ask(slow, "", refused, ""), ([asr.TOO_SLOW, "ok", "HTTPError", "ok"], None))
+        self.assertEqual(ask("", gone, ""), (["ok"], "ConnectionError"))
+        self.assertEqual(ask(slow, slow, slow, ""), ([asr.TOO_SLOW] * 3, "ReadTimeout"))
+
     def test_an_unknown_backend_is_named(self):
         code = "import asr; print(asr.BACKEND, asr.backend_problem())"
         for setting, backend, told in ((" CPU ", "cpu", False), ("whisper", "whisper", True), ("", "auto", False)):
@@ -284,24 +300,54 @@ class RunWorkerTest(unittest.TestCase):
             "print(json.dumps({{'ready': True}}), flush=True)\n"
             "os.kill(os.getpid(), {})\n"
         )
-        for number, failed in ((2, []), (15, []), (9, []), (11, ["a"])):  # 11: the model itself crashed
+        for number, failed in ((2, []), (15, []), (9, []), (11, ["a", "b"])):  # 11: the model itself crashed
             got = []
             error = asr._run_worker([sys.executable, "-c", script.format(number)], ["a", "b"], None,
                                     lambda path, text, error=None: got.append(path))
             self.assertIn(f"exit -{number}", error)
             self.assertEqual(got, failed, number)
 
-    def test_the_note_at_which_a_model_hangs_counts_as_failed(self):
-        script = (
-            "import json, sys, time\n"
-            "json.load(sys.stdin)\n"
-            "print(json.dumps({'ready': True}), flush=True)\n"
-            "time.sleep(30)\n"
-        )
-        got = []
-        with mock.patch.object(asr, "worker_seconds", lambda notes: .5):
-            asr._run_worker([sys.executable, "-c", script], ["a", "b"], None, lambda path, text, error=None: got.append(path))
-        self.assertEqual(got, ["a"])
+    # Does what the name of each note says, and writes down which notes it was started for.
+    MOODY = (
+        "import json, os, sys, time\n"
+        "paths = json.load(sys.stdin)['paths']\n"
+        "with open(sys.argv[1], 'a') as log: print(*paths, file=log)\n"
+        "print(json.dumps({'ready': True}), flush=True)\n"
+        "for path in paths:\n"
+        "    if 'hang' in path: time.sleep(30)\n"
+        "    if 'crash' in path: os._exit(9)\n"
+        "    if 'slow' in path: time.sleep(.3)\n"
+        "    print(json.dumps({'path': path, 'text': 'ok'}), flush=True)\n"
+    )
+
+    def run_moody(self, *paths, seconds=1.5):
+        """What came back for each note, what went wrong at the end, and the notes of every start."""
+        log, got = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "log"), {}
+        with mock.patch.object(asr, "NOTE_SECONDS", seconds):
+            error = asr._run_worker([sys.executable, "-c", self.MOODY, log], list(paths), None,
+                                    lambda path, text, why=None: got.update({path: text or why}))
+        with open(log) as f:
+            return got, error, [line.split() for line in f]
+
+    def test_a_note_the_model_cannot_finish_does_not_hold_up_the_ones_behind_it(self):
+        for bad, why in (("hang", asr.TOO_SLOW), ("crash", "the model stopped at this one")):
+            got, error, starts = self.run_moody("first", bad, "third", "fourth", seconds=.5)
+            self.assertEqual(got, {"first": "ok", bad: why, "third": "ok", "fourth": "ok"})
+            self.assertEqual(starts, [["first", bad, "third", "fourth"], ["third", "fourth"]])
+            self.assertIsNone(error)
+        got, error, starts = self.run_moody("first", "hang", seconds=.5)
+        self.assertEqual((got, len(starts)), ({"first": "ok", "hang": asr.TOO_SLOW}, 1))
+
+    def test_the_time_limit_counts_for_each_note(self):
+        paths = [f"slow{n}" for n in range(8)]
+        self.assertEqual(self.run_moody(*paths), (dict.fromkeys(paths, "ok"), None, [paths]))
+
+    def test_a_model_that_never_gets_anywhere_is_not_started_for_every_note(self):
+        got, error, starts = self.run_moody(*[f"crash{n}" for n in range(8)])
+        self.assertEqual((len(got), len(starts)), (3, 3))
+        self.assertIn("exit 9", error)
+        got, error, starts = self.run_moody("crash0", "crash1", "a", "crash2", "crash3", "b")  # it does get somewhere
+        self.assertEqual((got["a"], got["b"], len(starts)), ("ok", "ok", 5))
 
     def test_a_slow_first_download_does_not_count_as_a_hang(self):
         script = (
@@ -313,7 +359,7 @@ class RunWorkerTest(unittest.TestCase):
             "time.sleep(30)\n"
         )
         got, started = [], time.monotonic()
-        with mock.patch.object(asr, "worker_seconds", lambda notes: 1):
+        with mock.patch.object(asr, "NOTE_SECONDS", 1):
             error = asr._run_worker([sys.executable, "-c", script], ["a"], None, lambda p, t: got.append(t))
         self.assertEqual(got, ["A"])
         self.assertTrue(error)
