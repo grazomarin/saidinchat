@@ -44,6 +44,7 @@ class Message:
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
     status: Optional[str] = None  # "edited" or "deleted"
+    sender_name: Optional[str] = None
 
 @dataclass
 class Chat:
@@ -90,10 +91,20 @@ def _text(stored: bytes) -> str:
     return stored.decode(errors="replace")
 
 
+def _column(conn, table: str, name: str) -> str:
+    """A column of messages that some stores lack, or NULL in its place."""
+    return f"{table}.{name}" if name in {row[1] for row in conn.execute("PRAGMA table_info(messages)")} else "NULL"
+
+
 def status_column(conn, table: str) -> str:
     """What the bridge noted about a message, "edited" or "deleted". Stores of older bridges lack the column."""
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
-    return f"{table}.status" if "status" in columns else "NULL"
+    return _column(conn, table, "status")
+
+
+def _last_message_columns(conn, table: str) -> str:
+    """What _brief needs, and the sender. There is no transcription column until the first note is transcribed."""
+    return (f"{table}.content, {table}.media_type, {_column(conn, table, 'transcription')}, {status_column(conn, table)}, "
+            f"{table}.sender, {table}.is_from_me")
 
 
 def refuse_negative(**numbers) -> None:
@@ -288,6 +299,10 @@ def _get_transcription(message_id: str, chat_jid: str) -> Optional[str]:
             conn.close()
 
 
+def _transcript_of(message: Message) -> Optional[str]:
+    return _get_transcription(message.id, message.chat_jid) if message.media_type == "audio" else None
+
+
 def inline(text: str) -> str:
     """Text that may hold other people's words, with every line after the first indented, so that none
     of them passes for a message or a line of ours."""
@@ -303,6 +318,20 @@ def marked(text: Optional[str], status: Optional[str]) -> Optional[str]:
     return text
 
 
+def _words(content: Optional[str], media_type: Optional[str], transcript: Optional[str]) -> Optional[str]:
+    """What was said: the text or caption, or for a voice note its transcript."""
+    if media_type != "audio":
+        return content
+    return f'"{transcript}"' if transcript else "(voice note, no transcript)"
+
+
+def _brief(content: Optional[str], media_type: Optional[str], transcript: Optional[str], status: Optional[str] = None) -> Optional[str]:
+    """A message as the text of one field, with the kind of media in front."""
+    kind = f"[{media_type}]" if media_type else None
+    text = " ".join(filter(None, (kind, marked(_words(content, media_type, transcript), status))))
+    return inline(text) if text else content
+
+
 def format_message(message: Message, show_chat_info: bool = True) -> str:
     """Print a single message with consistent formatting."""
     output = ""
@@ -314,12 +343,9 @@ def format_message(message: Message, show_chat_info: bool = True) -> str:
         output += f"[{when:%Y-%m-%d %H:%M:%S}] "
         
     content_prefix = ""
-    display_content = message.content
-    if hasattr(message, 'media_type') and message.media_type:
+    display_content = _words(message.content, message.media_type, _transcript_of(message))
+    if message.media_type:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
-        if message.media_type == 'audio':
-            transcript = _get_transcription(message.id, message.chat_jid)
-            display_content = f'"{transcript}"' if transcript else "(voice note, no transcript)"
 
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
@@ -455,7 +481,7 @@ def list_messages(
             if include_context:
                 # Pass chat_jid so context is scoped to the correct chat (id
                 # alone is not unique). The nearest messages come first.
-                context = get_message_context(
+                context = _stored_context(
                     match.id, context_before, context_after, chat_jid=match.chat_jid
                 )
                 block += [m for pair in zip_longest(context.before, context.after) for m in pair if m]
@@ -499,7 +525,16 @@ def get_message_context(
     after: int = 5,
     chat_jid: Optional[str] = None
 ) -> MessageContext:
-    """Get context around a specific message.
+    """The messages around one, with the names, transcripts and kinds of media that read_chat shows."""
+    context = _stored_context(message_id, before, after, chat_jid)
+    for message in (context.message, *context.before, *context.after):
+        message.sender_name = "Me" if message.is_from_me else inline(get_sender_name(message.sender))
+        message.content = _brief(message.content, message.media_type, _transcript_of(message))
+    return context
+
+
+def _stored_context(message_id: str, before: int, after: int, chat_jid: Optional[str]) -> MessageContext:
+    """Get context around a specific message, as it is in the store.
 
     The message identity is the composite (id, chat_jid) primary key, so an id
     alone can match rows in different chats. Pass chat_jid to disambiguate; it is
@@ -639,8 +674,7 @@ def list_chats(
         cursor = conn.cursor()
         
         # Build base query
-        last = (f"messages.content, messages.sender, messages.is_from_me, {status_column(conn, 'messages')}"
-                if include_last_message else "NULL, NULL, NULL, NULL")
+        last = _last_message_columns(conn, "messages") if include_last_message else "NULL, NULL, NULL, NULL, NULL, NULL"
         query_parts = [f"SELECT chats.jid, chats.name, chats.last_message_time, {last} FROM chats"]
         
         if include_last_message:
@@ -694,16 +728,17 @@ def _fitting_chats(rows, offset: int) -> List[Union[Chat, str]]:
     """The chats that fit in one answer, and a last line on how to get the rest."""
     chats, used = [], 0
     for chat_data in rows[:MAX_ROWS]:
-        used += 200 + len(chat_data[1] or "") + len(chat_data[3] or "")
+        last_message = _brief(*chat_data[3:7])
+        used += 200 + len(chat_data[1] or "") + len(last_message or "")
         if chats and used > ANSWER_LIMIT:
             break
         chats.append(Chat(
             jid=chat_data[0],
             name=chat_data[1],
             last_message_time=_when(chat_data[2]) if chat_data[2] else None,
-            last_message=marked(chat_data[3], chat_data[6]),
-            last_sender=chat_data[4],
-            last_is_from_me=chat_data[5]
+            last_message=last_message,
+            last_sender=chat_data[7],
+            last_is_from_me=chat_data[8]
         ))
     if len(chats) < len(rows):
         chats.append(_left_out(len(rows) - len(chats), "chats", len(chats), offset))
@@ -785,7 +820,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Union[Ch
         jids = person_jids(jid)
         users = [j.split("@")[0] for j in jids]
         cursor.execute(f"""
-            SELECT c.jid, c.name, c.last_message_time, m.content, m.sender, m.is_from_me, {status_column(conn, "m")}
+            SELECT c.jid, c.name, c.last_message_time, {_last_message_columns(conn, "m")}
             FROM chats c
             LEFT JOIN messages m ON {_latest_message_sql("m", "c.jid")}
             WHERE c.jid IN ({_placeholders(jids)})
@@ -867,14 +902,14 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 
         if include_last_message:
             cursor.execute(f"""
-                SELECT content, sender, is_from_me, {status_column(conn, "messages")} FROM messages
+                SELECT {_last_message_columns(conn, "messages")} FROM messages
                 WHERE chat_jid IN ({_placeholders(jids)})
                 ORDER BY {_epoch("timestamp")} DESC, id DESC
                 LIMIT 1
             """, jids)
             last = cursor.fetchone()
             if last:
-                chat.last_message, chat.last_sender, chat.last_is_from_me = marked(last[0], last[3]), last[1], last[2]
+                chat.last_message, chat.last_sender, chat.last_is_from_me = _brief(*last[:4]), last[4], last[5]
         return chat
 
     except sqlite3.Error as e:

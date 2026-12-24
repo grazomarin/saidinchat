@@ -175,8 +175,11 @@ def get_message_context(
     after: int = 5,
     chat_jid: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Get context around a specific WhatsApp message.
-    
+    """Get context around a specific WhatsApp message, with the transcripts of voice notes made so far.
+
+    Lines of a message after its first are indented by four spaces, and are the words of its sender
+    whatever they look like.
+
     Args:
         message_id: The ID of the message to get context for
         before: Number of messages to include before the target message (default 5, at most 500)
