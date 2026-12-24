@@ -1945,13 +1945,17 @@ func TestLogoutForgetsTheSession(t *testing.T) {
 	}
 	endings := make(chan ending, 1)
 	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.LoggedOut{})
-	if code := waitForEnd(waLog.Noop, nil, nil, endings, nil, nil); code != exitNeedsLink {
+	if code := waitForEnd(waLog.Noop, client, nil, nil, endings, nil, nil); code != exitNeedsLink {
 		t.Errorf("exit code %d, want %d", code, exitNeedsLink)
 	}
 	if next, err := container.GetFirstDevice(ctx); err != nil || next.ID != nil {
 		t.Errorf("the next start finds session %v, %v, want none", next.ID, err)
 	}
 }
+
+type fakeLink struct{ gone bool }
+
+func (f *fakeLink) Disconnect() { f.gone = true }
 
 func TestWaitForEnd(t *testing.T) {
 	usual := connectTimeout
@@ -2007,9 +2011,9 @@ func TestWaitForEnd(t *testing.T) {
 			if c.ending != nil {
 				endings <- *c.ending
 			}
-			start, got := time.Now(), -1
+			start, got, link := time.Now(), -1, &fakeLink{}
 			said := captureStdout(t, func() {
-				got = waitForEnd(waLog.Stdout("Client", "INFO", false), qr, connected, endings, stop, func() {
+				got = waitForEnd(waLog.Stdout("Client", "INFO", false), link, qr, connected, endings, stop, func() {
 					os.Stdout.WriteString("connected!")
 					if c.stop {
 						stop <- os.Interrupt
@@ -2021,6 +2025,9 @@ func TestWaitForEnd(t *testing.T) {
 			}
 			if c.ending != nil && time.Since(start) < c.ending.wait {
 				t.Errorf("left after %v, want to wait %v", time.Since(start), c.ending.wait)
+			}
+			if c.ending != nil && c.ending.wait > 0 && !link.gone {
+				t.Error("stayed online while waiting")
 			}
 			if took := time.Since(start); took > 5*time.Second {
 				t.Errorf("took %v", took)
@@ -2286,4 +2293,193 @@ func TestCutOffTextIsStoredReadable(t *testing.T) {
 		t.Fatalf("refreshChatNames = %d, %v", n, err)
 	}
 	wantReadable(t, store)
+}
+
+// WhatsApp sends a message again only if it was never confirmed, and whatsmeow
+// confirms it as soon as the handler has returned true.
+func TestAMessageThatCannotBeSavedIsNotConfirmed(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	endings := make(chan ending, 4)
+	handle := eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), endings)
+	long := liveEvent("LONG", sentChat, sentChat, text(strings.Repeat("long ", 20_000)))
+	if !handle(liveEvent("FIRST", sentChat, sentChat, text("first"))) {
+		t.Error("a stored message is not confirmed")
+	}
+
+	// What concerns one message only must not stop the others.
+	secret := &waProto.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+		SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(), TargetMessageKey: &waCommon.MessageKey{ID: proto.String("GONE")}}}
+	for _, m := range []*waProto.Message{secret, {ReactionMessage: &waProto.ReactionMessage{Text: proto.String("+1")}}, revokeOf("GONE", sentChat)} {
+		if !handle(liveEvent("OTHER", sentChat, sentChat, m)) {
+			t.Errorf("not confirmed: %v", m)
+		}
+	}
+	if !handle(liveEvent("FIRST", sentChat, memberA, text("the id of someone else's message"))) {
+		t.Error("a message with a taken id is not confirmed")
+	}
+	if len(endings) != 0 {
+		t.Fatalf("the bridge stops: %v", <-endings)
+	}
+
+	var pages int
+	if err := store.db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	limit := func(pages int) {
+		if _, err := store.db.Exec("PRAGMA max_page_count = " + strconv.Itoa(pages)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limit(pages)
+	if handle(long) {
+		t.Error("a message was confirmed although the disk is full")
+	}
+	if len(endings) != 1 {
+		t.Fatal("the bridge goes on although the disk is full")
+	}
+	if end := <-endings; end.code != 1 || end.wait != time.Minute || !strings.Contains(end.reason, "cannot save messages") || !strings.Contains(end.reason, "full") {
+		t.Errorf("ending %+v", end)
+	}
+	limit(1 << 30)
+	if !handle(long) {
+		t.Error("not confirmed after there is room again")
+	}
+	if !strings.Contains(storedMessage(t, store, "LONG"), "long long") {
+		t.Error("the message is still missing")
+	}
+
+	if _, err := store.db.Exec("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	for name, evt := range map[string]any{
+		"edit":     liveEvent("E", sentChat, sentChat, editOf("LONG", text("short"))),
+		"deletion": liveEvent("D", sentChat, sentChat, revokeOf("LONG", sentChat)),
+		"new chat": liveEvent("N", memberA, memberA, text("x")),
+		"new name": &events.GroupInfo{JID: testGroup, Name: &types.GroupName{Name: "New Name"}},
+	} {
+		if handle(evt) || len(endings) != 1 {
+			t.Errorf("%s: confirmed, or no reason to stop", name)
+		} else {
+			<-endings
+		}
+	}
+}
+
+// When whatsapp.db takes no writes, whatsmeow cannot read messages and only logs it.
+func TestALoginDatabaseWithoutRoomStopsTheBridge(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(t.TempDir(), "wa.db"))+"?_foreign_keys=on")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	container := sqlstore.NewWithDB(db, "sqlite", waLog.Noop)
+	if err := container.Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client, endings := whatsmeow.NewClient(container.NewDevice(), waLog.Noop), make(chan ending, 4)
+	store := newTestStore(t)
+	listen(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)
+	if !client.EnableDecryptedEventBuffer {
+		t.Error("whatsmeow cannot read a message a second time")
+	}
+
+	// As in linking: the device gets its stores, and then the handler hears of it.
+	account := newTestClient(t).Store
+	device := client.Store
+	device.ID, device.LID, device.Account = account.ID, account.LID, account.Account
+	if err := container.PutDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.PairSuccess{})
+
+	read := func(hash byte, failure error) error {
+		if buffered, err := device.EventBuffer.GetBufferedEvent(ctx, [32]byte{hash}); err != nil || buffered != nil {
+			return err
+		}
+		return device.EventBuffer.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+			if err := device.Sessions.PutSession(ctx, "15550001:0", []byte("key")); err != nil {
+				return err
+			}
+			if failure != nil {
+				return failure
+			}
+			return device.EventBuffer.PutBufferedEvent(ctx, [32]byte{hash}, []byte("text"), sentAt)
+		})
+	}
+	if err := read(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := errors.New("bad key")
+	if err := read(2, unreadable); err != unreadable {
+		t.Errorf("err = %v, want %v", err, unreadable)
+	}
+	if len(endings) != 0 {
+		t.Fatalf("the bridge stops: %v", <-endings)
+	}
+
+	if _, err := db.Exec("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	// For this error whatsmeow does not confirm the message and does not ask for a new copy.
+	if err := read(3, nil); !errors.Is(err, whatsmeow.ErrEventBufferDB) {
+		t.Errorf("err = %v, want %v", err, whatsmeow.ErrEventBufferDB)
+	}
+	if len(endings) != 1 {
+		t.Fatal("the bridge stays although it can read no messages")
+	}
+	if end := <-endings; end.code != 1 || !strings.Contains(end.reason, "cannot save messages") || strings.Contains(end.reason, "15550001") {
+		t.Errorf("ending %+v", end)
+	}
+
+	// A logout deletes the device. That has its own ending.
+	if _, err := db.Exec("PRAGMA query_only = OFF"); err != nil {
+		t.Fatal(err)
+	}
+	if err := container.DeleteDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	if err := read(4, nil); err == nil || len(endings) != 0 {
+		t.Errorf("after a logout: err = %v, %d endings", err, len(endings))
+	}
+}
+
+// whatsmeow writes names and keys while it reads messages.
+func TestLoginDatabaseWritersWaitForEachOther(t *testing.T) {
+	newTestStore(t)
+	ctx := context.Background()
+	container, err := openSession(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	account := newTestClient(t).Store
+	device := container.NewDevice()
+	device.ID, device.LID, device.Account = account.ID, account.LID, account.Account
+	if err := container.PutDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	const writers, times = 6, 10
+	errs := make(chan error, writers)
+	for writer := range writers {
+		go func() {
+			address := strconv.Itoa(writer) + ":0"
+			var err error
+			for i := 0; i < times && err == nil; i++ {
+				err = device.EventBuffer.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+					if _, err := device.Sessions.GetSession(ctx, address); err != nil {
+						return err
+					}
+					return device.Sessions.PutSession(ctx, address, []byte{byte(i)})
+				})
+			}
+			errs <- err
+		}()
+	}
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
 }

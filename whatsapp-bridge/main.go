@@ -30,7 +30,8 @@ import (
 
 	"github.com/mattn/go-isatty"
 	"github.com/mdp/qrterminal"
-	_ "modernc.org/sqlite" // pure Go, so building needs no C compiler
+	"modernc.org/sqlite" // pure Go, so building needs no C compiler
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"bytes"
 
@@ -39,6 +40,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -92,9 +94,10 @@ func storeDSN(file string) string {
 		"?_foreign_keys=on&_busy_timeout=10000&_time_format=sqlite"
 }
 
-// openSession opens the login of the linked device.
+// openSession opens the login of the linked device. Its transactions read before they
+// write, and without _txlock two of them at a time fail with "database is locked".
 func openSession(log waLog.Logger) (*sqlstore.Container, error) {
-	return sqlstore.New(context.Background(), "sqlite", storeDSN("whatsapp.db"), log)
+	return sqlstore.New(context.Background(), "sqlite", storeDSN("whatsapp.db")+"&_txlock=immediate", log)
 }
 
 // apiToken returns the token that every call to the API must carry, and makes one
@@ -200,6 +203,17 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
+// errNotSaved is about the database and not about one message: the next message would be
+// lost, too.
+var errNotSaved = errors.New("cannot save messages")
+
+// refused reports whether the database turned down these values only. They would fail
+// again after every restart, so they must not stop the bridge.
+func refused(err error) bool {
+	var failure *sqlite.Error
+	return errors.As(err, &failure) && failure.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
+}
+
 // write is the way into the database for everything that arrives or is sent. Text from
 // other people can be cut in the middle of a character, and the MCP server cannot read
 // a row that holds such text.
@@ -209,7 +223,11 @@ func (store *MessageStore) write(query string, args ...any) (sql.Result, error) 
 			args[i] = strings.ToValidUTF8(text, "\uFFFD")
 		}
 	}
-	return store.db.Exec(query, args...)
+	result, err := store.db.Exec(query, args...)
+	if err != nil && !refused(err) {
+		err = fmt.Errorf("%w: %w", errNotSaved, err)
+	}
+	return result, err
 }
 
 // Store a chat in the database.
@@ -1014,29 +1032,27 @@ func mediaHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{Transport: limitedTransport{transport}}
 }
 
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) error {
 	chatJID := msg.Info.Chat.String()
 	// Skip WhatsApp Status/Stories (status@broadcast): not a real chat, and it
 	// spams sender-key decrypt errors and clutters the DB with story media.
 	if chatJID == "status@broadcast" {
-		return
+		return nil
 	}
 
-	kind, mediaBytes, err := fileMessage(client, messageStore, msg, func() {
+	kind, mediaBytes, err := fileMessage(client, messageStore, msg, func() error {
 		// Update chat in database with the message timestamp (keeps last message time
 		// updated). Only for messages we actually store, so a reaction/edit with no
 		// stored content doesn't float an empty chat to the top of the list.
 		name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, msg.Info.Sender.User, logger)
-		if err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp); err != nil {
-			logger.Warnf("Failed to store chat: %v", err)
-		}
+		return messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	})
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
-		return
+		return err
 	}
 	if kind == "" {
-		return
+		return nil
 	}
 
 	// Log message reception
@@ -1054,13 +1070,14 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if wantsAutomaticDownload(msg, mediaBytes) {
 		downloadAutomatically(client, messageStore, msg.Info.ID, chatJID, logger)
 	}
+	return nil
 }
 
 // fileMessage stores a message, live or from history, or applies the edit or
 // deletion it carries. It calls makeChat before it adds a row, and returns what
 // kind of message it was, "" if there was nothing to store, and the declared size
 // of a newly stored file.
-func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, makeChat func()) (kind string, mediaBytes uint64, err error) {
+func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, makeChat func() error) (kind string, mediaBytes uint64, err error) {
 	chatJID := msg.Info.Chat.String()
 
 	// REVOKE is the zero value, so a message without this part would match too.
@@ -1106,7 +1123,9 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		filename = uniqueMediaFilename(id, filename)
 	}
 
-	makeChat()
+	if err := makeChat(); err != nil {
+		return "", 0, err
+	}
 	err = messageStore.StoreMessage(id, chatJID, sender, content, msg.Info.Timestamp, msg.Info.IsFromMe,
 		mediaType, filename, url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 	if err != nil {
@@ -1539,8 +1558,8 @@ const (
 	exitOutdated  = 4
 )
 
-// ending is why the bridge has to stop. It stays up for wait first: a service
-// manager would start it again at once.
+// ending is why the bridge has to stop. It stays up for wait first, but offline: a
+// service manager would start it again at once.
 type ending struct {
 	code   int
 	reason string
@@ -1916,7 +1935,7 @@ func run() int {
 
 	connected := make(chan struct{}, 1)
 	endings := make(chan ending, 4)
-	client.AddEventHandler(eventHandler(client, messageStore, container, logger, connected, endings))
+	listen(client, messageStore, container, logger, connected, endings)
 
 	linked := client.Store.ID != nil
 	if out := os.Stdout.Fd(); !linked && !isatty.IsTerminal(out) && !isatty.IsCygwinTerminal(out) {
@@ -1947,7 +1966,7 @@ func run() int {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
-	return waitForEnd(logger, qrCodes, connected, endings, stop, func() {
+	return waitForEnd(logger, client, qrCodes, connected, endings, stop, func() {
 		fmt.Println("\n✓ Connected to WhatsApp. Press Ctrl+C to disconnect and exit.")
 		if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
 			logger.Warnf("Failed to refresh chat names: %v", err)
@@ -1957,10 +1976,65 @@ func run() int {
 	})
 }
 
-// eventHandler stores what arrives and tells waitForEnd about the connection.
+// listen has whatsmeow hand over what arrives, and confirm to WhatsApp only what is stored.
+func listen(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
+	connected chan<- struct{}, endings chan<- ending) {
+	// The key of a message works only once, so whatsmeow has to keep the text of one that
+	// is not stored: WhatsApp will send the same message again.
+	client.EnableDecryptedEventBuffer = true
+	watchSession(client.Store, endings)
+	client.AddEventHandlerWithSuccessStatus(eventHandler(client, messageStore, container, logger, connected, endings))
+}
+
+// saved reports whether WhatsApp may forget what has just arrived. If the database takes
+// no writes, it has the bridge stop, before more is lost.
+func saved(err error, endings chan<- ending) bool {
+	if !errors.Is(err, errNotSaved) {
+		return true
+	}
+	tell(endings, ending{1, fmt.Sprintf("Stopping in a minute: %v. Check that the disk has room and that no other program holds the store folder, "+
+		"then start the bridge again. WhatsApp sends again what was not saved", err), time.Minute})
+	return false
+}
+
+// sessionBuffer watches the writes that whatsmeow makes to whatsapp.db to read a message.
+// When they fail there is no message to hand over, and whatsmeow only logs a warning.
+type sessionBuffer struct {
+	waStore.EventBuffer
+	endings chan<- ending
+}
+
+// watchSession does nothing before linking, when the device has no stores yet.
+func watchSession(device *waStore.Device, endings chan<- ending) {
+	if device.EventBuffer != nil {
+		device.EventBuffer = sessionBuffer{device.EventBuffer, endings}
+	}
+}
+
+func (b sessionBuffer) GetBufferedEvent(ctx context.Context, hash [32]byte) (*waStore.BufferedEvent, error) {
+	event, err := b.EventBuffer.GetBufferedEvent(ctx, hash)
+	return event, b.check(err)
+}
+
+func (b sessionBuffer) DoDecryptionTxn(ctx context.Context, decrypt func(context.Context) error) error {
+	return b.check(b.EventBuffer.DoDecryptionTxn(ctx, decrypt))
+}
+
+// check returns the one error for which whatsmeow leaves a message unconfirmed.
+func (b sessionBuffer) check(err error) error {
+	var failure *sqlite.Error
+	if !errors.As(err, &failure) || refused(err) {
+		return err
+	}
+	saved(fmt.Errorf("%w: %w", errNotSaved, failure), b.endings) // not err, which names the sender
+	return fmt.Errorf("%w: %w", whatsmeow.ErrEventBufferDB, err)
+}
+
+// eventHandler stores what arrives and tells waitForEnd about the connection. It returns
+// false for what must not be confirmed to WhatsApp.
 func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
-	connected chan<- struct{}, endings chan<- ending) func(interface{}) {
-	return func(evt interface{}) {
+	connected chan<- struct{}, endings chan<- ending) func(any) bool {
+	return func(evt any) bool {
 		if code, reason, wait := fatalExit(evt); code != 0 {
 			if _, loggedOut := evt.(*events.LoggedOut); loggedOut {
 				if err := forgetSession(container); err != nil {
@@ -1968,12 +2042,12 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 				}
 			}
 			tell(endings, ending{code, reason, wait})
-			return
+			return true
 		}
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			return saved(handleMessage(client, messageStore, v, logger), endings)
 
 		case *events.HistorySync:
 			// Process history sync events
@@ -1986,15 +2060,17 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 
 		case *events.GroupInfo:
 			if v.Name != nil && v.Name.Name != "" {
-				if err := messageStore.RenameChat(v.JID.String(), v.Name.Name); err != nil {
-					logger.Warnf("Failed to rename group %s: %v", v.JID, err)
-				}
+				return saved(messageStore.RenameChat(v.JID.String(), v.Name.Name), endings)
 			}
+
+		case *events.PairSuccess:
+			watchSession(client.Store, endings) // linking has just given it its stores
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			tell(connected, struct{}{})
 		}
+		return true
 	}
 }
 
@@ -2022,7 +2098,7 @@ var connectTimeout = 2 * time.Minute
 
 // waitForEnd shows the QR codes, if there are any, calls onConnected at the first
 // connection, and returns the exit code once there is a reason to stop.
-func waitForEnd(logger waLog.Logger, qrCodes <-chan whatsmeow.QRChannelItem, connected <-chan struct{}, endings <-chan ending,
+func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <-chan whatsmeow.QRChannelItem, connected <-chan struct{}, endings <-chan ending,
 	stop <-chan os.Signal, onConnected func()) int {
 	var tooLate, check <-chan time.Time
 	if qrCodes == nil {
@@ -2064,6 +2140,7 @@ func waitForEnd(logger waLog.Logger, qrCodes <-chan whatsmeow.QRChannelItem, con
 			if last.wait == 0 {
 				return last.code
 			}
+			client.Disconnect()
 			qrCodes, tooLate = nil, nil
 			// Round drops the monotonic clock, which stands still while a laptop sleeps.
 			leaveAt = time.Now().Round(0).Add(last.wait)
@@ -2283,7 +2360,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				kind := ""
 				evt, err := parseHistoryMessage(client, jid, msg.Message)
 				if err == nil {
-					kind, _, err = fileMessage(client, messageStore, evt, func() {})
+					kind, _, err = fileMessage(client, messageStore, evt, func() error { return nil })
 				}
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
