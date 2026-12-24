@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/binary"
@@ -2079,11 +2080,20 @@ func (b sessionBuffer) check(err error) error {
 func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, container *sqlstore.Container, logger waLog.Logger,
 	connected chan<- struct{}, endings chan<- ending) func(any) bool {
 	var importing sync.Mutex
-	importInBackground := func() {
+	var again *time.Timer // one for all, so that every new connection does not add its own
+	pause := historyPause
+	var importInBackground func()
+	importInBackground = func() {
 		go func() {
 			importing.Lock()
 			defer importing.Unlock()
-			saved(importHistories(client, messageStore, logger), endings)
+			err := importHistories(client, client, messageStore, logger)
+			if saved(err, endings) && err != nil {
+				if again != nil {
+					again.Stop()
+				}
+				again = time.AfterFunc(pause, importInBackground)
+			}
 		}()
 	}
 	return func(evt any) bool {
@@ -2148,6 +2158,9 @@ func forgetSession(container *sqlstore.Container) error {
 	}
 	return device.Delete(context.Background())
 }
+
+// historyPause is how long a history waits that could not be downloaded.
+var historyPause = 10 * time.Minute
 
 // connectTimeout is how long WhatsApp may take to let a linked device in.
 var connectTimeout = 2 * time.Minute
@@ -2376,7 +2389,7 @@ func (store *MessageStore) AnnounceHistory(id string, history *waE2E.HistorySync
 // importHistories stores the announced histories, oldest first. WhatsApp announces a
 // history only once and whatsmeow confirms that at once, so an announcement is kept until
 // all of the history is stored: after an interruption the next start goes on with it.
-func importHistories(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) error {
+func importHistories(client *whatsmeow.Client, media mediaServer, messageStore *MessageStore, logger waLog.Logger) error {
 	for {
 		var id string
 		var notification []byte
@@ -2386,7 +2399,7 @@ func importHistories(client *whatsmeow.Client, messageStore *MessageStore, logge
 		} else if err != nil {
 			return fmt.Errorf("%w: %w", errNotSaved, err)
 		}
-		if err := importHistory(client, messageStore, notification, logger); err != nil {
+		if err := importHistory(client, media, messageStore, notification, logger); err != nil {
 			return err
 		}
 		if _, err := messageStore.write("DELETE FROM pending_history WHERE id = ?", id); err != nil {
@@ -2397,7 +2410,7 @@ func importHistories(client *whatsmeow.Client, messageStore *MessageStore, logge
 
 // importHistory returns an error only if the history can be stored later. One that cannot
 // be read is given up, as whatsmeow does itself; it would fail again at every start.
-func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notification []byte, logger waLog.Logger) error {
+func importHistory(client *whatsmeow.Client, media mediaServer, messageStore *MessageStore, notification []byte, logger waLog.Logger) error {
 	defer func() {
 		if err := recover(); err != nil {
 			logger.Errorf("Failed to read a history sync: %v\n%s", err, debug.Stack())
@@ -2410,16 +2423,26 @@ func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notific
 		logger.Errorf("Failed to read a history sync: %v", err)
 		return nil
 	}
+	if history.InitialHistBootstrapInlinePayload == nil {
+		if !strings.HasPrefix(history.GetDirectPath(), "/") || len(history.GetFileEncSHA256()) != sha256.Size {
+			logger.Errorf("Failed to download history sync: it does not say where it is")
+			return nil
+		}
+		packed, err := media.Download(ctx, &history)
+		if goneForGood(err) {
+			logger.Errorf("Failed to download history sync: %v", err)
+			return nil
+		} else if err != nil {
+			logger.Warnf("Failed to download history sync, will try again: %v", err)
+			return err
+		}
+		history.InitialHistBootstrapInlinePayload = packed
+	}
 	// true has whatsmeow store what else came with the history first. Its pairs of phone
 	// numbers and hidden ids decide which chat a message belongs to.
 	data, err := client.DownloadHistorySync(ctx, &history, true)
-	var network net.Error
-	if errors.As(err, &network) || errors.Is(err, whatsmeow.ErrNotConnected) ||
-		errors.Is(err, whatsmeow.ErrIQDisconnected) || errors.Is(err, whatsmeow.ErrIQTimedOut) {
-		logger.Warnf("Failed to download history sync, will try again at the next connection: %v", err)
-		return err
-	} else if err != nil {
-		logger.Errorf("Failed to download history sync: %v", err)
+	if err != nil {
+		logger.Errorf("Failed to read a history sync: %v", err)
 		return nil
 	}
 	if err := handleHistorySync(client, messageStore, &events.HistorySync{Data: data, Notification: &history}, logger); err != nil {
@@ -2430,6 +2453,20 @@ func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notific
 		logger.Warnf("Failed to delete history sync media from server: %v", err)
 	}
 	return nil
+}
+
+// goneForGood reports whether a history can never be downloaded. Everything else passes, and
+// in the end WhatsApp deletes the file, which is one of these answers.
+func goneForGood(err error) bool {
+	for _, final := range []error{
+		whatsmeow.ErrMediaDownloadFailedWith403, whatsmeow.ErrMediaDownloadFailedWith404, whatsmeow.ErrMediaDownloadFailedWith410,
+		whatsmeow.ErrInvalidMediaEncSHA256, whatsmeow.ErrInvalidMediaHMAC, whatsmeow.ErrInvalidMediaSHA256,
+	} {
+		if errors.Is(err, final) {
+			return true
+		}
+	}
+	return false
 }
 
 // Handle history sync events. It fails only if the database takes no writes.

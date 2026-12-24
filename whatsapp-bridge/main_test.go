@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -2656,13 +2657,13 @@ func TestAnUnreadableHistoryIsGivenUp(t *testing.T) {
 	}
 	announce("A1", damaged)
 	announce("A2", good)
-	if err := importHistories(client, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 {
+	if err := importHistories(client, client, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 {
 		t.Errorf("%v, %d histories left", err, pendingHistories(t, store))
 	}
 	wantStored(t, store, "OLD1", sentChat.User+"|first||")
 
 	announce("A3", good)
-	if err := importHistories(nil, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 { // panics without a client
+	if err := importHistories(nil, nil, store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 { // panics without a client
 		t.Errorf("after a panic: %v, %d histories left", err, pendingHistories(t, store))
 	}
 }
@@ -2819,7 +2820,7 @@ func TestHistoryUsesTheIdsItBrings(t *testing.T) {
 	if err := store.AnnounceHistory("A", announced(t, "A", history).Message.GetProtocolMessage().GetHistorySyncNotification()); err != nil {
 		t.Fatal(err)
 	}
-	if err := importHistories(client, store, waLog.Noop); err != nil {
+	if err := importHistories(client, client, store, waLog.Noop); err != nil {
 		t.Fatal(err)
 	}
 	var hidden int
@@ -2885,16 +2886,111 @@ func TestLogsNameNobody(t *testing.T) {
 	}
 }
 
-// Ctrl+C or a lost connection during the download says nothing about the history itself.
-func TestAHistoryWaitsForAConnection(t *testing.T) {
-	store, client := newTestStore(t), newTestClient(t)
-	if err := store.AnnounceHistory("A", &waE2E.HistorySyncNotification{DirectPath: proto.String("/v/history"),
-		MediaKey: make([]byte, 32), FileEncSHA256: make([]byte, 32), FileSHA256: make([]byte, 32)}); err != nil {
+// historyFile notes a history that has to be fetched from the media server, and returns
+// what is there.
+func historyFile(t *testing.T, store *MessageStore, id string, messages ...*waHistorySync.HistorySyncMsg) []byte {
+	t.Helper()
+	history := announced(t, id, &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(sentChat.String()), Messages: messages}},
+	}).Message.GetProtocolMessage().GetHistorySyncNotification()
+	file := history.InitialHistBootstrapInlinePayload
+	history.InitialHistBootstrapInlinePayload = nil
+	history.DirectPath = proto.String("/v/" + id)
+	history.MediaKey, history.FileEncSHA256, history.FileSHA256 = make([]byte, 32), make([]byte, 32), make([]byte, 32)
+	if err := store.AnnounceHistory(id, history); err != nil {
 		t.Fatal(err)
 	}
-	if err := importHistories(client, store, waLog.Noop); err == nil || errors.Is(err, errNotSaved) {
-		t.Errorf("err = %v", err)
+	return file
+}
+
+// historyServer answers for WhatsApp's media server.
+type historyServer func(path string) ([]byte, error)
+
+func (s historyServer) Download(_ context.Context, history whatsmeow.DownloadableMessage) ([]byte, error) {
+	return s(history.GetDirectPath())
+}
+
+// WhatsApp announces a history once, so it may only be forgotten when it can never come.
+func TestOnlyAHistoryThatCanNeverComeIsGivenUp(t *testing.T) {
+	status := func(code int) error { return whatsmeow.DownloadHTTPError{Response: &http.Response{StatusCode: code}} }
+	for _, c := range []struct {
+		answer error
+		kept   bool
+	}{
+		{io.ErrUnexpectedEOF, true},
+		{&net.OpError{Op: "read", Err: errors.New("connection reset by peer")}, true},
+		{errors.New("stream error: stream ID 1; INTERNAL_ERROR"), true},
+		{context.DeadlineExceeded, true},
+		{status(429), true},
+		{status(500), true},
+		{status(503), true},
+		{whatsmeow.ErrNotConnected, true},
+		{whatsmeow.ErrIQTimedOut, true},
+		{&whatsmeow.DisconnectedError{Action: "info query"}, true},
+		{&whatsmeow.IQError{Code: 503, Text: "service-unavailable"}, true},
+		{status(403), false},
+		{status(404), false},
+		{status(410), false},
+		{whatsmeow.ErrInvalidMediaHMAC, false},
+		{whatsmeow.ErrInvalidMediaSHA256, false},
+		{whatsmeow.ErrInvalidMediaEncSHA256, false},
+	} {
+		store, client := newTestStore(t), newTestClient(t)
+		file := historyFile(t, store, "A", historyItem("OLD1", types.EmptyJID, text("first")))
+		answer := fmt.Errorf("failed to download media from last host: %w", c.answer)
+		err := importHistories(client, historyServer(func(string) ([]byte, error) { return nil, answer }), store, waLog.Noop)
+		if kept := pendingHistories(t, store) == 1; kept != c.kept || (err != nil) != c.kept || errors.Is(err, errNotSaved) {
+			t.Errorf("%v: kept %v, want %v; err = %v", c.answer, kept, c.kept, err)
+		}
+		if !c.kept {
+			continue
+		}
+		if err := importHistories(client, historyServer(func(string) ([]byte, error) { return file, nil }), store, waLog.Noop); err != nil || pendingHistories(t, store) != 0 {
+			t.Errorf("%v, then the file: err = %v", c.answer, err)
+		}
+		wantStored(t, store, "OLD1", sentChat.User+"|first||")
 	}
+
+	store, client := newTestStore(t), newTestClient(t)
+	historyFile(t, store, "DAMAGED")
+	for id, history := range map[string]*waE2E.HistorySyncNotification{
+		"NOWHERE":  {},
+		"NO PATH":  {DirectPath: proto.String("v/history"), FileEncSHA256: make([]byte, 32)},
+		"NO CHECK": {DirectPath: proto.String("/v/history"), FileEncSHA256: make([]byte, 5)},
+	} {
+		if err := store.AnnounceHistory(id, history); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var asked []string
+	err := importHistories(client, historyServer(func(path string) ([]byte, error) {
+		asked = append(asked, path)
+		return []byte("not zlib"), nil
+	}), store, waLog.Noop)
+	if err != nil || pendingHistories(t, store) != 0 || len(asked) != 1 {
+		t.Errorf("err = %v, %d histories left, asked for %q", err, pendingHistories(t, store), asked)
+	}
+}
+
+// warnings counts what is logged as a warning.
+type warnings struct {
+	waLog.Logger
+	n *atomic.Int32
+}
+
+func (w warnings) Warnf(string, ...any) { w.n.Add(1) }
+
+// The connection may stay up for days, and then nothing else would bring the history.
+func TestAHistoryIsTriedAgainWithoutANewConnection(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t) // not connected, so every download fails
+	historyFile(t, store, "A")
+	usual := historyPause
+	historyPause = 10 * time.Millisecond
+	var failures atomic.Int32
+	handle := eventHandler(client, store, nil, warnings{waLog.Noop, &failures}, make(chan struct{}, 1), make(chan ending, 4))
+	historyPause = usual
+	handle(&events.Connected{})
+	waitUntil(t, "the third attempt", func() bool { return failures.Load() >= 3 })
 	if n := pendingHistories(t, store); n != 1 {
 		t.Errorf("%d histories are left, want 1", n)
 	}
