@@ -697,7 +697,9 @@ def list_chats(
         
         if query:
             conn.create_function("fold", 1, _fold, deterministic=True)
-            where_clauses.append(f"(instr({_folded('chats.name')}, ?1) > 0 OR instr({_folded('chats.jid')}, ?1) > 0 OR instr(chats.jid, ?2) > 0)")
+            # The end of an id, such as @lid, holds short names like Li, so it counts only when the query has an @.
+            jid = "chats.jid" if "@" in query else "substr(chats.jid, 1, instr(chats.jid, '@') - 1)"
+            where_clauses.append(f"(instr({_folded('chats.name')}, ?1) > 0 OR instr({_folded(jid)}, ?1) > 0 OR instr({jid}, ?2) > 0)")
             params.extend([_fold(query), bare_number(query)])
             
         if where_clauses:
@@ -759,8 +761,9 @@ def _fold(text: Union[str, bytes, None]) -> str:
     return (text or "").casefold().replace("\u0307", "").replace("ı", "i")
 
 
-def search_contacts(query: str) -> List[Contact]:
-    """Search people by name or number, in chats and in WhatsApp's contact store.
+def search_contacts(query: str) -> List[Union[Contact, str]]:
+    """Search people by name or number, in chats and in WhatsApp's contact store. The last item is a line
+    of text when some were left out.
 
     A person under both a phone number and a LID is listed once. Matching is done
     here because SQLite folds case for ASCII letters only.
@@ -770,11 +773,14 @@ def search_contacts(query: str) -> List[Contact]:
         cursor = conn.cursor()
         cursor.execute("SELECT jid, name FROM chats WHERE jid NOT LIKE '%@g.us' AND jid NOT LIKE '%@broadcast'")
         wanted, number = _fold(query.strip()), _fold(bare_number(query.strip()))
-        found = [(jid, name) for jid, name in cursor.fetchall()
-                 if wanted in _fold(name) or number in _fold(jid)]
+
+        def has_number(jid):  # list_chats says why
+            return number in _fold(jid if "@" in query else jid.split("@")[0])
+
+        found = [(jid, name) for jid, name in cursor.fetchall() if wanted in _fold(name) or has_number(jid)]
         found += [(row[0], None) for row in _session_rows(
                       "SELECT their_jid, full_name, push_name, business_name FROM whatsmeow_contacts")
-                  if number in _fold(row[0]) or any(wanted in _fold(field) for field in row)]
+                  if has_number(row[0]) or any(wanted in _fold(name) for name in row[1:])]
 
         people = {}
         for jid, name in found:
@@ -785,7 +791,9 @@ def search_contacts(query: str) -> List[Contact]:
             name = _display_name(name, jid)
             phone = next((j.split("@")[0] for j in jids if j.endswith("@s.whatsapp.net")), "")
             people[key] = Contact(phone_number=phone, name=name, jid=jid)
-        return sorted(people.values(), key=lambda c: (c.name or "", c.jid))[:50]
+        listed = sorted(people.values(), key=lambda c: (c.name or "", c.jid))
+        left_out = [f"Left out: {len(listed) - 50} more people. Search for more of the name or the number."] if len(listed) > 50 else []
+        return listed[:50] + left_out
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.

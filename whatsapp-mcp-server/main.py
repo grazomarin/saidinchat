@@ -44,7 +44,8 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
 
     Searches chats and the phone's contact list, so people with no chat yet are found
-    too. Names starting with "~" are the name the person set for themselves.
+    too. Names starting with "~" are the name the person set for themselves. When more than
+    50 people match, the last line says how many are left out.
 
     Args:
         query: Search term to match against contact names or phone numbers

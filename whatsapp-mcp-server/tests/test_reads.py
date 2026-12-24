@@ -450,6 +450,47 @@ class WrittenAsPeopleDoTest(unittest.TestCase):
             self.assertEqual([contact.jid for contact in whatsapp.search_contacts(number)], [PHONE], number)
 
 
+class ShortNameTest(unittest.TestCase):
+    """Every id ends in letters that are also in short names: @lid, @s.whatsapp.net, @g.us."""
+
+    def setUp(self):
+        self.store = Store(self)
+        self.store.chat("99990001@lid", "Omar")
+        self.store.chat(PHONE, "Omar Two")
+        self.store.chat("99990003@lid", "Li Wei")
+        self.store.chat("15550004@s.whatsapp.net", "Sa Net")
+        self.store.chat(GROUP, "Gus and friends")
+        self.store.session(contacts=[("99990005@lid", "Omar Three", ""), ("99990006@lid", "", "Lia")])
+
+    def people(self, query):
+        return [contact.name for contact in whatsapp.search_contacts(query)]
+
+    def chats(self, query):
+        return [chat.name for chat in whatsapp.list_chats(query=query)]
+
+    def test_is_not_found_in_an_id(self):
+        self.assertEqual(self.people("Li"), ["Li Wei", "~Lia"])
+        self.assertEqual(self.chats("LI"), ["Li Wei"])
+        for query in ("Sa", "net"):
+            self.assertEqual((self.people(query), self.chats(query)), (["Sa Net"], ["Sa Net"]), query)
+        self.assertEqual((self.people("hat"), self.chats("hat"), self.chats("g.us")), ([], [], []))
+
+    def test_an_id_or_a_part_of_the_number_still_finds_its_owner(self):
+        for query in ("99990003@lid", "99990003@LID", "99990003", "0003", "90003@l"):
+            self.assertEqual((self.people(query), self.chats(query)), (["Li Wei"], ["Li Wei"]), query)
+        self.assertEqual(self.chats(GROUP), ["Gus and friends"])
+        self.store.chat("15550009@s.whatsapp.net", "someone@example.com")
+        self.assertEqual((self.people("one@ex"), self.chats("one@ex")), (["someone@example.com"], ["someone@example.com"]))
+
+    def test_says_when_there_are_more_people_than_it_lists(self):
+        self.store.con.executemany("INSERT INTO chats VALUES (?, ?, NULL)",
+                                   [(f"{15560000 + n}@s.whatsapp.net", f"Alina {n:02}") for n in range(49)])
+        self.store.con.commit()
+        self.assertEqual(len(self.people("alina")), 49)
+        found = whatsapp.search_contacts("li")
+        self.assertEqual((len(found), found[-1]), (51, "Left out: 1 more people. Search for more of the name or the number."))
+
+
 class BeforeTheBridgeRanTest(unittest.TestCase):
     def test_says_to_start_it_and_creates_nothing(self):
         import read_chat
