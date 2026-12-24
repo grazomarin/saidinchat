@@ -325,6 +325,18 @@ func TestFatalExit(t *testing.T) {
 	}
 }
 
+// update.sh is for Linux and macOS only, so the message names the page for all systems.
+func TestAnOutdatedBuildPointsToTheUpdateSection(t *testing.T) {
+	const page = "docs/keep-it-running.md"
+	if _, reason, _ := fatalExit(&events.ClientOutdated{}); !strings.Contains(reason, page) || !strings.Contains(reason, "Update") {
+		t.Errorf("reason %q does not name the Update section of %s", reason, page)
+	}
+	text, err := os.ReadFile(filepath.Join("..", filepath.FromSlash(page)))
+	if err != nil || !strings.Contains(string(text), "\n## Update") {
+		t.Errorf("%s has no Update section (%v)", page, err)
+	}
+}
+
 // A service manager restarts the bridge at once, which must not become a stream
 // of refused logins.
 func TestFatalExitWaitsBeforeARestart(t *testing.T) {

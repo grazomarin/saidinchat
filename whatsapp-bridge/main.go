@@ -1596,7 +1596,7 @@ type ending struct {
 func fatalExit(evt interface{}) (code int, reason string, wait time.Duration) {
 	switch evt := evt.(type) {
 	case *events.ClientOutdated:
-		return exitOutdated, "WhatsApp rejected this build as outdated; run update.sh", 0
+		return exitOutdated, "WhatsApp rejected this build as outdated; see \"Update\" in docs/keep-it-running.md", 0
 	case *events.LoggedOut:
 		return exitNeedsLink, "WhatsApp logged this device out; run the bridge in a terminal and scan the QR code", 0
 	case *events.StreamReplaced:
