@@ -1953,7 +1953,7 @@ func TestLogoutForgetsTheSession(t *testing.T) {
 	}
 	endings := make(chan ending, 1)
 	eventHandler(client, store, container, waLog.Noop, make(chan struct{}, 1), endings)(&events.LoggedOut{})
-	if code := waitForEnd(waLog.Noop, client, nil, nil, endings, nil, nil); code != exitNeedsLink {
+	if code := waitForEnd(waLog.Noop, client, nil, nil, nil, endings, nil, nil); code != exitNeedsLink {
 		t.Errorf("exit code %d, want %d", code, exitNeedsLink)
 	}
 	if next, err := container.GetFirstDevice(ctx); err != nil || next.ID != nil {
@@ -2013,6 +2013,7 @@ func TestWaitForEnd(t *testing.T) {
 				close(qr)
 			}
 			connected, endings, stop := make(chan struct{}, 1), make(chan ending, 1), make(chan os.Signal, 1)
+			offline := make(chan struct{}, 1)
 			if c.connected {
 				connected <- struct{}{}
 			}
@@ -2021,7 +2022,7 @@ func TestWaitForEnd(t *testing.T) {
 			}
 			start, got, link := time.Now(), -1, &fakeLink{}
 			said := captureStdout(t, func() {
-				got = waitForEnd(waLog.Stdout("Client", "INFO", false), link, qr, connected, endings, stop, func() {
+				got = waitForEnd(waLog.Stdout("Client", "INFO", false), link, qr, offline, connected, endings, stop, func() {
 					os.Stdout.WriteString("connected!")
 					if c.stop {
 						stop <- os.Interrupt
@@ -2044,18 +2045,24 @@ func TestWaitForEnd(t *testing.T) {
 	}
 }
 
-// startBridge runs the program on its own store. Its only way out is a proxy that
-// does not exist, so it cannot reach WhatsApp.
-func startBridge(t *testing.T, env ...string) (int, string) {
+// bridgeProgram is the program on its own store. Its only way out is a proxy that does
+// not exist, so it cannot reach WhatsApp.
+func bridgeProgram(t *testing.T, env ...string) *exec.Cmd {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0])
 	cmd.Dir = t.TempDir()
 	const nowhere = "http://127.0.0.1:1"
 	cmd.Env = append(os.Environ(), "BRIDGE_TEST_RUN=1", "WHATSAPP_STORE="+filepath.Join(cmd.Dir, "store"), "WHATSAPP_BRIDGE_PORT="+freePort(t),
 		"HTTPS_PROXY="+nowhere, "HTTP_PROXY="+nowhere, "NO_PROXY=", "https_proxy="+nowhere, "http_proxy="+nowhere, "no_proxy=")
 	cmd.Env = append(cmd.Env, env...)
+	return cmd
+}
+
+func startBridge(t *testing.T, env ...string) (int, string) {
+	t.Helper()
+	cmd := bridgeProgram(t, env...)
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
 		t.Fatalf("cannot start the bridge: %v", err)
@@ -2074,6 +2081,25 @@ func freePort(t *testing.T) string {
 	return port
 }
 
+// linkedStore makes a store folder with the login of a device that WhatsApp never saw.
+func linkedStore(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("WHATSAPP_STORE", dir)
+	container, err := openSession(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer container.Close()
+	account := newTestClient(t).Store
+	device := container.NewDevice()
+	device.ID, device.LID, device.Account = account.ID, account.LID, account.Account
+	if err := container.PutDevice(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestFailedStartsSayWhyAndDoNotLookLikeSuccess(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -2082,19 +2108,7 @@ func TestFailedStartsSayWhyAndDoNotLookLikeSuccess(t *testing.T) {
 	defer taken.Close()
 	_, takenPort, _ := net.SplitHostPort(taken.Addr().String())
 
-	linked := t.TempDir()
-	t.Setenv("WHATSAPP_STORE", linked)
-	container, err := openSession(waLog.Noop)
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := newTestClient(t).Store
-	device := container.NewDevice()
-	device.ID, device.LID, device.Account = account.ID, account.LID, account.Account
-	if err := container.PutDevice(context.Background(), device); err != nil {
-		t.Fatal(err)
-	}
-	container.Close()
+	linked := linkedStore(t)
 	notAFolder := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(notAFolder, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -2111,7 +2125,6 @@ func TestFailedStartsSayWhyAndDoNotLookLikeSuccess(t *testing.T) {
 		{"store not absolute", []string{"WHATSAPP_STORE=my-store"}, 1, "WHATSAPP_STORE"},
 		{"store not a folder", []string{"WHATSAPP_STORE=" + notAFolder}, 1, "store"},
 		{"not linked, no terminal", nil, exitNeedsLink, "scan the QR code"},
-		{"linked, no network", []string{"WHATSAPP_STORE=" + linked}, 1, "Failed to connect"},
 	} {
 		if code, out := startBridge(t, c.env...); code != c.want || !strings.Contains(out, c.says) {
 			t.Errorf("%s: exit code %d, want %d, and %q in the output:\n%s", c.name, code, c.want, c.says, out)
@@ -2673,5 +2686,83 @@ func TestSettingsShareTheirWordsForOff(t *testing.T) {
 		if got := readOnly(); got != want.readOnly {
 			t.Errorf("WHATSAPP_READ_ONLY=%q: %v", value, got)
 		}
+	}
+}
+
+// At login the bridge may start before the Wi-Fi is there, and on macOS and Windows
+// nothing starts it a second time.
+func TestALinkedBridgeWaitsForTheNetwork(t *testing.T) {
+	dir := linkedStore(t)
+	// The first attempt fails at once. The next one hangs, like in a network that drops
+	// everything, and must not hold up Ctrl+C.
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	hanging := make(chan net.Conn, 1)
+	go func() {
+		if first, err := proxy.Accept(); err == nil {
+			first.Close()
+		}
+		if second, err := proxy.Accept(); err == nil {
+			hanging <- second
+		}
+	}()
+	cmd := bridgeProgram(t, "WHATSAPP_STORE="+dir, "HTTPS_PROXY=http://"+proxy.Addr().String(), "https_proxy=http://"+proxy.Addr().String())
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() {
+		cmd.Wait()
+		close(ended)
+	}()
+	select {
+	case conn := <-hanging:
+		defer conn.Close()
+	case <-ended:
+		t.Fatalf("the bridge gave up with exit code %d:\n%s", cmd.ProcessState.ExitCode(), out.String())
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil { // Windows cannot send it
+		cmd.Process.Kill()
+		<-ended
+		return
+	}
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		<-ended
+		t.Error("Ctrl+C had to wait for the network")
+	}
+	said := out.String()
+	if code := cmd.ProcessState.ExitCode(); code != 0 || !strings.Contains(said, "ERROR") || strings.Contains(said, "Connected to WhatsApp") {
+		t.Errorf("exit code %d after Ctrl+C:\n%s", code, said)
+	}
+}
+
+func TestTheTimeToAnswerBeginsWithTheNetwork(t *testing.T) {
+	usual := connectTimeout
+	defer func() { connectTimeout = usual }()
+	connectTimeout = 200 * time.Millisecond
+	client, offline := newTestClient(t), make(chan struct{}, 1)
+	keepTrying(client, offline)
+	const failures = 5
+	go func() {
+		for range failures {
+			client.AutoReconnectErrors = 500 // which would be a pause of 17 minutes
+			if !client.AutoReconnectHook(errors.New("no network")) || client.AutoReconnectErrors > 15 {
+				t.Errorf("gives up, or waits too long: %d errors", client.AutoReconnectErrors)
+			}
+			time.Sleep(connectTimeout / 2)
+		}
+	}()
+	start := time.Now()
+	code := waitForEnd(waLog.Noop, client, nil, offline, nil, nil, nil, nil)
+	if took := time.Since(start); code != 1 || took < failures*connectTimeout/2 {
+		t.Errorf("exit code %d after %v", code, took)
 	}
 }

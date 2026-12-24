@@ -1976,16 +1976,21 @@ func run() int {
 			return 1
 		}
 	}
-	if err := client.Connect(); err != nil {
+	offline := make(chan struct{}, 1)
+	keepTrying(client, offline)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := client.ConnectContext(ctx); err != nil {
+		cancel()
 		logger.Errorf("Failed to connect: %v", err)
 		return 1
 	}
 	defer client.Disconnect()
+	defer time.AfterFunc(time.Second, cancel) // Disconnect would wait for a connection attempt
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
-	return waitForEnd(logger, client, qrCodes, connected, endings, stop, func() {
+	return waitForEnd(logger, client, qrCodes, offline, connected, endings, stop, func() {
 		fmt.Println("\n✓ Connected to WhatsApp. Press Ctrl+C to disconnect and exit.")
 		if n, err := refreshChatNames(context.Background(), messageStore, client.Store.Contacts, client.Store.LIDs); err != nil {
 			logger.Warnf("Failed to refresh chat names: %v", err)
@@ -2128,10 +2133,22 @@ func forgetSession(container *sqlstore.Container) error {
 // connectTimeout is how long WhatsApp may take to let a linked device in.
 var connectTimeout = 2 * time.Minute
 
+// keepTrying has whatsmeow go on when a linked device cannot reach WhatsApp, also at the
+// start: at login the network may come up after the bridge. The pauses stay well below
+// connectTimeout, and offline hears of every failure.
+func keepTrying(client *whatsmeow.Client, offline chan<- struct{}) {
+	client.InitialAutoReconnect = client.Store.ID != nil
+	client.AutoReconnectHook = func(error) bool {
+		client.AutoReconnectErrors = min(client.AutoReconnectErrors, 15) // 2 seconds each
+		tell(offline, struct{}{})
+		return true
+	}
+}
+
 // waitForEnd shows the QR codes, if there are any, calls onConnected at the first
 // connection, and returns the exit code once there is a reason to stop.
-func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <-chan whatsmeow.QRChannelItem, connected <-chan struct{}, endings <-chan ending,
-	stop <-chan os.Signal, onConnected func()) int {
+func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <-chan whatsmeow.QRChannelItem,
+	offline, connected <-chan struct{}, endings <-chan ending, stop <-chan os.Signal, onConnected func()) int {
 	var tooLate, check <-chan time.Time
 	if qrCodes == nil {
 		tooLate = time.After(connectTimeout)
@@ -2161,6 +2178,11 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, qrCodes <
 			if onConnected != nil {
 				onConnected()
 				onConnected = nil
+			}
+
+		case <-offline:
+			if tooLate != nil {
+				tooLate = time.After(connectTimeout)
 			}
 
 		case <-tooLate:
