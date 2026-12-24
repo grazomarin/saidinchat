@@ -31,7 +31,12 @@ def pick_language(probs, setting):
 def whisper(language):
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    options = {"device": "cpu", "compute_type": "int8"}
+    try:
+        # Without this it asks Hugging Face for a newer version every time.
+        model = WhisperModel(WHISPER_MODEL, local_files_only=True, **options)
+    except Exception:  # not there, or only a part of it, which gives another error
+        model = WhisperModel(WHISPER_MODEL, **options)
 
     def run(path):
         lang = language
