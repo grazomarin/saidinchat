@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
@@ -37,6 +38,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -2820,6 +2822,36 @@ func waitUntil(t *testing.T, what string, done func() bool) {
 			t.Fatalf("waited in vain: %s", what)
 		}
 	}
+}
+
+// After linking, the phone sends chats, its address book and the names that people chose for
+// themselves in any order. No chat may keep a number for a name until the next start.
+func TestNamesThatComeAfterTheChats(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	handle := eventHandler(client, store, nil, waLog.Noop, make(chan struct{}, 1), make(chan ending, 4))
+	history := func(id string, chat types.JID) *waHistorySync.Conversation {
+		return &waHistorySync.Conversation{ID: proto.String(chat.String()), Messages: []*waHistorySync.HistorySyncMsg{historyItem(id, types.EmptyJID, text("hi"))}}
+	}
+	named := func(chat types.JID, want string) func() bool {
+		return func() bool {
+			var name string
+			store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chat.String()).Scan(&name)
+			return name == want
+		}
+	}
+	handle(announced(t, "CHATS", &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum(),
+		Conversations: []*waHistorySync.Conversation{history("OLD1", sentChat), history("OLD2", memberA)}}))
+	waitUntil(t, "the chats without names", func() bool { return named(sentChat, sentChat.User)() && named(memberA, memberA.User)() })
+
+	if err := client.Store.Contacts.PutAllContactNames(context.Background(), []waStore.ContactEntry{{JID: sentChat, FullName: "Nora Example"}}); err != nil {
+		t.Fatal(err)
+	}
+	handle(&events.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	waitUntil(t, "the name from the address book", named(sentChat, "Nora Example"))
+
+	handle(announced(t, "NAMES", &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_PUSH_NAME.Enum(),
+		Pushnames: []*waHistorySync.Pushname{{ID: proto.String(memberA.String()), Pushname: proto.String("Omar")}}}))
+	waitUntil(t, "the name somebody chose", named(memberA, "~Omar"))
 }
 
 // WhatsApp announces a history once. What is cut short, by a full disk or by Ctrl+C

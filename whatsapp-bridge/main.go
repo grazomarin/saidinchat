@@ -39,6 +39,7 @@ import (
 	"bytes"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
@@ -2349,6 +2350,7 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 				saved(messageStore.BelongsTo(own.User), endings)
 			}
 			err := importHistories(client, client, messageStore, logger)
+			nameChats(messageStore.life, messageStore, client, logger) // some names come with a history, after the chats
 			if saved(err, endings) && err != nil {
 				if again != nil {
 					again.Stop()
@@ -2387,6 +2389,11 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 		case *events.GroupInfo:
 			if v.Name != nil && v.Name.Name != "" {
 				return saved(messageStore.RenameChat(v.JID.String(), v.Name.Name), endings)
+			}
+
+		case *events.AppStateSyncComplete:
+			if v.Name == appstate.WAPatchCriticalUnblockLow { // the address book, often after the first chats
+				go nameChats(messageStore.life, messageStore, client, logger)
 			}
 
 		case *events.PairSuccess:
