@@ -6,14 +6,14 @@ A short-lived helper process does the work and then leaves memory again. Only on
 
 ## Whisper
 
-[Whisper](https://github.com/SYSTRAN/faster-whisper) (`large-v3-turbo`) is used unless you install something else. It knows about 100 languages, runs without a graphics card and downloads 1.6 GB on first use. On the author's laptop, three notes of about 30 seconds in total took 33 seconds, most of it for loading the model.
+[Whisper](https://github.com/SYSTRAN/faster-whisper) (`large-v3-turbo`) is used unless you install something else. It knows about 100 languages, runs without a graphics card and downloads 1.6 GB on first use. On my laptop, three notes of about 30 seconds in total took 33 seconds, most of it for loading the model.
 
 - `WHATSAPP_TRANSCRIBE_LANG`: by default Whisper guesses the language of each note. For clips of a few seconds the guess can be wrong. If your chats are in two or three languages, name them: `es,en`. A single language (`es`) is used for every note.
 - `WHATSAPP_WHISPER_MODEL`: a smaller model, such as `small`, is faster and makes more mistakes.
 
 ## GigaAM, for people who mix languages
 
-[GigaAM Multilingual](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) copes well with several languages inside one note. The author chose it over Whisper for notes that mix Azerbaijani, Russian and English, in a blind comparison on his own notes.
+[GigaAM Multilingual](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) copes well with several languages inside one note. I chose it over Whisper for notes that mix Azerbaijani, Russian and English, in a blind comparison on my own notes.
 
 Install it only if everyone in your chats speaks one of its languages: Armenian, Azerbaijani, Bashkir, Belarusian, Dutch, English, French, Georgian, German, Italian, Kazakh, Kyrgyz, Polish, Portuguese, Romanian, Russian, Spanish, Tajik, Tatar, Turkmen and Uzbek. Once it is installed, it goes first and also replaces transcripts that Whisper made.
 

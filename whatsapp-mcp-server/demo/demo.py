@@ -1,4 +1,4 @@
-"""Try the tools on an invented group chat, before linking a WhatsApp account.
+"""Try the tools on an invented chat with a client, before linking a WhatsApp account.
 
     uv run demo/demo.py            print the chat, with its voice notes transcribed on this computer
     uv run demo/demo.py --mcp      serve the same chat to an MCP client over stdio
@@ -13,17 +13,17 @@ import tempfile
 from datetime import datetime, time, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GROUP = "120363000000000042@g.us"
-NINA, THEO, LUCIA = "15550101", "15550102", "15550103"
-ME = "15550100"
+NORA, ME = "15550101", "15550100"
+NAME = "Nora (bike shop)"
+JID = f"{NORA}@s.whatsapp.net"
 # (time, sender, text or .ogg file)
 CHAT = [
-    ("09:12", NINA, "Flights are booked! We land in Lisbon on Friday at 14:05 ✈️"),
-    ("09:31", THEO, "theo-1.ogg"),
-    ("09:40", ME, "Great, I'll meet you two at the airport"),
-    ("11:47", NINA, "nina-1.ogg"),
-    ("12:03", THEO, "I'm in for dinner"),
-    ("13:20", LUCIA, "lucia-1.ogg"),
+    ("09:05", NORA, "Morning! Some thoughts on the website. Sorry, I talk a lot 😅"),
+    ("09:06", NORA, "nora-1.ogg"),
+    ("09:20", ME, "Got it, I'll take a look"),
+    ("11:32", NORA, "nora-2.ogg"),
+    ("11:33", NORA, "He says hi by the way"),
+    ("15:48", NORA, "nora-3.ogg"),
 ]
 
 
@@ -36,16 +36,16 @@ def build(folder):
             CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP,
                                    is_from_me BOOLEAN, media_type TEXT, filename TEXT, PRIMARY KEY (id, chat_jid));
         """)
-        os.makedirs(os.path.join(folder, GROUP))
+        os.makedirs(os.path.join(folder, JID))
         for number, (at, sender, said) in enumerate(CHAT, 1):
             stamp = datetime.combine(yesterday.date(), time.fromisoformat(at)).astimezone().isoformat(" ")
             voice = said.endswith(".ogg")
             if voice:
-                shutil.copy(os.path.join(HERE, said), os.path.join(folder, GROUP))
+                shutil.copy(os.path.join(HERE, said), os.path.join(folder, JID))
             con.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (f"DEMO{number}", GROUP, sender, "" if voice else said, stamp, sender == ME,
+                        (f"DEMO{number}", JID, sender, "" if voice else said, stamp, sender == ME,
                          "audio" if voice else "", said if voice else ""))
-        con.execute("INSERT INTO chats VALUES (?, 'Lisbon trip', ?)", (GROUP, stamp))
+        con.execute("INSERT INTO chats VALUES (?, ?, ?)", (JID, NAME, stamp))
     con.close()
     with sqlite3.connect(os.path.join(folder, "whatsapp.db")) as con:
         con.executescript("""
@@ -53,9 +53,7 @@ def build(folder):
             CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT,
                                              push_name TEXT, business_name TEXT, redacted_phone TEXT);
         """)
-        con.executemany("INSERT INTO whatsmeow_contacts VALUES ('', ?, '', ?, '', '', '')",
-                        [(f"{NINA}@s.whatsapp.net", "Nina"), (f"{THEO}@s.whatsapp.net", "Theo"),
-                         (f"{LUCIA}@s.whatsapp.net", "Lucía")])
+        con.execute("INSERT INTO whatsmeow_contacts VALUES ('', ?, '', ?, '', '', '')", (JID, NAME))
     con.close()
 
 
@@ -73,7 +71,7 @@ def main():
         else:
             sys.stdout.reconfigure(encoding="utf-8")  # Windows has a narrower one for pipes and files
             print("Transcribing three voice notes. The first run downloads the speech model (1.6 GB).", file=sys.stderr)
-            print(read_chat.read_chat("Lisbon trip", day="yesterday"))
+            print(read_chat.read_chat("Nora", day="yesterday"))
 
 
 if __name__ == "__main__":

@@ -21,20 +21,20 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
             heard = lambda paths, on_result, **k: [on_result(p, os.path.basename(p), "whisper") for p in paths] and []
             with mock.patch.object(whatsapp, "MESSAGES_DB_PATH", os.path.join(folder, "messages.db")), \
                     mock.patch.object(asr, "transcribe", heard):
-                out = read_chat.read_chat("lisbon", day="yesterday")
+                out = read_chat.read_chat("nora", day="yesterday")
         self.assertIn("6 messages, 3 voice notes, 3 transcribed now", out)
-        self.assertIn("From: Me: Great", out)
-        self.assertIn('From: Luc\u00eda: [audio', out)
-        self.assertIn('"nina-1.ogg"', out)
+        self.assertIn("From: Me: Got it", out)
+        self.assertIn('From: Nora (bike shop): [audio', out)
+        self.assertIn('"nora-1.ogg"', out)
 
     def test_prints_every_alphabet_into_a_pipe(self):
         """On Windows a pipe or a file gets an encoding that has neither emoji nor most alphabets."""
         with tempfile.TemporaryDirectory() as folder:
             demo.build(folder)
-            run = subprocess.run([sys.executable, os.path.join(HERE, "read_chat.py"), "lisbon", "--day", "yesterday", "--no-transcribe"],
+            run = subprocess.run([sys.executable, os.path.join(HERE, "read_chat.py"), "nora", "--day", "yesterday", "--no-transcribe"],
                                  capture_output=True, env=os.environ | {"WHATSAPP_STORE": folder, "PYTHONIOENCODING": "cp1252"})
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("at 14:05 \u2708", run.stdout.decode("utf-8"))
+        self.assertIn("a lot \U0001f605", run.stdout.decode("utf-8"))
 
     async def test_serves_the_chat_without_the_tools_that_send(self):
         from mcp import Client
@@ -45,7 +45,7 @@ class DemoTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("send_message", {tool.name for tool in (await client.list_tools()).tools})
             chats = (await client.call_tool("list_chats", {})).content
         self.assertEqual(len(chats), 1)
-        self.assertIn("Lisbon trip", chats[0].text)
+        self.assertIn("Nora (bike shop)", chats[0].text)
 
 
 if __name__ == "__main__":

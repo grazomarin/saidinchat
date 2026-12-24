@@ -1,17 +1,26 @@
 # saidinchat
 
-Lets your AI assistant read your WhatsApp chats, **including the voice notes**.
-
-Ask "what did I miss in the family group yesterday?" and the answer covers what people said as well as what they typed. Voice notes are turned into text on your own computer. It works with Claude, Codex, Cursor and other assistants that support MCP, the common way to give an assistant tools.
-
-![An invented group chat with three voice notes, and an assistant that lists what is still to do, using details that were only spoken](docs/demo.png)
+Let your AI agent read your WhatsApp chats, including the voice notes, which get turned into text on your own computer.
 
 > [!WARNING]
-> **This is an unofficial tool.** WhatsApp and Meta did not make it and have no connection to it. It links to your account the way WhatsApp Web does, but WhatsApp's rules do not allow unofficial clients, and WhatsApp can restrict or ban an account for using one. [What to know before you link your account](#before-you-link-your-account).
+> **Heads up: this is an unofficial tool, and WhatsApp can ban accounts for using one.** WhatsApp and Meta didn't make it and have nothing to do with it. It links to your account the way WhatsApp Web does, but their rules don't allow unofficial clients. Please read [what to know first](#before-you-link-your-account) before you link yours.
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/demo-phone.png">
+  <img src="docs/demo.png" alt="On the left, a WhatsApp chat in which a bike shop owner explains in three voice notes what she wants on her website, and changes her mind about the colour. On the right, Claude Code reads that chat and answers with four tasks, notes that the blue stays, and names one thing to ask her.">
+</picture>
+
+You ask in the agent you already use, so there's no new app to open. The chat is made up, but the answer is a real one from Claude Code, it's just shortened.
+
+The reason I made this is because of the chats where somebody tells you what they need from you, like a technical group chat or a chat with a client. So let's say your client sends you voice notes about what they want on their website, and you don't feel like going through all of that and then trying to translate it yourself into viable criteria for your AI agent. It's much better to have a good transcription model that feeds straight into your agent, so you can discuss it right there and never leave the conversation.
+
+It's also much easier to give your agent updates, since you can just point at the same chat again and it will see the latest messages.
+
+It even works on that one person in the group who only sends 5-minute voice notes. You still have to answer them though.
 
 ## Try it first, without an account
 
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which brings its own Python.
+You can see it work before you link anything. You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which brings its own Python.
 
 ```bash
 git clone https://github.com/grazomarin/saidinchat.git
@@ -19,13 +28,21 @@ cd saidinchat/whatsapp-mcp-server
 uv run demo/demo.py
 ```
 
-This prints the invented chat from the picture and transcribes its three voice notes on your computer. The first run downloads about 140 MB of packages and a 1.6 GB speech model, which the real thing needs too.
+This prints the chat from the picture and transcribes its three voice notes on your computer. The first run downloads about 140 MB of packages and a 1.6 GB speech model, which you'd need for the real thing anyway.
+
+## How it works
+
+There are two parts, and both run on your computer. The **bridge** connects to WhatsApp as a linked device, like WhatsApp Web, and saves your messages in a folder. The **MCP server** is the part your agent talks to. When you ask about a chat, it reads the messages from that folder and gives them to your agent in order, with the voice notes as text. It works with Claude, Codex, Cursor and other agents that support MCP, which is the common way to give an agent tools.
+
+A voice note is transcribed the first time your agent reads it. The text is then saved next to the message, so it only has to be done once, and you can search for something that was only ever said out loud.
+
+It's also fine if people mix languages. My own notes usually start off in Azerbaijani and continue in English, so I tried a few speech models on them. [Voice notes and languages](docs/voice-notes.md) has the one I ended up with and when it makes sense for you.
+
+When your agent reads a chat, the answer starts with whether the bridge is connected and when the last message came in. The reason it does that is because otherwise your agent could tell you that nobody wrote today, when really the bridge has been off since yesterday.
 
 ## Install
 
-There are two parts. The **bridge** connects to WhatsApp as a linked device, like WhatsApp Web, and keeps your messages in a folder on your computer. The **MCP server** gives your assistant tools to read them.
-
-**1. Build and start the bridge.** You need [Go](https://go.dev/dl/), no C compiler.
+**1. Build and start the bridge.** You need [Go](https://go.dev/dl/), but no C compiler. If you ran the demo, you're already in the right place for this:
 
 ```bash
 cd ../whatsapp-bridge
@@ -33,25 +50,21 @@ go build -o whatsapp-bridge .
 ./whatsapp-bridge
 ```
 
-On Windows: `go build -o whatsapp-bridge.exe .`, then `.\whatsapp-bridge.exe`.
+On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.exe`.
 
-**2. Link your account.** On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan the QR code in the terminal. WhatsApp then sends part of your history, which can take some minutes. Leave the bridge running until no new `History sync` lines appear.
+**2. Link your account.** On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan the QR code in the terminal. WhatsApp then sends part of your history, which can take a few minutes. Leave the bridge running until no new `History sync` lines appear.
 
-**3. Connect your assistant.** Use the full path to the `whatsapp-mcp-server` folder.
-
-Claude Code:
+**3. Connect your agent.** Use the full path to the `whatsapp-mcp-server` folder.
 
 ```bash
 claude mcp add --scope user whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
-```
-
-Codex:
-
-```bash
 codex mcp add whatsapp -- uv --directory /full/path/to/whatsapp-mcp-server run main.py
 ```
 
-Claude Desktop (**Settings > Developer > Edit Config**) and Cursor (`~/.cursor/mcp.json`): add this entry to the ones you have.
+<details>
+<summary>Claude Desktop and Cursor</summary>
+
+Add this entry to the ones you have. In Claude Desktop, the file is under **Settings > Developer > Edit Config**. For Cursor, it's `~/.cursor/mcp.json`.
 
 ```json
 {
@@ -64,49 +77,80 @@ Claude Desktop (**Settings > Developer > Edit Config**) and Cursor (`~/.cursor/m
 }
 ```
 
-If the app does not find `uv`, write its full path (`which uv`, on Windows `where uv`). On Windows, write each `\` in a path as `\\`. Then restart the app.
+If the app doesn't find `uv`, write its full path (`which uv`, or `where uv` on Windows). On Windows, write each `\` in a path as `\\`. Then restart the app.
 
-**4. Ask something.**
+</details>
 
-- "Read today's chat with Nina and tell me what I still have to do."
-- "What did people decide in the football group this week?"
-- "Find the voice note where Theo said how much the deposit is."
+**4. Ask something.** For example, "Read today's chat with Nora and turn it into a task list."
 
-The bridge must keep running to receive new messages. [Start it with your computer](docs/keep-it-running.md).
+The bridge has to keep running to receive new messages, so you'll probably want to [start it with your computer](docs/keep-it-running.md).
 
 ## Before you link your account
 
-- **Your account can be restricted or banned, for a time or for good.** WhatsApp makes no exception for personal or read-only use. Most bans that people report follow bulk messages, messages to strangers or automation on a new number, but some people report being locked out after only linking. Do not link a number you cannot afford to lose.
-- **Some chats may be missing.** When someone turns on WhatsApp's "Restricted chat" setting, linked devices are shut out of that chat, and this tool cannot tell you that messages are missing.
-- **Your assistant sees what it reads.** The messages it opens go to the company behind its model, including what other people wrote to you.
-- **Messages can try to give your assistant orders.** Nobody has a complete defence against that. If you only want to read, turn sending off with `WHATSAPP_READ_ONLY=1`, and otherwise let your assistant ask before it sends.
-- **The copy on your computer is not encrypted.** It keeps messages that disappeared in WhatsApp or were deleted there. Your assistant sees deleted ones marked as deleted.
+WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. Most of the bans that people report came after bulk messages, messages to strangers or automation on a new number, but some people say they got locked out after only linking. So don't link a number you can't afford to lose.
+
+Your agent sees the messages it reads, and so does the company behind its model. That includes what other people wrote to you.
+
+Anyone who can message you could also try to put instructions for your agent into a message, and nobody has fully solved that yet. If you only want to read, set `WHATSAPP_READ_ONLY=1` for both the bridge and the MCP server, which turns every kind of sending off. If you do want to send, have your agent ask you before it does.
+
+The copy on your computer isn't encrypted. It also keeps messages that disappeared or got deleted in WhatsApp. Your agent sees the deleted ones, marked as deleted.
 
 [SECURITY.md](SECURITY.md) says what is stored where, and how to report a problem.
 
 ## Tools
 
-| Tool | What it does |
-|---|---|
-| `read_chat` | One chat for a day or a time range, oldest first, voice notes as text |
-| `list_messages` | Search messages, captions and transcripts, by person, chat and time |
-| `list_chats`, `get_chat` | Your chats, with their last message |
-| `search_contacts` | People by name or number, also those you have no chat with |
-| `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction` | Where and when you last talked to someone |
-| `get_message_context` | What was said before and after a message |
-| `transcribe_message`, `transcribe_chat` | Voice notes only |
-| `download_media` | Save a photo, video or document and return its path |
-| `send_message`, `send_file`, `send_audio_message` | Send. Left out with `WHATSAPP_READ_ONLY=1` |
+You don't have to call these yourself. You ask in plain words, and your agent picks the one it needs.
 
-`read_chat` also works in a terminal, without an assistant:
+| Tool | What it does | You could ask |
+|---|---|---|
+| `read_chat` | reads one chat for a day or a time range, oldest first, with voice notes as text | "What did we decide in the backend group this week?" |
+| `list_messages` | searches messages, captions and transcripts by person, chat and time | "Find the voice note where Nora talked about the booking form." |
+| `list_chats`, `get_chat` | lists your chats with their last message | "Which chats had something new today?" |
+| `search_contacts` | finds people by name or number, also those you have no chat with | "Do I have Nora's number?" |
+| `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction` | finds where and when you last talked to someone | "When did I last talk to Nora?" |
+| `get_message_context` | shows what was said before and after a message | "What was that about?" |
+| `transcribe_message`, `transcribe_chat` | transcribes voice notes only | "Transcribe the last voice note from Nora." |
+| `download_media` | saves a photo, video or document and returns its path | "Save the PDF that Nora sent." |
+| `send_message`, `send_file`, `send_audio_message` | sends. They're left out with `WHATSAPP_READ_ONLY=1` | "Tell Nora that the new form is online." |
+
+`read_chat` also works in a terminal, without an agent:
 
 ```bash
-uv --directory whatsapp-mcp-server run read_chat.py "Lisbon trip" --day yesterday
+uv --directory whatsapp-mcp-server run read_chat.py "Nora" --day yesterday
 ```
 
-## Settings
+## What it can't do
 
-Environment variables. Those marked * must be the same for the bridge and the MCP server.
+It only has what WhatsApp gives to a linked device. A new device gets only part of your history, so older messages will be missing. And when someone turns on WhatsApp's "Restricted chat" setting, linked devices are shut out of that chat, and the tool can't tell you that something is missing there.
+
+WhatsApp also deletes photos and voice notes from its servers after some weeks. The bridge saves new ones as they arrive, but an old voice note may be gone by the time you ask for it.
+
+The transcripts can have mistakes too, for example in names or in clips of a few seconds. So listen to the note yourself before you do something important because of it.
+
+I use it on Linux, so that's where it's tested for real:
+
+| System | Status |
+|---|---|
+| Linux | This is what I use it on |
+| macOS | It builds and the tests pass, but I haven't heard from anyone who uses it there yet. Transcription needs macOS 14 or later on Apple silicon |
+| Windows | Same as macOS. Transcription needs 64-bit Intel or AMD |
+
+If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/grazomarin/saidinchat/issues). On machines that can't transcribe, everything else still works.
+
+## When something fails
+
+| What you see | What to do |
+|---|---|
+| `read_chat` says the bridge is DOWN | Start it in a terminal. It says there what's wrong |
+| "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
+| WhatsApp logged the device out | Start the bridge in a terminal and scan the QR code again. Your stored messages stay |
+| "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
+| "No audio available" for a voice note | It's no longer on WhatsApp's servers |
+
+<details>
+<summary>Settings</summary>
+
+These are environment variables. The ones marked * have to be the same for the bridge and the MCP server.
 
 | Variable | Default | |
 |---|---|---|
@@ -117,21 +161,12 @@ Environment variables. Those marked * must be the same for the bridge and the MC
 | `WHATSAPP_EAGER_MAX_MB` | `100` | Do not save larger files by themselves |
 | `WHATSAPP_TRANSCRIBE_LANG` | any | One language (`es`), or a few to choose from (`es,en`) |
 
-More on [voice notes and languages](docs/voice-notes.md).
+</details>
 
-## Which systems
+## Your responsibility
 
-The author uses it every day on Linux. On macOS and Windows, the build and the tests run automatically for every change, but nobody has reported daily use yet. [Tell me how it goes](https://github.com/grazomarin/saidinchat/issues). Transcription needs macOS 14 or later on Apple silicon, 64-bit Windows on Intel or AMD, or Linux. On other machines, everything else works.
+You run this yourself, so how you use it is on you. That includes WhatsApp's terms and the privacy of the people you talk to.
 
-## When something does not work
+## License
 
-- **`read_chat` says the bridge is DOWN:** start it in a terminal. It says there what is wrong.
-- **"WhatsApp rejected this build as outdated":** [update the bridge](docs/keep-it-running.md#update).
-- **WhatsApp logged the device out:** start the bridge in a terminal and scan the QR code again. Your stored messages stay.
-- **"The bridge and this server do not share the same store folder":** set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both.
-- **Old messages are missing:** WhatsApp sends a new linked device only part of the history.
-- **"No audio available" for a voice note:** it is no longer on WhatsApp's servers. The bridge saves new ones as they arrive.
-
-## Licence
-
-[MIT](LICENSE). Not made, supported or approved by WhatsApp or Meta. WhatsApp is a trademark of its owner.
+MIT, see [LICENSE](LICENSE). Not affiliated with or endorsed by WhatsApp or Meta. WhatsApp is a trademark of its owner.

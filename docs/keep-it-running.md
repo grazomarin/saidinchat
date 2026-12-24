@@ -42,7 +42,7 @@ To keep it running while you are logged out, run `loginctl enable-linger`.
 
 ## macOS
 
-Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. The author has no Mac, so please report if something is off.
+Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. I don't have a Mac, so please tell me if something is off.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -61,7 +61,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/whatsapp-bridge.plist
 
 ## Windows
 
-In **Task Scheduler**, create a task that runs `whatsapp-bridge.exe` when you log on, with the `whatsapp-bridge` folder in **Start in**. The author has not tried this either.
+In **Task Scheduler**, create a task that runs `whatsapp-bridge.exe` when you log on, with the `whatsapp-bridge` folder in **Start in**. I haven't tried this one either.
 
 ## Update
 
