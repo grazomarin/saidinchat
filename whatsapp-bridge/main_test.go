@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -2918,6 +2919,12 @@ func TestLogsNameNobody(t *testing.T) {
 	said := captureStdout(t, func() {
 		client.Log.Infof("Migrated 1 sessions from %s_1 to %s_1", sentToPN.User, sentChat.User) // as whatsmeow does
 		client.Log.Warnf("Error decrypting message 3EB01234567890 from %s", sentToPN)
+		// It prints a whole message when handling it takes long or is cut short.
+		message := &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"from": sentChat, "id": "SLOW", "notify": "Divorce\nDivorce"},
+			Content: []waBinary.Node{{Tag: "enc", Content: []byte("Divorce")}}}
+		client.Log.Warnf("Node handling took %s for %s", 6*time.Second, message)
+		client.Log.Warnf("Closing handler queue loop in the middle of handling %s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"from": testGroup},
+			Content: []waBinary.Node{{Tag: "subject", Attrs: waBinary.Attrs{"subject": "Divorce Lawyers"}}}})
 		for _, id := range []string{"NEW", "KNOWN"} {
 			handleMessage(client, store, liveEvent(id, sentChat, sentChat, text("x")), client.Log)
 			handleMessage(client, store, liveEvent("G"+id, testGroup, memberA, text("x")), client.Log)
@@ -2943,9 +2950,9 @@ func TestLogsNameNobody(t *testing.T) {
 			}
 		}
 	}
-	for _, id := range []string{"NEW", "GKNOWN", "DOC", "3EB01234567890"} {
+	for _, id := range []string{"NEW", "GKNOWN", "DOC", "3EB01234567890", "Node handling took 6s for <message …", "in the middle of handling <notification …"} {
 		if !strings.Contains(said, id) {
-			t.Errorf("message %s is not in the output:\n%s", id, said)
+			t.Errorf("%s is not in the output:\n%s", id, said)
 		}
 	}
 }

@@ -1910,19 +1910,23 @@ func localOnly(next http.Handler) http.Handler {
 // phoneNumber also matches the hidden ids of people and the ids of groups.
 var phoneNumber = regexp.MustCompile(`\b[0-9]{7,}`)
 
+// stanza matches what WhatsApp sent, as whatsmeow prints it when handling it takes long or
+// is cut short: with names, subjects of groups and line breaks, up to the end.
+var stanza = regexp.MustCompile(`(?s)<([\w:]+) .*`)
+
 // safeLogger keeps control characters that other people sent out of the terminal,
 // also in whatsmeow's own lines. Line breaks stay, for its stack traces. Debugf is
-// left alone because it is switched off. Numbers of people stay out of the lines that
-// come up in normal use; an error may need them.
+// left alone because it is switched off. Names and numbers of people stay out of the
+// lines that come up in normal use; an error may need them.
 type safeLogger struct{ waLog.Logger }
 
 func (l safeLogger) Errorf(msg string, args ...any) { l.Logger.Errorf("%s", printableLines(msg, args)) }
-func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", withoutNumbers(msg, args)) }
-func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", withoutNumbers(msg, args)) }
+func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", withoutPeople(msg, args)) }
+func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", withoutPeople(msg, args)) }
 func (l safeLogger) Sub(module string) waLog.Logger { return safeLogger{l.Logger.Sub(module)} }
 
-func withoutNumbers(msg string, args []any) string {
-	return phoneNumber.ReplaceAllString(printableLines(msg, args), "…")
+func withoutPeople(msg string, args []any) string {
+	return phoneNumber.ReplaceAllString(stanza.ReplaceAllString(printableLines(msg, args), "<$1 …>"), "…")
 }
 
 func printableLines(msg string, args []any) string {
