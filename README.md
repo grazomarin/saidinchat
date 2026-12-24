@@ -42,7 +42,7 @@ When your agent reads a chat, the answer starts with whether the bridge is conne
 
 ## Install
 
-**1. Build and start the bridge.** You need [Go](https://go.dev/dl/), but no C compiler, and [uv](https://docs.astral.sh/uv/getting-started/installation/) for step 3. If you skipped the demo, run `git clone https://github.com/grazomarin/saidinchat.git` and `cd saidinchat/whatsapp-mcp-server` first. Then:
+**1. Build and start the bridge.** You need [Go](https://go.dev/dl/) 1.26 or newer, but no C compiler, and [uv](https://docs.astral.sh/uv/getting-started/installation/) for step 3. If you skipped the demo, run `git clone https://github.com/grazomarin/saidinchat.git` and `cd saidinchat/whatsapp-mcp-server` first. Then:
 
 ```bash
 cd ../whatsapp-bridge
@@ -50,11 +50,11 @@ go build -o whatsapp-bridge .
 ./whatsapp-bridge
 ```
 
-On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.exe`.
+On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.exe`. If you only want your agent to read, start the bridge with sending turned off. That's explained at the end of step 3.
 
 **2. Link your account.** On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan the QR code in the terminal. WhatsApp then sends part of your history, which can take a few minutes. Leave the bridge running until no new `History sync` lines appear.
 
-**3. Connect your agent.** Use the full path to the `whatsapp-mcp-server` folder. The first command downloads what the server needs, so your agent doesn't have to wait for it the first time. After that, run the one for your agent.
+**3. Connect your agent.** Leave the bridge running and do this in a second terminal. Use the full path to the `whatsapp-mcp-server` folder. The first command downloads what the server needs, so your agent doesn't have to wait for it the first time. After that, run the one for your agent.
 
 ```bash
 uv --directory /full/path/to/whatsapp-mcp-server sync
@@ -87,7 +87,7 @@ If the app doesn't find `uv`, write its full path (`which uv`, or `where uv` on 
 <details>
 <summary>Only reading, with every kind of sending turned off</summary>
 
-The setting has to be on in both parts. If you already added the server, remove it first with `claude mcp remove whatsapp` or `codex mcp remove whatsapp`.
+The setting has to be on in both parts. If the bridge is running, stop it with Ctrl+C first, and start it again like this. If you already added the server, remove it first with `claude mcp remove whatsapp` or `codex mcp remove whatsapp`.
 
 ```bash
 WHATSAPP_READ_ONLY=1 ./whatsapp-bridge
@@ -99,7 +99,7 @@ In PowerShell, run `$env:WHATSAPP_READ_ONLY = "1"` before you start the bridge. 
 
 </details>
 
-**4. Ask something.** For example, "Read today's chat with Nora and turn it into a task list."
+**4. Ask something.** For example, "Read today's chat with Nora and turn it into a task list." If you skipped the demo, the first voice note also downloads the 1.6 GB speech model, so that answer takes a while.
 
 The bridge has to keep running to receive new messages, so you'll probably want to [start it with your computer](docs/keep-it-running.md).
 
@@ -131,7 +131,7 @@ You don't have to call these yourself. You ask in plain words, and your agent pi
 | `download_media` | saves a photo, video or document and returns its path | "Save the PDF that Nora sent." |
 | `send_message`, `send_file`, `send_audio_message` | sends. They're left out with `WHATSAPP_READ_ONLY=1` | "Tell Nora that the new form is online." |
 
-`read_chat` also works in a terminal, without an agent:
+`read_chat` also works in a terminal, without an agent. From the `saidinchat` folder:
 
 ```bash
 uv --directory whatsapp-mcp-server run read_chat.py "Nora" --day yesterday
@@ -163,12 +163,12 @@ If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/g
 | "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
 | WhatsApp logged the device out | Start the bridge in a terminal and scan the QR code again. Your stored messages stay |
 | "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
-| "No audio available" for a voice note | It's no longer on WhatsApp's servers |
+| "No audio available" for a voice note | The reason is in the same answer. Either the bridge isn't running, or the voice note is no longer on WhatsApp's servers |
 
 <details>
 <summary>Settings</summary>
 
-These are environment variables. The ones marked * have to be the same for the bridge and the MCP server.
+These are environment variables. For the bridge, put them in front of the command that starts it. For your agent, add `--env NAME=value` when you add the server, like in the read-only example in [step 3](#install). The ones marked * have to be the same for both.
 
 | Variable | Default | |
 |---|---|---|

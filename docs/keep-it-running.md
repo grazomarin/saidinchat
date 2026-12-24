@@ -44,7 +44,7 @@ To keep it running while you are logged out, run `loginctl enable-linger`.
 
 ## macOS
 
-Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. If the bridge stops because of a problem, macOS starts it again, at most every ten minutes. I don't have a Mac, so please tell me if something is off.
+Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. If the bridge stops because of a problem, macOS starts it again, at most every ten minutes. It doesn't keep the output, so if the bridge won't stay up, start it in a terminal to see why. I don't have a Mac, so please tell me if something is off.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -100,7 +100,7 @@ To link again, for example with another phone, stop the bridge, remove the devic
 
 ## One server for many sessions
 
-Every open session of your assistant starts its own copy of the Python server, about 45 MB each. If you keep many open, run one for all of them:
+Every open session of your assistant starts its own copy of the Python server, about 70 MB each. If you keep many open, run one for all of them:
 
 ```bash
 WHATSAPP_MCP_TOKEN="a long random text" uv --directory whatsapp-mcp-server run main.py --http
