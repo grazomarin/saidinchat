@@ -269,7 +269,7 @@ class BridgeStatusTest(unittest.TestCase):
             raise requests.ConnectionError()
         line = self.status(refused, "ActiveState=failed\nExecMainStatus=4\n")
         self.assertIn("DOWN", line)
-        self.assertIn("update.sh", line)
+        self.assertIn("the section Update of docs/keep-it-running.md", line)
         self.assertIn("Last message stored 2026-07-01", line)
         self.assertIn("scan the QR code", self.status(refused, "ActiveState=failed\nExecMainStatus=3\n"))
         self.assertIn("systemctl --user start", self.status(refused, "ActiveState=inactive\nExecMainStatus=0\n"))
