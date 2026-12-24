@@ -8,7 +8,7 @@ The bridge ends with an exit code that says whether a restart can help:
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 1 | Something went wrong | The last lines of its output say what. Then start it again |
+| 1 | Something went wrong, such as a full disk | The last lines of its output say what. Then start it again. WhatsApp sends again what couldn't be saved |
 | 3 | Not linked, or logged out by WhatsApp | Start it in a terminal and scan the QR code |
 | 4 | WhatsApp no longer accepts this version | Update it, see below |
 
@@ -44,7 +44,7 @@ To keep it running while you are logged out, run `loginctl enable-linger`.
 
 ## macOS
 
-Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. I don't have a Mac, so please tell me if something is off.
+Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. If the bridge stops because of a problem, macOS starts it again, at most every ten minutes. I don't have a Mac, so please tell me if something is off.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +54,8 @@ Save this as `~/Library/LaunchAgents/whatsapp-bridge.plist` with your own path. 
   <key>WorkingDirectory</key><string>/full/path/to/whatsapp-bridge</string>
   <key>ProgramArguments</key><array><string>/full/path/to/whatsapp-bridge/whatsapp-bridge</string></array>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>600</integer>
 </dict></plist>
 ```
 

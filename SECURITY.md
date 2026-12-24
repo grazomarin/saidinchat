@@ -15,6 +15,8 @@ Everything stays in the store folder on your computer (`whatsapp-bridge/store/`,
 - `api-token`: the password for the bridge's local interface.
 - One folder per chat with its photos, voice notes and documents.
 
+The bridge's own output never holds the text of a message. An error in it can name a phone number, so look through it before you share it.
+
 On Linux and macOS, only your own user can open the folder. On Windows it has the permissions of the folder around it, so keep it inside your user folder. Encrypting your disk is a good idea.
 
 ## What leaves your computer
