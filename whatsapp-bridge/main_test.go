@@ -2206,3 +2206,84 @@ func TestLoggerKeepsLinesButNoControlCharacters(t *testing.T) {
 		t.Errorf("logged %q", text)
 	}
 }
+
+// wantReadable fails if any stored text is not valid UTF-8: Python cannot read such
+// a row, and one of them stops every search.
+func wantReadable(t *testing.T, store *MessageStore) {
+	t.Helper()
+	for table, columns := range map[string][]string{
+		"chats":    {"jid", "name"},
+		"messages": {"id", "chat_jid", "sender", "content", "media_type", "filename", "url", "direct_path", "status"},
+	} {
+		for _, column := range columns {
+			rows, err := store.db.Query("SELECT COALESCE(" + column + ", '') FROM " + table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var text string
+				if err := rows.Scan(&text); err != nil {
+					t.Fatal(err)
+				}
+				if !utf8.ValidString(text) {
+					t.Errorf("%s.%s holds %q", table, column, text)
+				}
+			}
+			rows.Close()
+		}
+	}
+}
+
+// Whoever sends a message can cut it in the middle of a character, by accident or
+// on purpose, and nothing on the way checks it.
+func TestCutOffTextIsStoredReadable(t *testing.T) {
+	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
+	store, client := newTestStore(t), newTestClient(t)
+	const cut, whole = "See you \xf0\x9f", "See you \uFFFD"
+	file := func(name string) *waProto.Message {
+		return &waProto.Message{DocumentMessage: &waProto.DocumentMessage{Caption: proto.String(cut), FileName: proto.String(name),
+			URL: proto.String("https://example.invalid/\xf0\x9f"), DirectPath: proto.String("/v/\xf0\x9f")}}
+	}
+
+	handleMessage(client, store, liveEvent("LIVE", sentChat, sentChat, text(cut)), waLog.Noop)
+	handleMessage(client, store, liveEvent("FILE", sentChat, sentChat, file("a\xf0\x9f.pdf")), waLog.Noop)
+	handleMessage(client, store, liveEvent("EDITED", sentChat, sentChat, text("before")), waLog.Noop)
+	handleMessage(client, store, liveEvent("E1", sentChat, sentChat, editOf("EDITED", text(cut))), waLog.Noop)
+	handleMessage(client, store, liveEvent("E2", sentChat, sentChat, editOf("NEVER SEEN \xf0\x9f", text(cut))), waLog.Noop)
+	handleMessage(client, store, liveEvent("E3", sentChat, sentChat, revokeOf("NEVER SEEN \xf0\x9f", sentChat)), waLog.Noop)
+	syncHistory(client, store, sentChat, historyItem("OLD", types.EmptyJID, text(cut)), historyItem("OLDFILE", types.EmptyJID, file("b\xf0\x9f.pdf")))
+	if ok, said := deliverMessage(fakeSender{resp: sentResponse("SENT", sentAt)}, store, sentToPN, "1", text(cut), noChatName, waLog.Noop); !ok {
+		t.Fatal(said)
+	}
+	wantStored(t, store, "LIVE", sentChat.User+"|"+whole+"||")
+	wantStored(t, store, "FILE", sentChat.User+"|"+whole+"|document|")
+	wantStored(t, store, "EDITED", sentChat.User+"|"+whole+"||edited")
+	wantStored(t, store, "NEVER SEEN \uFFFD", sentChat.User+"|"+whole+"||deleted")
+	wantStored(t, store, "OLD", sentChat.User+"|"+whole+"||")
+	wantStored(t, store, "OLDFILE", sentChat.User+"|"+whole+"|document|")
+	wantStored(t, store, "SENT", sentByMe.User+"|"+whole+"||")
+	wantReadable(t, store)
+
+	// The names of people and groups come from others, too.
+	if _, _, err := client.Store.Contacts.PutPushName(context.Background(), memberA, "Nora \xf0\x9f"); err != nil {
+		t.Fatal(err)
+	}
+	handleMessage(client, store, liveEvent("NAMED", memberA, memberA, text("hi")), waLog.Noop)
+	if err := store.StoreChat(testGroup.String(), "Group \xf0\x9f", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	wantReadable(t, store)
+	if err := store.RenameChat(testGroup.String(), "New name \xf0\x9f"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreChat(sentChat.String(), sentChat.User, sentAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.Store.Contacts.PutPushName(context.Background(), sentChat, "Omar \xf0\x9f"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := refreshChatNames(context.Background(), store, client.Store.Contacts, client.Store.LIDs); n == 0 || err != nil {
+		t.Fatalf("refreshChatNames = %d, %v", n, err)
+	}
+	wantReadable(t, store)
+}

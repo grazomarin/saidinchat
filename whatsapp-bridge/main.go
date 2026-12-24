@@ -200,13 +200,25 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
+// write is the way into the database for everything that arrives or is sent. Text from
+// other people can be cut in the middle of a character, and the MCP server cannot read
+// a row that holds such text.
+func (store *MessageStore) write(query string, args ...any) (sql.Result, error) {
+	for i, arg := range args {
+		if text, ok := arg.(string); ok {
+			args[i] = strings.ToValidUTF8(text, "\uFFFD")
+		}
+	}
+	return store.db.Exec(query, args...)
+}
+
 // Store a chat in the database.
 // last_message_time only ever ADVANCES: an out-of-order or history-sync write
 // must not move a chat's newest-activity time backward. Stored times carry the
 // offset of the zone the bridge ran in, so they are compared as instants, not
 // as text.
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
+	_, err := store.write(
 		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
 		 ON CONFLICT(jid) DO UPDATE SET
 			name = excluded.name,
@@ -239,7 +251,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	// column the MCP server (transcribe.py) adds and owns. An existing filename is
 	// kept because the media was saved to disk under it, and the text of an edited
 	// or deleted message because this may be the original arriving again.
-	result, err := store.db.Exec(
+	result, err := store.write(
 		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -303,7 +315,7 @@ func (store *MessageStore) MarkDeleted(id, chatJID, sender string) (bool, error)
 }
 
 func (store *MessageStore) changeMessage(query string, args ...any) (bool, error) {
-	result, err := store.db.Exec(query, args...)
+	result, err := store.write(query, args...)
 	if err != nil {
 		return false, err
 	}
@@ -313,7 +325,7 @@ func (store *MessageStore) changeMessage(query string, args ...any) (bool, error
 
 // RenameChat changes the name of a chat that is already stored.
 func (store *MessageStore) RenameChat(jid, name string) error {
-	_, err := store.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, jid)
+	_, err := store.write("UPDATE chats SET name = ? WHERE jid = ?", name, jid)
 	return err
 }
 
@@ -1200,7 +1212,7 @@ type ResyncHistoryResponse struct {
 
 // Store additional media info in the database
 func (store *MessageStore) StoreMediaInfo(id, chatJID, url, directPath string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
-	_, err := store.db.Exec(
+	_, err := store.write(
 		"UPDATE messages SET url = ?, direct_path = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
 		url, directPath, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
 	)
@@ -1211,7 +1223,7 @@ func (store *MessageStore) StoreMediaInfo(id, chatJID, url, directPath string, m
 // media retry returns a new signed path. The media key and hashes are intrinsic
 // to the file's encryption and never change on a retry, so they're left alone.
 func (store *MessageStore) UpdateMediaPath(id, chatJID, url, directPath string) error {
-	_, err := store.db.Exec(
+	_, err := store.write(
 		"UPDATE messages SET url = ?, direct_path = ? WHERE id = ? AND chat_jid = ?",
 		url, directPath, id, chatJID,
 	)
@@ -2689,7 +2701,7 @@ func refreshChatNames(ctx context.Context, store *MessageStore, contacts contact
 		if name == "" {
 			continue
 		}
-		if _, err := store.db.Exec("UPDATE chats SET name = ? WHERE jid = ?", name, c.jid); err != nil {
+		if err := store.RenameChat(c.jid, name); err != nil {
 			return renamed, err
 		}
 		renamed++
