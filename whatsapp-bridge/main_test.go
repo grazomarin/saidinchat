@@ -1343,6 +1343,65 @@ func TestEditsAndDeletionsMarkTheStoredMessage(t *testing.T) {
 	}
 }
 
+// While a history is on its way, its messages can already be edited or deleted.
+func TestEditsAndDeletionsCanComeBeforeTheMessage(t *testing.T) {
+	client := newTestClient(t)
+	if err := client.Store.LIDs.PutLIDMapping(context.Background(), memberB, memberBPN); err != nil {
+		t.Fatal(err)
+	}
+	by := func(sender types.JID, m *waProto.Message) *events.Message {
+		return liveEvent("E", testGroup, sender, m)
+	}
+	byAdmin := func(author types.JID) *events.Message {
+		evt := by(memberA, revokeOf("M", author))
+		evt.Info.Edit = types.EditAttributeAdminRevoke
+		return evt
+	}
+	edit, deletion := editOf("M", text("meet at 7")), revokeOf("M", memberB)
+	for _, c := range []struct {
+		name   string
+		before []*events.Message
+		want   string
+	}{
+		{"edit", []*events.Message{by(memberB, edit)}, memberB.User + "|meet at 7||edited"},
+		{"edit under the sender's phone number", []*events.Message{by(memberBPN, edit)}, memberBPN.User + "|meet at 7||edited"},
+		{"deletion", []*events.Message{by(memberB, deletion)}, memberB.User + "|meet at 5||deleted"},
+		{"deletion under the sender's phone number", []*events.Message{by(memberBPN, deletion)}, memberB.User + "|meet at 5||deleted"},
+		{"deletion by someone else", []*events.Message{by(memberA, deletion)}, memberB.User + "|meet at 5||"},
+		{"deletion by an admin", []*events.Message{byAdmin(memberB)}, memberB.User + "|meet at 5||deleted"},
+		{"an admin deletes another message with this id", []*events.Message{byAdmin(memberA)}, memberB.User + "|meet at 5||"},
+		{"deletion by someone else, then by the sender", []*events.Message{by(memberA, deletion), by(memberB, deletion)}, memberB.User + "|meet at 5||deleted"},
+		{"edit, then deletion", []*events.Message{by(memberB, edit), by(memberB, deletion)}, memberB.User + "|meet at 7||deleted"},
+		{"deletion, then edit", []*events.Message{by(memberB, deletion), by(memberB, edit)}, memberB.User + "|meet at 7||deleted"},
+	} {
+		for from, arrive := range map[string]func(*MessageStore){
+			"live": func(store *MessageStore) {
+				handleMessage(client, store, liveEvent("M", testGroup, memberB, text("meet at 5")), waLog.Noop)
+			},
+			"history": func(store *MessageStore) {
+				syncHistory(client, store, testGroup, historyItem("M", memberB, text("meet at 5")))
+			},
+		} {
+			t.Run(c.name+", "+from, func(t *testing.T) {
+				store := newTestStore(t)
+				for _, evt := range c.before {
+					if err := handleMessage(client, store, evt, waLog.Noop); err != nil {
+						t.Error(err)
+					}
+				}
+				arrive(store)
+				wantStored(t, store, "M", c.want)
+				arrive(store)
+				wantStored(t, store, "M", c.want)
+				var other int
+				if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE id != 'M'").Scan(&other); err != nil || other != 0 {
+					t.Errorf("%d rows for the edits and deletions, %v", other, err)
+				}
+			})
+		}
+	}
+}
+
 func TestEditKeepsMediaAndTime(t *testing.T) {
 	t.Setenv("WHATSAPP_EAGER_DOWNLOAD", "false")
 	store, client := newTestStore(t), newTestClient(t)

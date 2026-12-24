@@ -181,6 +181,13 @@ func NewMessageStore() (*MessageStore, error) {
 			id TEXT PRIMARY KEY,
 			notification BLOB
 		);
+
+		CREATE TABLE IF NOT EXISTS pending_deletions (
+			id TEXT,
+			chat_jid TEXT,
+			author TEXT,
+			PRIMARY KEY (id, chat_jid, author)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -1144,8 +1151,13 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		}
 		id := revoke.GetKey().GetID()
 		chatJID := storedChat(client, messageStore, id, chat).String()
-		found, err := messageStore.MarkDeleted(id, chatJID, storedSender(client, messageStore, id, chatJID, author, false))
-		if err != nil || !found {
+		// Noted first, because a history may be storing the message at this moment.
+		_, err = messageStore.write("INSERT INTO pending_deletions (id, chat_jid, author) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+			id, chatJID, author.ToNonAD().String())
+		if err != nil {
+			return "", 0, err
+		}
+		if deleted, err := applyDeletions(client, messageStore, id, chatJID); err != nil || !deleted {
 			return "", 0, err
 		}
 		return "deletion", 0, nil
@@ -1189,13 +1201,43 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		return "", 0, err
 	}
 	if edited {
-		_, err := messageStore.EditMessage(id, chatJID, sender, content, msg.Info.IsFromMe)
-		return "edit", 0, err
+		if _, err := messageStore.EditMessage(id, chatJID, sender, content, msg.Info.IsFromMe); err != nil {
+			return "", 0, err
+		}
+		mediaType, fileLength = "edit", 0
+	}
+	if _, err := applyDeletions(client, messageStore, id, chatJID); err != nil {
+		return "", 0, err
 	}
 	if mediaType == "" {
 		return "text", 0, nil
 	}
 	return mediaType, fileLength, nil
+}
+
+// applyDeletions marks a message as deleted once both the message and a deletion by its
+// author are here. The deletion comes first when a history holds the message.
+func applyDeletions(client *whatsmeow.Client, messageStore *MessageStore, id, chatJID string) (deleted bool, err error) {
+	var authors string
+	err = messageStore.db.QueryRow("SELECT COALESCE(group_concat(author, ' '), '') FROM pending_deletions WHERE id = ? AND chat_jid = ?", id, chatJID).Scan(&authors)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errNotSaved, err)
+	}
+	for _, author := range strings.Fields(authors) {
+		jid, err := types.ParseJID(author)
+		if err != nil {
+			continue
+		}
+		deleted, err := messageStore.MarkDeleted(id, chatJID, storedSender(client, messageStore, id, chatJID, jid, false))
+		if err != nil {
+			return false, err
+		}
+		if deleted {
+			_, err := messageStore.write("DELETE FROM pending_deletions WHERE id = ? AND chat_jid = ?", id, chatJID)
+			return true, err
+		}
+	}
+	return false, nil
 }
 
 // resolveEdit reports whether msg is the new version of an earlier message. If so
