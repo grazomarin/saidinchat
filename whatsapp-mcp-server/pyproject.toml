@@ -1,5 +1,5 @@
 [project]
-name = "whatsapp-mcp-server"
+name = "saidinchat"
 version = "0.1.0"
 description = "Lets an AI assistant read your own WhatsApp chats, with voice notes turned into text"
 requires-python = ">=3.11"

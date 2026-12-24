@@ -1,4 +1,4 @@
-# whatsapp-mcp
+# saidinchat
 
 Lets your AI assistant read your WhatsApp chats, **including the voice notes**.
 
@@ -14,8 +14,8 @@ Ask "what did I miss in the family group yesterday?" and the answer covers what 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which brings its own Python.
 
 ```bash
-git clone https://github.com/grazomarin/whatsapp-mcp.git
-cd whatsapp-mcp/whatsapp-mcp-server
+git clone https://github.com/grazomarin/saidinchat.git
+cd saidinchat/whatsapp-mcp-server
 uv run demo/demo.py
 ```
 
@@ -121,7 +121,7 @@ More on [voice notes and languages](docs/voice-notes.md).
 
 ## Which systems
 
-The author uses it every day on Linux. On macOS and Windows, the build and the tests run automatically for every change, but nobody has reported daily use yet. [Tell me how it goes](https://github.com/grazomarin/whatsapp-mcp/issues). Transcription needs macOS 14 or later on Apple silicon, 64-bit Windows on Intel or AMD, or Linux. On other machines, everything else works.
+The author uses it every day on Linux. On macOS and Windows, the build and the tests run automatically for every change, but nobody has reported daily use yet. [Tell me how it goes](https://github.com/grazomarin/saidinchat/issues). Transcription needs macOS 14 or later on Apple silicon, 64-bit Windows on Intel or AMD, or Linux. On other machines, everything else works.
 
 ## When something does not work
 
