@@ -48,6 +48,7 @@ import (
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/keys"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -2299,7 +2300,27 @@ type sessionBuffer struct {
 func watchSession(device *waStore.Device, endings chan<- ending) {
 	if device.EventBuffer != nil {
 		device.EventBuffer = sessionBuffer{device.EventBuffer, endings}
+		device.PreKeys = firstKeys{device.PreKeys, device.EventBuffer.DoDecryptionTxn}
 	}
+}
+
+// firstKeys stores the 812 keys of a new link in one transaction. One by one they can take
+// 20 seconds, in which somebody looks at the page for linking. No message can ask for a key at
+// that time; later both would wait for each other.
+type firstKeys struct {
+	waStore.PreKeyStore
+	atOnce func(context.Context, func(context.Context) error) error
+}
+
+func (f firstKeys) GetOrGenPreKeys(ctx context.Context, count uint32) (made []*keys.PreKey, err error) {
+	if count <= whatsmeow.WantedPreKeyCount {
+		return f.PreKeyStore.GetOrGenPreKeys(ctx, count)
+	}
+	err = f.atOnce(ctx, func(ctx context.Context) error {
+		made, err = f.PreKeyStore.GetOrGenPreKeys(ctx, count)
+		return err
+	})
+	return made, err
 }
 
 func (b sessionBuffer) GetBufferedEvent(ctx context.Context, hash [32]byte) (*waStore.BufferedEvent, error) {

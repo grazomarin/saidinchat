@@ -2213,3 +2213,36 @@ func TestDrawnCodesCanBeRead(t *testing.T) {
 		}
 	}
 }
+
+type countedTxns struct {
+	waStore.EventBuffer
+	n int
+}
+
+func (c *countedTxns) DoDecryptionTxn(ctx context.Context, fn func(context.Context) error) error {
+	c.n++
+	return c.EventBuffer.DoDecryptionTxn(ctx, fn)
+}
+
+// Between the scan and the first chat, whatsmeow stores 812 keys. One by one that took up to 20
+// seconds on a busy disk.
+func TestTheFirstKeysAreStoredAtOnce(t *testing.T) {
+	device := newTestClient(t).Store
+	counted := &countedTxns{EventBuffer: device.EventBuffer}
+	device.EventBuffer = counted
+	watchSession(device, make(chan ending, 1))
+	keys, err := device.PreKeys.GetOrGenPreKeys(context.Background(), 812)
+	if err != nil || len(keys) != 812 || counted.n != 1 {
+		t.Fatalf("%d keys in %d transactions, %v", len(keys), counted.n, err)
+	}
+	if err := device.PreKeys.MarkPreKeysAsUploaded(context.Background(), keys[811].KeyID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := device.PreKeys.UploadedPreKeyCount(context.Background()); n != 812 || err != nil {
+		t.Errorf("%d keys are stored, %v", n, err)
+	}
+	// Later ones may meet a message that needs a key, too, and each would wait for the other.
+	if keys, err := device.PreKeys.GetOrGenPreKeys(context.Background(), whatsmeow.WantedPreKeyCount); err != nil || len(keys) != whatsmeow.WantedPreKeyCount || counted.n != 1 {
+		t.Errorf("%d keys in %d transactions, %v", len(keys), counted.n-1, err)
+	}
+}
