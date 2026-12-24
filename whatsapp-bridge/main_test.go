@@ -2884,3 +2884,18 @@ func TestLogsNameNobody(t *testing.T) {
 		}
 	}
 }
+
+// Ctrl+C or a lost connection during the download says nothing about the history itself.
+func TestAHistoryWaitsForAConnection(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := store.AnnounceHistory("A", &waE2E.HistorySyncNotification{DirectPath: proto.String("/v/history"),
+		MediaKey: make([]byte, 32), FileEncSHA256: make([]byte, 32), FileSHA256: make([]byte, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := importHistories(client, store, waLog.Noop); err == nil || errors.Is(err, errNotSaved) {
+		t.Errorf("err = %v", err)
+	}
+	if n := pendingHistories(t, store); n != 1 {
+		t.Errorf("%d histories are left, want 1", n)
+	}
+}

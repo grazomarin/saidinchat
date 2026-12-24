@@ -2413,7 +2413,12 @@ func importHistory(client *whatsmeow.Client, messageStore *MessageStore, notific
 	// true has whatsmeow store what else came with the history first. Its pairs of phone
 	// numbers and hidden ids decide which chat a message belongs to.
 	data, err := client.DownloadHistorySync(ctx, &history, true)
-	if err != nil {
+	var network net.Error
+	if errors.As(err, &network) || errors.Is(err, whatsmeow.ErrNotConnected) ||
+		errors.Is(err, whatsmeow.ErrIQDisconnected) || errors.Is(err, whatsmeow.ErrIQTimedOut) {
+		logger.Warnf("Failed to download history sync, will try again at the next connection: %v", err)
+		return err
+	} else if err != nil {
 		logger.Errorf("Failed to download history sync: %v", err)
 		return nil
 	}
