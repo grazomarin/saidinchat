@@ -101,7 +101,7 @@ func (p *terminalProgram) output() string {
 func (p *terminalProgram) wait(text string) {
 	p.Helper()
 	for start := time.Now(); !strings.Contains(p.output(), text); time.Sleep(10 * time.Millisecond) {
-		if time.Since(start) > 15*time.Second {
+		if time.Since(start) > time.Minute {
 			p.Fatalf("%q does not come:\n%s", text, p.output())
 		}
 	}

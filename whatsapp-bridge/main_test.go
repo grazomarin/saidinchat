@@ -2319,7 +2319,7 @@ func TestFailedStartsSayWhyAndDoNotLookLikeSuccess(t *testing.T) {
 		{"port taken, linked", []string{"WHATSAPP_BRIDGE_PORT=" + takenPort, "WHATSAPP_STORE=" + linked}, 1, "WHATSAPP_BRIDGE_PORT"},
 		{"store not absolute", []string{"WHATSAPP_STORE=my-store"}, 1, "WHATSAPP_STORE"},
 		{"store not a folder", []string{"WHATSAPP_STORE=" + notAFolder}, 1, "store"},
-		{"not linked, no terminal", nil, exitNeedsLink, "scan the QR code"},
+		{"not linked, no terminal", nil, exitNeedsLink, "in a terminal to link it"},
 	} {
 		if code, out := startBridge(t, c.env...); code != c.want || !strings.Contains(out, c.says) {
 			t.Errorf("%s: exit code %d, want %d, and %q in the output:\n%s", c.name, code, c.want, c.says, out)

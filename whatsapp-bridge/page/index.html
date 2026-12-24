@@ -31,20 +31,21 @@ b { font-weight: 600 }
 .note { color: var(--soft); max-width: 33em; font-size: 16px }
 .other { margin-top: 14px; font-size: 16px }
 .quiet { background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px }
-.tabs { display: flex; gap: 4px; margin-bottom: 10px; flex-wrap: wrap }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 10px }
+.tabs { display: flex; gap: 4px; flex-wrap: wrap }
 .tabs button { background: none; border: 0; border-radius: 9px; padding: 7px 12px; color: var(--soft) }
 .tabs button[aria-pressed=true] { background: #f3f6fa; color: var(--ink); font-weight: 600 }
-.cmd { position: relative; background: #1b1d23; color: #e8eaee; border-radius: 14px; padding: 18px 20px; font: 14.5px/1.7 var(--mono) }
+.cmd { background: #1b1d23; color: #e8eaee; border-radius: 14px; padding: 18px 20px; font: 14.5px/1.7 var(--mono) }
 .cmd code { display: block; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere }
-.cmd code::before { content: ""; float: right; width: 92px; height: 48px } /* room for the button */
 .cmd code span { display: inline-block; max-width: 100% }
 .copy { background: #fff; color: var(--ink); border: 0; border-radius: 9px; font: 600 15px/1 "Page", sans-serif; height: 36px; width: 84px }
-.cmd .copy { position: absolute; top: 14px; right: 14px }
+.bar .copy { background: var(--ink); color: #fff }
 .ask { background: #fff; border-radius: 16px; padding: 20px; display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: center; font-size: 20px; line-height: 1.35 }
 .ask .copy { background: var(--accent); color: #fff }
 .after { margin-top: 16px; color: var(--soft); font-size: 16px }
 .main { background: var(--accent); color: #fff; border: 0; border-radius: 999px; font-weight: 600; font-size: 18px; padding: 16px 26px }
 
+[hidden] { display: none !important } /* the panel is a flex box otherwise */
 .tile { position: relative; width: min(86vw, max(330px, min(36vw, 60vh, 560px))); aspect-ratio: 1; background: #fff; border-radius: 22px; overflow: hidden; view-transition-name: tile }
 .tile canvas, .panel { position: absolute; inset: 0; width: 100%; height: 100% }
 .panel { padding: 22px 22px 0; display: flex; flex-direction: column }
@@ -165,13 +166,13 @@ const how = `<ol class="steps"><li><span>Open <b>WhatsApp</b> on your phone</spa
 const risk = `<p class="note">saidinchat is unofficial, and WhatsApp can ban accounts for using tools like it. <button class="quiet" data-open="read">Read this before you link</button></p>`;
 const byNumber = `<p class="other"><button class="quiet" data-view="phone">Can’t scan it? Use your phone number</button></p>`;
 const typing = `<form class="num"><label for="number">Your number, with the country code</label><div><input id="number" type="tel" autocomplete="tel" placeholder="+1 555 014 2890" required><button class="copy" data-t="get"></button></div><p role="alert"></p></form>
-<ol class="steps"><li><span>On your phone, go to <b>WhatsApp</b> › <b>Linked devices</b> › <b>Link a device</b></span></li><li><span>Tap <b>Link with phone number instead</b></span></li><li><span>Type this code. It doesn’t come as a text message.</span></li></ol><p class="other"><button class="quiet" data-do="scan">Scan a code instead</button></p>`;
+<ol class="steps"><li><span>In <b>WhatsApp</b>, go to <b>Linked devices</b> › <b>Link a device</b></span></li><li><span>Tap <b>Link with phone number instead</b></span></li><li><span>Type this code. It doesn’t come as a text message.</span></li></ol><p class="other"><button class="quiet" data-do="scan">Scan a code instead</button></p>`;
 const AGENTS = { claude: ["Claude Code", "Paste it into a second terminal, then start Claude Code."], codex: ["Codex", "Paste it into a second terminal, then start Codex."], other: ["Another agent", "Add it to your agent’s MCP servers and restart the agent."] };
 let agent = "claude", view = "code";
 
 function commands() {
   if (!state.commands) return el(`<p class="note">Your agent needs one command. It’s in step 3 of the <a href="https://github.com/grazomarin/saidinchat#install" target="_blank" rel="noopener">README</a>.</p>`);
-  const part = el(`<div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><div class="cmd"><code></code><button class="copy" data-copy>Copy</button></div><p class="after">${AGENTS[agent][1]}</p>`);
+  const part = el(`<div class="bar"><div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><button class="copy" data-copy>Copy</button></div><div class="cmd"><code></code></div><p class="after">${AGENTS[agent][1]}</p>`);
   // Lines break between words only, not after the dashes of an option.
   for (const [i, line] of state.commands[agent].split("\n").entries()) {
     if (i) $("code", part).append("\n");
@@ -199,9 +200,10 @@ function side() {
       if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
       return ["linked" + agent, "You’re linked", "Your chats are coming in. You can connect your agent right away.", commands];
     case "other": return ["other", "That’s another account", `This folder holds the messages of the number ending in ${s.again?.ending}. You used the one ending in ${s.account?.ending}, so nothing was linked.`, `<p class="note">To link the other account as well, start a second bridge with <b>WHATSAPP_STORE</b> set to a folder of its own.</p>`];
-    case "problem": return ["problem" + s.problem.text, "That didn’t work", s.problem.text, ""];
+    case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", s.problem.text, ""];
     case "used": return ["used", "This page has expired", "Stop the bridge with Ctrl+C in the terminal and start it again. A new page opens.", ""];
     case "gone": return s.account ? ["gone", "You can close this page", "Your account is linked. Everything else happens between the bridge and your agent.", ""]
+      : s.problem && !s.problem.retry ? ["problem" + s.problem.text, "The bridge can’t go on", s.problem.text, ""] // it has ended since
       : ["gone", "The bridge has stopped", "Start it again in the terminal. A new page opens.", ""];
   }
   return ["phone", "Link with your phone number", "", typing];
@@ -365,10 +367,22 @@ function tile() {
     late = setTimeout(() => $(".sum").textContent ||= "Open WhatsApp on your phone, then it goes faster", 15000);
     play();
   }
-  if (s.account && !$(".face")) $(".who").append(el(`<span class="face in" data-t="face"></span><span class="in"><b data-t="name"></b><small data-t="ending"></small></span>${s.can_unlink ? `<button class="quiet in" data-open="wrong">Not you?</button>` : ""}`,
-    { face: [...(s.account.name || "?")][0].toUpperCase(), name: s.account.name || "Your account", ending: `number ending in ${s.account.ending}` }));
+  if (s.account) whose(s.account, s.can_unlink);
   fill();
   sum();
+}
+
+const PERSON = `<svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4.2"/><path d="M4 20.2a8 8 0 0 1 16 0z"/></svg>`;
+
+// The phone tells the number first, and the name some seconds later.
+function whose({ name, ending }, canUnlink) {
+  const box = $(".who");
+  if (!$(".face")) box.append(el(`<span class="face in"></span><span class="in"><b></b><small></small></span>`));
+  $("b", box).textContent = name || "Your account";
+  $("small", box).textContent = `number ending in ${ending}`;
+  $(".face").replaceChildren(name ? [...name][0].toUpperCase() : el(PERSON));
+  if (!canUnlink) $("button", box)?.remove();
+  else if (!$("button", box)) box.append(el(`<button class="quiet in" data-open="wrong">Not you?</button>`));
 }
 
 function sum() {
@@ -383,7 +397,7 @@ function show(next) {
   if (state.qr) tile.qr = state.qr;
   if (state.step !== "scan" && state.step !== "starting" && state.step !== "phone") view = "code";
   const [name, title, lead, rest] = side();
-  const notice = state.step === "problem" ? "" : state.problem?.text || "", key = name + notice;
+  const notice = state.step === "problem" || state.step === "gone" ? "" : state.problem?.text || "", key = name + notice;
   const layout = name === "phone" ? "phone" : ["used", "gone", "problem"].includes(state.step) && !state.account && !state.problem?.retry ? "alone" : "code";
   const change = () => {
     $(".app").dataset.view = layout;
@@ -410,8 +424,8 @@ document.addEventListener("click", async event => {
   if (data.view) { view = data.view; show(state); $("#number")?.focus() }
   else if (data.agent) { agent = data.agent; show.key = side()[0] + (state.problem?.text || ""); $(".rest").replaceChildren(commands()); $(`[data-agent=${agent}]`).focus() }
   else if ("copy" in data) {
-    const text = button.closest(".cmd") ? state.commands[agent] : button.previousElementSibling.textContent;
-    await navigator.clipboard.writeText(text).then(() => button.textContent = "Copied", () => getSelection().selectAllChildren(button.previousElementSibling));
+    const code = button.closest(".bar") && $(".cmd code"), from = code || button.previousElementSibling;
+    await navigator.clipboard.writeText(code ? state.commands[agent] : from.textContent).then(() => button.textContent = "Copied", () => getSelection().selectAllChildren(from));
     setTimeout(() => button.textContent = "Copy", 1600);
   }
   else if (data.open) { box.replaceChildren(el(INFO[data.open](), data.open === "wrong" ? { ending: state.account.ending } : {})); box.showModal() }

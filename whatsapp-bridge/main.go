@@ -1749,7 +1749,7 @@ func fatalExit(evt interface{}) (code int, reason string, wait time.Duration) {
 	case *events.ClientOutdated:
 		return exitOutdated, "WhatsApp rejected this build as outdated; see \"Update\" in docs/keep-it-running.md", 0
 	case *events.LoggedOut:
-		return exitNeedsLink, "WhatsApp logged this device out; run the bridge in a terminal and scan the QR code", 0
+		return exitNeedsLink, "WhatsApp logged this device out. Start the bridge in a terminal to link it again", 0
 	case *events.StreamReplaced:
 		return 1, "Another program connected with this WhatsApp login, probably a second copy of the bridge on the same store folder", 0
 	case *events.TemporaryBan:
@@ -2191,7 +2191,7 @@ func run() int {
 	if deviceStore.ID == nil {
 		if !onTerminal {
 			messageStore.Close()
-			logger.Errorf("Not linked to WhatsApp; run the bridge in a terminal and scan the QR code")
+			logger.Errorf("Not linked to WhatsApp. Start the bridge in a terminal to link it")
 			return exitNeedsLink
 		}
 		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -2850,7 +2850,7 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		return fmt.Errorf("client is not connected to WhatsApp")
 	}
 	if client.Store.ID == nil {
-		return fmt.Errorf("client is not logged in; scan the QR code first")
+		return fmt.Errorf("client is not linked to WhatsApp yet")
 	}
 	if count <= 0 {
 		count = 100

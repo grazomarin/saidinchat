@@ -170,7 +170,7 @@ If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/g
 |---|---|
 | `read_chat` says the bridge is DOWN | Start it in a terminal. It says there what's wrong |
 | "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
-| WhatsApp logged the device out | Start the bridge in a terminal and scan the QR code again. Your stored messages stay |
+| WhatsApp logged the device out | Start the bridge in a terminal and link it again. Your stored messages stay |
 | "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
 | "No audio available" for a voice note | The reason is in the same answer. Either the bridge isn't running, or the voice note is no longer on WhatsApp's servers |
 
@@ -184,6 +184,7 @@ These are environment variables. For the bridge, put them in front of the comman
 | `WHATSAPP_READ_ONLY` * | off | `1` turns every kind of sending off |
 | `WHATSAPP_STORE` * | `whatsapp-bridge/store` | Full path of the folder for messages, media and login |
 | `WHATSAPP_BRIDGE_PORT` * | `8090` | Local port of the bridge |
+| `WHATSAPP_LINK` | browser | `terminal` links in the terminal, without opening a page |
 | `WHATSAPP_EAGER_DOWNLOAD` | on | `off` turns it off. Save photos, voice notes and files as they arrive, except view-once ones and those in channels. WhatsApp deletes them from its servers after some weeks |
 | `WHATSAPP_EAGER_MAX_MB` | `100` | Do not save larger files by themselves |
 | `WHATSAPP_TRANSCRIBE_LANG` | any | One language (`es`), or a few to choose from (`es,en`) |

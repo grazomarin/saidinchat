@@ -1747,7 +1747,11 @@ func (f *linkFront) leftAlone() {
 }
 
 func (f *linkFront) order(order linkOrder) error {
-	return f.do(context.Background(), order)
+	err := f.do(context.Background(), order)
+	if err == nil {
+		f.last = linkState{} // the same problem as before may be there already, and has to be said again
+	}
+	return err
 }
 
 func (f *linkFront) typed(line string) {

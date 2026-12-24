@@ -2246,3 +2246,27 @@ func TestTheFirstKeysAreStoredAtOnce(t *testing.T) {
 		t.Errorf("%d keys in %d transactions, %v", len(keys), counted.n-1, err)
 	}
 }
+
+// Without a network the next failure can be there before the terminal has looked at the state in
+// between. The person has asked for something, so the terminal has to say it again.
+func TestTheTerminalSaysTheSameProblemAgain(t *testing.T) {
+	fail := func(s *linkState) { s.Problem = &linkProblem{Text: "There is no connection.", Retry: true} }
+	for _, typed := range []string{"+1 555 010 2890", ""} {
+		board := newLinkBoard()
+		front := &linkFront{board: board, lines: make(chan string), size: func() (int, int) { return 100, 50 }, do: func(context.Context, linkOrder) error {
+			board.step(stepPhone, nil)
+			board.step(stepProblem, fail)
+			return nil
+		}}
+		said := captureStdout(t, func() {
+			board.step(stepProblem, fail)
+			front.show(board.now())
+			front.typed(typed)
+			front.show(board.now())
+			front.show(board.now())
+		})
+		if n := strings.Count(said, "There is no connection. Press Enter to try again."); n != 2 {
+			t.Errorf("%q: said %d times:\n%s", typed, n, said)
+		}
+	}
+}
