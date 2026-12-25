@@ -26,11 +26,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	"rsc.io/qr"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -778,6 +780,18 @@ func TestNameOfTheDeviceIsOneThatWhatsAppAccepts(t *testing.T) {
 		if got := deviceName(goos); got != want {
 			t.Errorf("%s: %q, want %q", goos, got, want)
 		}
+	}
+}
+
+// Under Linked devices, the phone shows what a new device calls itself.
+func TestThePhoneListsTheBridgeByItsName(t *testing.T) {
+	newTestStore(t)
+	var says waCompanionReg.DeviceProps
+	if err := proto.Unmarshal(newTestSession(t).NewDevice().GetClientPayload().GetDevicePairingData().GetDeviceProps(), &says); err != nil {
+		t.Fatal(err)
+	}
+	if says.GetOs() != "saidinchat" || says.GetPlatformType() != waCompanionReg.DeviceProps_UNKNOWN {
+		t.Errorf("the phone shows %q with the icon of %v", says.GetOs(), says.GetPlatformType())
 	}
 }
 

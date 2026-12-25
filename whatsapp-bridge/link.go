@@ -31,9 +31,11 @@ import (
 	"time"
 	"unicode"
 
+	"google.golang.org/protobuf/proto"
 	"rsc.io/qr"
 
 	"go.mau.fi/whatsmeow"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -657,6 +659,10 @@ func cleanNumber(typed string) (string, error) {
 	}
 	return number, nil
 }
+
+// The phone lists a new device by this name for as long as it is linked. For the icon there are
+// only those of browsers and WhatsApp's own apps, so it stays the plain one.
+func init() { waStore.DeviceProps.Os = proto.String("saidinchat") }
 
 // deviceName is what the phone shows for this computer while it asks for the code. WhatsApp
 // accepts only the names of real browsers and systems.
