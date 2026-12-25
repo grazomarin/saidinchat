@@ -114,6 +114,12 @@ def _hide_what_is_not_shared(conn) -> None:
     conn.execute(f"CREATE TEMP VIEW messages AS SELECT * FROM main.messages WHERE chat_jid IN (SELECT jid FROM main.chats WHERE {shown})")
 
 
+def nothing(answer: str) -> str:
+    """An answer without results, which the agent must not take for "never happened" if some chats are kept from it."""
+    note = sharing_note()
+    return f"{answer} {note}" if note and note != NOT_CHOSEN else answer  # bridge_problem() says the other one
+
+
 CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
 NOT_CHOSEN = f"The user has not chosen yet which chats to share with you. Ask the user to run this in the whatsapp-bridge folder: {CHOOSE}"
 
@@ -532,7 +538,7 @@ def list_messages(
             result.append(message)
             
         if not result:
-            return "No messages to display."
+            return nothing("No messages to display.")
 
         # Newest match first, until the answer is full.
         texts, shown, used, answered, trimmed = {}, [], 0, 0, 0
@@ -933,7 +939,7 @@ def get_last_interaction(jid: str) -> str:
         msg_data = cursor.fetchone()
 
         if not msg_data:
-            return "No messages from or to this number or id."
+            return nothing("No messages from or to this number or id.")
 
         message = Message(
             timestamp=_when(msg_data[0]),

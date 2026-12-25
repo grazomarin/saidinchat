@@ -175,4 +175,7 @@ def transcribe_chat(chat_jid, limit=50, language=None):
         "ORDER BY transcription IS NOT NULL, transcription_model IS NOT NULL, CAST(strftime('%s', timestamp) AS INTEGER) DESC LIMIT ?",
         (*jids, NO_TEXT_YET, NO_TEXT_YET, *copy_params, min(limit, whatsapp.MAX_ROWS)),
     )]
-    return {"success": True, "pending_found": len(keys), **transcribe_messages(keys, language)}
+    answer = {"success": True, "pending_found": len(keys), **transcribe_messages(keys, language)}
+    if not _query(f"SELECT 1 FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) LIMIT 1", jids):
+        answer["notes"] = [*answer["notes"], whatsapp.nothing("No messages of this chat.")]
+    return answer

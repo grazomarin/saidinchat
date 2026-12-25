@@ -188,6 +188,8 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
             summary += f", {result['unavailable']} with no audio available"
     head = [status, f"Chat: {name} | {label} | {summary}"] + [f"Note: {note}" for note in notes]
     tail = [] if rows else ["No messages in this range."]
+    if not rows and whatsapp.sharing_note() and not _rows(f"SELECT 1 FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) LIMIT 1", jids):
+        tail = ["None of its messages are saved yet. If the user has only just shared this chat, they have to come from the phone first."]
     if len(lines) < len(messages):
         rest = f"since={messages[len(lines)].timestamp.astimezone().isoformat()}"
         if until or not since:

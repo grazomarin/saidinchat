@@ -16,6 +16,9 @@ NORA, MUM = "100000000000002@lid", "100000000000003@lid"
 class Sharing(unittest.TestCase):
     def setUp(self):
         self.store = Store(self)
+        nobody = mock.patch.object(whatsapp, "WHATSAPP_API_BASE_URL", "http://127.0.0.1:1/api")  # not a bridge that runs here
+        nobody.start()
+        self.addCleanup(nobody.stop)
         for jid, name in ((NORA, "Nora (client)"), (MUM, "Mum")):
             self.store.chat(jid, name)
             self.store.message(f"M{jid[14]}", jid, "2026-12-20 10:00:00+00:00", f"words of {name}")
@@ -57,6 +60,26 @@ class Sharing(unittest.TestCase):
         self.assertIn("chats", said)
         with self.assertRaisesRegex(LookupError, "whatsapp-bridge chats"):
             read_chat.read_chat("Mum")
+
+    def test_an_empty_answer_says_that_chats_may_not_be_shared(self):
+        self.store.con.execute("DELETE FROM messages WHERE chat_jid = ?", (NORA,))
+        self.store.con.commit()
+        ask = {"list_messages": lambda: main.list_messages(query="Mum"), "of a chat": lambda: main.list_messages(chat_jid=MUM),
+               "list_chats": lambda: main.list_chats(query="Mum"), "contacts": lambda: main.search_contacts("Mum"),
+               "last": lambda: main.get_last_interaction("15550102"), "chat": lambda: main.get_chat(MUM),
+               "direct": lambda: main.get_direct_chat_by_contact("15550102"), "of a contact": lambda: main.get_contact_chats("15550102"),
+               "voice notes": lambda: main.transcribe_chat(MUM)}
+        for name, tool in ask.items():
+            with self.subTest(name):
+                self.assertNotIn("shares only", str(tool()))
+        self.share("chosen", NORA)
+        for name, tool in ask.items():
+            with self.subTest(name):
+                self.assertIn("The user shares only 1 chat with you.", str(tool()))
+                self.assertIn("whatsapp-bridge chats", str(tool()))
+        self.assertIn("have to come from the phone first", read_chat.read_chat("Nora"))
+        self.store.message("NEW", NORA, "2026-12-01 10:00:00+00:00", "x")
+        self.assertNotIn("from the phone first", read_chat.read_chat("Nora"))
 
     def test_nothing_is_seen_before_the_choice(self):
         self.share("asking")

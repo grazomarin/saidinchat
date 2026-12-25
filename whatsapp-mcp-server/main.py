@@ -37,12 +37,17 @@ sending_tool = shared.plain_tool(mcp, sends=True)
 
 def with_bridge_problem(answer):
     """The answer, below the line that says why messages may be missing, if they may."""
-    problem = bridge_problem() or (None if answer else sharing_note())
+    problem = bridge_problem()
+    if not answer:
+        note = sharing_note()
+        problem = "\n".join(line for line in (problem, note if note not in (problem or "") else None) if line) if note else problem
     if not problem:
         return answer
-    if answer is None:
-        return problem
     return [problem, *answer] if isinstance(answer, list) else f"{problem}\n{answer}"
+
+def no_chat():
+    note = sharing_note()
+    return {"note": note} if note else None
 
 @tool
 def search_contacts(query: str) -> List[Dict[str, Any]]:
@@ -150,7 +155,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
         include_last_message: Whether to include the last message (default True)
     """
     chat = whatsapp_get_chat(chat_jid, include_last_message)
-    return chat
+    return chat or no_chat()
 
 @tool
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
@@ -160,7 +165,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
         sender_phone_number: The phone number to search for
     """
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
-    return chat
+    return chat or no_chat()
 
 @tool
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
