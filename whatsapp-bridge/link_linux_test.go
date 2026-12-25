@@ -54,6 +54,11 @@ func openTerminal(t *testing.T) (screen, inside *os.File) {
 // startInTerminal starts the bridge. The only browser it can find is the given script.
 func startInTerminal(t *testing.T, browser string, env ...string) *terminalProgram {
 	t.Helper()
+	return runInTerminal(t, browser, "", env...)
+}
+
+func runInTerminal(t *testing.T, browser, command string, env ...string) *terminalProgram {
+	t.Helper()
 	programs := t.TempDir()
 	if err := os.WriteFile(filepath.Join(programs, "xdg-open"), []byte("#!/bin/sh\n"+browser), 0o700); err != nil {
 		t.Fatal(err)
@@ -62,6 +67,9 @@ func startInTerminal(t *testing.T, browser string, env ...string) *terminalProgr
 	defer inside.Close()
 	cmd := bridgeProgram(t, append([]string{"PATH=" + programs, "TERM=xterm", "DISPLAY=:99", "SSH_CONNECTION=", "SSH_CLIENT=", "SSH_TTY=",
 		"WSL_DISTRO_NAME=", "WSL_INTEROP=", "OUT=" + programs}, env...)...)
+	if command != "" {
+		cmd.Args = append(cmd.Args, command)
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inside, inside, inside
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := cmd.Start(); err != nil {
@@ -278,5 +286,42 @@ func TestReadingEndsWithTheLinking(t *testing.T) {
 	io.WriteString(screen, "x")
 	if columns, rows := windowSize(inside); columns != 80 || rows != 24 {
 		t.Errorf("the window is %d by %d", columns, rows)
+	}
+}
+
+func TestTheCommandForChatsInATerminal(t *testing.T) {
+	store := storeForTheCommand(t)
+	store.Close()
+	dir := "WHATSAPP_STORE=" + storeDir()
+
+	// On a computer without a browser.
+	p := runInTerminal(t, "exit 1", "chats", dir, "DISPLAY=", "WAYLAND_DISPLAY=")
+	p.wait("new ones too: ")
+	if said := p.output(); !strings.HasPrefix(said, "Which chats can your agent read?") {
+		t.Errorf("said\n%s", said)
+	}
+	p.press("1\n")
+	p.wait("Press Enter to share it")
+	p.press("\n")
+	p.wait("Type yes to go on: ")
+	p.press("yes\n")
+	<-p.ended
+	if code := p.cmd.ProcessState.ExitCode(); code != 0 || !strings.HasSuffix(p.output(), "\nYour agent can read 1 chat.\n") {
+		t.Errorf("exit code %d:\n%s", code, p.output())
+	}
+
+	// With one, and Ctrl+C instead of a choice.
+	p = runInTerminal(t, "exit 0", "chats", dir)
+	p.wait("choose here instead.\n")
+	time.Sleep(200 * time.Millisecond)
+	if said := p.output(); said != "Your browser opens with your chats. If it doesn't, press Enter and choose here instead.\n" {
+		t.Errorf("said\n%s", said)
+	}
+	p.press("\n")
+	p.wait("Picked: ")
+	p.press("\x03")
+	<-p.ended
+	if code := p.cmd.ProcessState.ExitCode(); code != 130 || !strings.HasSuffix(p.output(), "Nothing has changed.\n") {
+		t.Errorf("exit code %d:\n%s", code, p.output())
 	}
 }

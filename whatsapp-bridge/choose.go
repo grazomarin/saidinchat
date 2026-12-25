@@ -447,7 +447,7 @@ func chooseChats() int {
 	closePage, opened := func() {}, make(chan error, 1)
 	if command := browserCommand(runtime.GOOS, os.Getenv, exec.LookPath, typing); command != nil {
 		if newAddress, end, err := servePage(board, do, choose.picks); err == nil {
-			front.browser, closePage = true, end
+			front.browser, front.last.Step, closePage = true, stepChoose, end
 			terminal.print("Your browser opens with your chats. If it doesn't, press Enter and choose here instead.\n")
 			go func() { opened <- openBrowser(command, newAddress()) }()
 		}
@@ -456,7 +456,7 @@ func chooseChats() int {
 	if typing {
 		front.lines = typedLines(os.Stdin, over, over)
 	} else if !front.browser {
-		fmt.Fprintln(os.Stderr, "Run this in a terminal")
+		fmt.Fprintln(os.Stderr, "Run this in a terminal.")
 		return 1
 	}
 	var showing sync.WaitGroup

@@ -14,7 +14,6 @@ import (
 
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 // arrives has the phone send three chats, as after linking.
@@ -216,23 +215,18 @@ func TestThePageGetsTheListWithoutTheIDsOfWhatsApp(t *testing.T) {
 
 // ---- the command ----
 
-// storeForTheCommand is the store of an account that is linked, in the folder where the test runs.
+// storeForTheCommand has two chats with a message in each, saved before chats could be chosen.
 func storeForTheCommand(t *testing.T) *MessageStore {
 	t.Helper()
-	store := newTestStore(t)
-	if _, err := apiToken(); err != nil {
-		t.Fatal(err)
-	}
-	session, err := openSession(waLog.Noop)
+	linkedStore(t)
+	store, err := NewMessageStore()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Close()
-	device := session.NewDevice()
-	lt := &linkTest{T: t}
-	client := newTestClient(t)
-	client.Store = device
-	lt.save(client, myPhone)
+	t.Cleanup(func() { store.Close() })
+	if _, err := apiToken(); err != nil {
+		t.Fatal(err)
+	}
 	for _, chat := range []types.JID{clientChat, familyChat} {
 		if err := store.StoreChat(chat.String(), "Chat "+chat.User[14:], sentAt); err != nil {
 			t.Fatal(err)

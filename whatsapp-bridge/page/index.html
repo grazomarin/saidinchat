@@ -99,7 +99,7 @@ b { font-weight: 600 }
 /* choosing the chats: a list over the whole width */
 .app[data-view=choose] { padding-bottom: 0; grid-template-columns: minmax(0, 1fr) }
 .app[data-view=choose] .stage { display: block; width: 100%; max-width: 1240px; margin: 0 auto; padding: 36px 0 0 }
-.app[data-view=choose] .side { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 40px; align-items: end; align-content: start }
+.app[data-view=choose] .side { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto 1fr auto; gap: 0 40px; align-items: end; min-height: 100% }
 .app[data-view=choose] .rest { display: contents }
 .app[data-view=choose] .tile { display: none }
 .app[data-view=choose] h1 { font-size: clamp(30px, 3.4vw, 46px) }
@@ -109,7 +109,7 @@ b { font-weight: 600 }
 .find svg { position: absolute; left: 13px; top: 13px; width: 18px; height: 18px; color: var(--soft); pointer-events: none }
 .find input { font: inherit; color: inherit; width: 100%; height: 44px; border: 1px solid var(--line); border-radius: 11px; background: #fff; padding: 0 14px 0 40px }
 .chats, .foot { grid-column: 1 / -1 }
-.chats { list-style: none; padding: 24px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 8px; align-content: start; min-height: calc(100vh - 330px) }
+.chats { list-style: none; padding: 24px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 8px; align-self: start }
 .chats label { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border-radius: 11px; background: #fff; cursor: pointer }
 .chats label:hover { background: #f6f8fb }
 .chats label:has(:checked) { background: #fbe6dc }
@@ -127,7 +127,7 @@ b { font-weight: 600 }
 .foot p { color: var(--soft); font-size: 16px }
 .foot .bad { color: #a32c05 }
 .sum button { font-size: 15px }
-@media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr) } .find { width: 100%; margin-top: 18px } }
+@media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr auto } .find { width: 100%; margin-top: 18px } }
 
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }

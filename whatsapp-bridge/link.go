@@ -1978,7 +1978,7 @@ func (f *linkFront) greet() {
 
 // run goes on until over is closed. opened says whether the browser could open the page.
 func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
-	if f.alone = f.lines == nil; !f.browser {
+	if f.alone = f.lines == nil; !f.browser && f.board.now().Step != stepChoose {
 		f.introduce()
 	}
 	for {
