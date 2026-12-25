@@ -30,7 +30,7 @@ def _connect():
     for column in ("transcription", "transcription_model"):
         if column not in columns:
             try:
-                con.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+                con.execute(f"ALTER TABLE main.messages ADD COLUMN {column} TEXT")
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e):  # another call has just added it
                     raise
@@ -105,7 +105,7 @@ def transcribe_messages(keys, language=None, force=False):
             return False
 
         def save(path, text, model):
-            con.execute("UPDATE messages SET transcription=?, transcription_model=? WHERE id=? AND chat_jid=?",
+            con.execute("UPDATE main.messages SET transcription=?, transcription_model=? WHERE id=? AND chat_jid=?",
                         (text, model + GIGAAM_FAILED if path in failed else model, *owner[path]))
             con.commit()
             models.append(model)
@@ -113,16 +113,16 @@ def transcribe_messages(keys, language=None, force=False):
         def gigaam_failed(path):
             failed.add(path)
             if path in upgrade:
-                con.execute("UPDATE messages SET transcription_model=COALESCE(transcription_model, 'unknown') || ? "
+                con.execute("UPDATE main.messages SET transcription_model=COALESCE(transcription_model, 'unknown') || ? "
                             "WHERE id=? AND chat_jid=?", (GIGAAM_FAILED, *owner[path]))
             else:
-                con.execute("UPDATE messages SET transcription_model=? "
+                con.execute("UPDATE main.messages SET transcription_model=? "
                             "WHERE id=? AND chat_jid=? AND transcription IS NULL AND transcription_model IS NULL",
                             (NO_TEXT_YET, *owner[path]))
             con.commit()
 
         def whisper_too_slow(path):
-            con.execute("UPDATE messages SET transcription_model=? WHERE id=? AND chat_jid=? AND transcription IS NULL",
+            con.execute("UPDATE main.messages SET transcription_model=? WHERE id=? AND chat_jid=? AND transcription IS NULL",
                         (WHISPER_TOO_SLOW + GIGAAM_FAILED if path in failed else WHISPER_TOO_SLOW, *owner[path]))
             con.commit()
 

@@ -85,7 +85,56 @@ def connect(timeout: float = 5) -> sqlite3.Connection:
                           f"{os.path.normpath(os.path.dirname(MESSAGES_DB_PATH))} yet.")
     conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=timeout)
     conn.text_factory = _text
+    try:
+        _hide_what_is_not_shared(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _sharing(conn) -> str:
+    """Which chats the user shares: "all", the "chosen" ones, or "asking" until the user has chosen. See sharing.go in the bridge."""
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sharing'").fetchone():
+        return "all"  # an older bridge
+    row = conn.execute("SELECT mode FROM main.sharing").fetchone()
+    return row[0] if row else "all"
+
+
+def _hide_what_is_not_shared(conn) -> None:
+    """Views in the place of the two tables, so that no query of this server can show other chats.
+
+    SQLite looks for a name among the temporary ones first. A change has to name main.messages.
+    """
+    mode = _sharing(conn)
+    if mode == "all":
+        return
+    shown = "shared" if mode == "chosen" else "0"
+    conn.execute(f"CREATE TEMP VIEW chats AS SELECT * FROM main.chats WHERE {shown}")
+    conn.execute(f"CREATE TEMP VIEW messages AS SELECT * FROM main.messages WHERE chat_jid IN (SELECT jid FROM main.chats WHERE {shown})")
+
+
+CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
+NOT_CHOSEN = f"The user has not chosen yet which chats to share with you. Ask the user to run this in the whatsapp-bridge folder: {CHOOSE}"
+
+
+def sharing_note() -> Optional[str]:
+    """For an answer without results: the chat may be there, but not shared."""
+    try:
+        conn = connect()
+    except LookupError:
+        return None
+    try:
+        mode = _sharing(conn)
+        if mode == "all":
+            return None
+        if mode != "chosen":
+            return NOT_CHOSEN
+        count = conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+        return (f"The user shares only {count} {'chat' if count == 1 else 'chats'} with you. "
+                f"To add one, the user can run this in the whatsapp-bridge folder: {CHOOSE}")
+    finally:
+        conn.close()
 
 
 def _text(stored: bytes) -> str:
@@ -791,9 +840,13 @@ def search_contacts(query: str) -> List[Union[Contact, str]]:
             return number in _fold(jid if "@" in query else jid.split("@")[0])
 
         found = [(jid, name) for jid, name in cursor.fetchall() if wanted in _fold(name) or has_number(jid)]
-        found += [(row[0], None) for row in _session_rows(
-                      "SELECT their_jid, full_name, push_name, business_name FROM whatsmeow_contacts")
-                  if has_number(row[0]) or any(wanted in _fold(name) for name in row[1:])]
+        known = [(row[0], None) for row in _session_rows(
+                     "SELECT their_jid, full_name, push_name, business_name FROM whatsmeow_contacts")
+                 if has_number(row[0]) or any(wanted in _fold(name) for name in row[1:])]
+        if _sharing(conn) != "all":  # only people whose chat is shared
+            shared = {row[0] for row in conn.execute("SELECT jid FROM chats")}
+            known = [person for person in known if shared.intersection(person_jids(person[0]))]
+        found += known
 
         people = {}
         for jid, name in found:

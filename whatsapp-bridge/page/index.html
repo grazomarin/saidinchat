@@ -66,7 +66,9 @@ b { font-weight: 600 }
 .rows li { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px; border-radius: 11px; background: var(--row) }
 .rows b { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .rows i { font-style: normal; margin-left: auto; color: var(--soft); font-size: 15px; white-space: nowrap; font-feature-settings: "tnum" }
-.sum { position: absolute; left: 22px; right: 22px; bottom: 15px; text-align: center; font-feature-settings: "tnum" }
+.sum { position: absolute; left: 22px; right: 22px; bottom: 15px; display: flex; gap: 12px; justify-content: center; font-feature-settings: "tnum" }
+.sum span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.sum button { margin-left: auto; white-space: nowrap; color: var(--soft) }
 .letters { position: absolute; inset: 0; display: flex; gap: 6px; align-items: center; justify-content: center }
 .letters i { width: clamp(30px, 8.4vw, 46px); height: 64px; border-radius: 9px; background: var(--row); display: grid; place-items: center; font: 700 clamp(28px, 7vw, 38px)/1 var(--mono) }
 .letters i:nth-child(4) { margin-right: 14px }
@@ -94,6 +96,39 @@ b { font-weight: 600 }
 .num .copy:disabled { opacity: .55; cursor: default }
 .num p { height: 52px; padding-top: 6px; font-size: 16px; line-height: 1.4; color: #a32c05; text-wrap: balance } /* there is room for two lines from the start */
 
+/* choosing the chats: a list over the whole width */
+.app[data-view=choose] { padding-bottom: 0; grid-template-columns: minmax(0, 1fr) }
+.app[data-view=choose] .stage { display: block; width: 100%; max-width: 1240px; margin: 0 auto; padding: 36px 0 0 }
+.app[data-view=choose] .side { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 40px; align-items: end; align-content: start }
+.app[data-view=choose] .rest { display: contents }
+.app[data-view=choose] .tile { display: none }
+.app[data-view=choose] h1 { font-size: clamp(30px, 3.4vw, 46px) }
+.app[data-view=choose] .lead { margin: 10px 0 0 }
+.mark .you { margin-left: auto; font: 400 15px/1.3 "Page", sans-serif; color: var(--soft); text-align: right; min-width: 0; overflow-wrap: anywhere }
+.find { position: relative; width: 300px }
+.find svg { position: absolute; left: 13px; top: 13px; width: 18px; height: 18px; color: var(--soft); pointer-events: none }
+.find input { font: inherit; color: inherit; width: 100%; height: 44px; border: 1px solid var(--line); border-radius: 11px; background: #fff; padding: 0 14px 0 40px }
+.chats, .foot { grid-column: 1 / -1 }
+.chats { list-style: none; padding: 24px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 8px; align-content: start; min-height: calc(100vh - 330px) }
+.chats label { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border-radius: 11px; background: #fff; cursor: pointer }
+.chats label:hover { background: #f6f8fb }
+.chats label:has(:checked) { background: #fbe6dc }
+.chats label:has(:focus-visible) { outline: 3px solid #f0894f; outline-offset: 1px }
+.chats input { appearance: none; margin: 0; width: 22px; height: 22px; flex: none; border: 2px solid #8a97ab; border-radius: 7px; background: #fff; cursor: pointer; outline: 0 }
+.chats input:checked { border-color: var(--accent); background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.4l3 3 6-6.6' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/18px no-repeat }
+.chats svg { width: 18px; height: 18px; color: var(--soft); flex: none }
+.chats b { min-width: 0; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.chats label:has(:checked) b { font-weight: 600 }
+.chats i { font-style: normal; margin-left: auto; color: var(--soft); font-size: 15px; white-space: nowrap; font-feature-settings: "tnum" }
+.none { color: var(--soft); padding: 12px 0; grid-column: 1 / -1; overflow-wrap: anywhere }
+.foot { position: sticky; bottom: 0; background: var(--ground); border-top: 1px solid var(--line); padding: 16px 0 20px; display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center }
+.foot .main { min-width: 212px }
+.foot .main:disabled { background: #c3cddb; color: #4b586b; cursor: default }
+.foot p { color: var(--soft); font-size: 16px }
+.foot .bad { color: #a32c05 }
+.sum button { font-size: 15px }
+@media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr) } .find { width: 100%; margin-top: 18px } }
+
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }
 dialog h2 { font: 700 25px/1.2 "Page head", "Page", sans-serif; margin-bottom: 12px }
@@ -109,7 +144,7 @@ dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px
 </head>
 <body>
 <div class="app" data-view="code">
-  <header class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#b93a08" d="M12.500 4h23A9.500 9.500 0 0 1 45 13.500v16A9.500 9.500 0 0 1 35.500 39H22.200l-9.600 7.100c-1 .75-2.400 0-2.400-1.200v-6.200A9.500 9.500 0 0 1 3 29.500v-16A9.500 9.500 0 0 1 12.500 4Z"/><path fill="#fff" data-cut="" d="M17.6 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C12.1 14.600 14.5 12 17.6 12Z"/><path fill="#fff" data-cut="" d="M31 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C25.5 14.600 27.9 12 31 12Z"/></svg><span>saidinchat</span></header>
+  <header class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#b93a08" d="M12.500 4h23A9.500 9.500 0 0 1 45 13.500v16A9.500 9.500 0 0 1 35.500 39H22.200l-9.600 7.100c-1 .75-2.400 0-2.400-1.200v-6.200A9.500 9.500 0 0 1 3 29.500v-16A9.500 9.500 0 0 1 12.500 4Z"/><path fill="#fff" data-cut="" d="M17.6 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C12.1 14.600 14.5 12 17.6 12Z"/><path fill="#fff" data-cut="" d="M31 12c3.300 0 5.600 2.400 5.600 5.700 0 5.600-3 10.200-7.600 12.700-.9.500-1.900-.5-1.400-1.400.9-1.600 1.500-3.200 1.800-4.900-2.300-.7-3.900-2.600-3.900-5.700C25.5 14.600 27.9 12 31 12Z"/></svg><span>saidinchat</span><span class="you"></span></header>
   <main class="stage">
     <div class="side" aria-live="polite"><div class="head"></div><div class="rest"></div></div>
     <div class="tile"><canvas role="img" aria-label="QR code to scan with WhatsApp"></canvas><div class="panel" hidden></div></div>
@@ -166,7 +201,8 @@ async function follow() {
         const answer = await call(`/state?after=${misses ? -1 : state.v}&seen=${document.hidden ? 0 : 1}`, { signal: AbortSignal.timeout(30000) });
         if (answer.ok) show(await answer.json());
         misses = 0;
-        if (state.over) return show({ ...state, step: "gone", was: "linked" }); // the page ends here, and the bridge goes on
+        if (state.step === "chosen") return;
+        if (state.over) return show({ ...state, step: "gone", was: state.step }); // the page ends here, and the bridge goes on
       } catch (error) {
         if (error.message === "not this page") return show({ step: "used" });
         if (++misses === 3) show({ ...state, step: "gone", was: state.step });
@@ -205,6 +241,94 @@ function commands() {
   return part;
 }
 
+const canRead = () => state.shared == null ? "Your agent can read all your chats" : `Your agent can read ${words.count(state.shared, "chat", "chats")}`;
+
+// ---- choosing the chats ----
+
+const KIND = { person: `<svg viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Person"><circle cx="12" cy="8" r="4.2"/><path d="M4 20.2a8 8 0 0 1 16 0z"/></svg>`, group: `<svg viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Group"><circle cx="8.6" cy="8.6" r="3.6"/><path d="M1.8 19.4a6.8 6.8 0 0 1 13.6 0z"/><path d="M14.4 12a3.4 3.4 0 1 0-1.2-6.4 5.6 5.6 0 0 1 0 5.8c.4.3.8.5 1.2.6zM17.4 19.4h4.8a6 6 0 0 0-6.6-6 8.8 8.8 0 0 1 1.8 6z"/></svg>` };
+const GLASS = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L18 18"/></svg>`;
+const day = seconds => { const date = new Date(seconds * 1000), old = date.getFullYear() !== new Date().getFullYear(); return seconds ? date.toLocaleDateString("en", { month: "short", ...old ? { year: "numeric" } : { day: "numeric" } }) : "" };
+let picks = null; // the list from the bridge: chats by id, what is picked, and whether that is everything
+
+function chooser() {
+  picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), all: false, asking: true };
+  return el(`<div class="find">${GLASS}<input type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off"></div><ul class="chats"></ul><div class="foot"><button class="main" data-share></button><button class="quiet" data-every></button><button class="quiet" data-do="keep" hidden>Keep it as it was</button><p role="status"></p></div>`);
+}
+
+// Rows keep their place while more chats arrive, and only new ones come below.
+async function listChats() {
+  const mine = picks;
+  if (mine.version === state.picks) return;
+  const first = !mine.version;
+  mine.version = state.picks;
+  const answer = await call("/chats").then(a => a.json()).catch(() => null);
+  if (!answer || mine !== picks) return;
+  mine.asking = answer.asking;
+  if (first && !answer.asking) mine.all = answer.chats.every(chat => chat.on);
+  const fresh = [];
+  for (const chat of answer.chats) {
+    for (const old of chat.also || []) { // two rows turned out to be one person
+      if (mine.on.delete(old)) mine.on.add(chat.id);
+      mine.rows.get(old)?.remove();
+      mine.rows.delete(old);
+      mine.chats.delete(old);
+    }
+    const known = mine.rows.get(chat.id);
+    if (known) $("input", known).checked = mine.on.has(chat.id);
+    if (!known) {
+      if (chat.on && !answer.asking || mine.all) mine.on.add(chat.id);
+      const row = el(`<li><label><input type="checkbox">${KIND[chat.group ? "group" : "person"]}<b dir="auto"></b><i></i></label></li>`).firstChild;
+      $("input", row).value = chat.id;
+      $("input", row).checked = mine.on.has(chat.id);
+      mine.rows.set(chat.id, row);
+      fresh.push(row);
+    }
+    mine.chats.set(chat.id, chat);
+    $("b", mine.rows.get(chat.id)).textContent = $("b", mine.rows.get(chat.id)).title = chat.name;
+    $("i", mine.rows.get(chat.id)).textContent = day(chat.last);
+  }
+  $(".chats").append(...fresh);
+  sift();
+  countPicks();
+}
+
+function sift() {
+  const wanted = $(".find input").value.trim(), low = wanted.toLocaleLowerCase();
+  let seen = 0;
+  for (const [id, chat] of picks.chats) {
+    const hit = chat.name.toLocaleLowerCase().includes(low);
+    picks.rows.get(id).hidden = !hit;
+    seen += hit;
+  }
+  $(".none")?.remove();
+  if (!seen && picks.chats.size) $(".chats").append(el(`<li class="none" data-t="none"></li>`, { none: `No chat called “${wanted}”` }));
+}
+
+function countPicks() {
+  const n = picks.on.size, button = $("[data-share]");
+  button.disabled = !n || picks.busy;
+  button.textContent = !n ? "Pick a chat" : picks.all ? "Share all chats" : `Share ${words.count(n, "chat", "chats")}`;
+  $("[data-every]").textContent = n ? "Pick none" : "Pick all";
+  $(".foot p").className = "";
+  $(".foot p").textContent = picks.all ? "New chats, too" : "";
+}
+
+// What goes from this computer if the choice is saved. Before the first choice nobody counts on it.
+function losing() {
+  const others = picks.asking || picks.all ? [] : [...picks.chats.values()].filter(chat => !picks.on.has(chat.id) && chat.messages);
+  return { chats: others.length, messages: others.reduce((sum, chat) => sum + chat.messages, 0) };
+}
+
+async function share() {
+  picks.busy = true;
+  countPicks();
+  refocus = performance.now();
+  const failed = await act("share", picks.all ? { all: true } : { chats: [...picks.on] }).catch(() => "The bridge doesn’t answer. Look into its terminal.");
+  picks.busy = false;
+  if (state.step !== "choose") return;
+  if (failed) countPicks(), $(".foot p").className = "bad", $(".foot p").textContent = failed;
+}
+
 const sentence = text => /[.!?]$/.test(text) ? text : text + "."; // the terminal's lines end without one
 
 // Whoever wants to type the number stays there until a phone has agreed, whatever happens to the code.
@@ -218,6 +342,8 @@ function side() {
   if (byPhone()) return ["phone", "Link with your phone number", "", typing];
   switch (s.step) {
     case "linking": return ["linking", "Almost there", "Keep WhatsApp open on your phone.", ""];
+    case "choose": return ["choose", "Which chats can your agent read?", "Only the ones you pick stay on this computer.", chooser];
+    case "chosen": return ["chosen", canRead(), s.added ? "Your phone sends the last messages of the chats you added, so keep it online. You can close this page." : "You can close this page.", ""];
     case "linked":
       if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
       return ["linked" + agent, "You’re linked", !s.commands ? "" : s.again ? "If your agent was connected before, it works again. If not, connect it now." : "Now connect your agent.", commands];
@@ -226,6 +352,7 @@ function side() {
     case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
     case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
     case "gone":
+      if (s.was === "choose") return ["gonechoose", s.over ? "This page has ended" : "The bridge has stopped", "Your account is linked, but no chats are shared yet. Go back to the terminal to choose them.", ""];
       if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
       if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
       if (s.was === "problem" && !s.problem.retry) return ["problem" + s.problem.text, "The bridge can’t go on", sentence(s.problem.text), ""]; // it has ended since
@@ -331,7 +458,7 @@ function play() {
       if (ms >= scene.takes) next("wait");
     } else if (phase === "wait") {
       scene.wait(still.matches ? 0 : ms, cells.length ? 1 : Math.min(1, ms / 400));
-      if (state.chats?.length && ms > 500) next("leave");
+      if (state.chats?.length && state.step !== "choose" && ms > 500) next("leave");
     } else {
       scene.leave(Math.min(1, ms / 500));
       fill();
@@ -367,7 +494,7 @@ function fill() {
 let late; // for a phone that takes its time
 function tile() {
   const s = state;
-  const scanned = ["linking", "linked"].includes(s.step) || s.step === "gone" && ["linking", "linked"].includes(s.was);
+  const scanned = ["linking", "choose", "linked"].includes(s.step) || s.step === "gone" && ["linking", "linked"].includes(s.was);
   const button = s.step === "problem" && s.problem.retry ? "Try again" : s.step === "expired" || s.step === "other" ? "Show a new code" : "";
   const kind = scanned ? "account" : byPhone() ? "phone" : button || (s.qr && s.step === "scan" ? "code" : "empty");
   const fresh = kind !== tile.kind;
@@ -441,13 +568,16 @@ function whose({ name, ending }, canUnlink) {
 }
 
 function sum() {
-  if (!state.messages) return;
-  const more = (state.chat_count || 0) - $(".rows", panel).querySelectorAll("li:not([hidden])").length, total = words.count(state.messages, "message", "messages");
-  $(".sum").textContent = phase === "done" && more > 0 && listed.size ? `and ${words.count(more, "more chat", "more chats")}, ${total}` : total;
-  if (!state.settled) $(".sum").append(el(`<span class="wide"> so far</span>`));
+  if (state.step !== "linked" || phase !== "done" && !state.messages) return;
+  const text = `${words.count(state.chat_count || 0, "chat", "chats")}, ${words.count(state.messages || 0, "message", "messages")}`;
+  if (!$("span", $(".sum"))) $(".sum").replaceChildren(el(`<span></span><button class="quiet" data-do="choose">Change chats</button>`));
+  $(".sum span").textContent = text;
 }
 
 const say = text => $(".said").textContent = text; // for a screen reader
+
+// The first part of the history takes a moment, and longer if the phone sleeps.
+const waitForChats = () => ["waitchats", "You’re linked", "Your chats are on their way. Keep WhatsApp open on your phone.", ""];
 
 let refocus = -Infinity; // when something was pressed that may go away
 function show(next) {
@@ -458,10 +588,11 @@ function show(next) {
   if (state.step !== last) refusal = "";
   if (["linking", "linked", "other"].includes(state.step)) typed = false, code = "";
   if (state.step !== last && !["starting", "scan", "expired"].includes(state.step)) $("dialog").close(); // it was about something else
-  const [name, title, lead, rest] = side();
+  const [name, title, lead, rest] = state.step === "choose" && !state.picks ? waitForChats() : side();
   const notice = name === "phone" && state.by_number && state.step === "problem" || ["problem", "gone"].includes(state.step) ? "" : state.problem?.text || "", key = name + notice;
   const ended = ["used", "gone", "problem"].includes(state.step) && !state.problem?.retry && !["linking", "linked"].includes(state.was);
-  const layout = name === "phone" ? "phone" : ended ? "alone" : "code";
+  const listing = state.step === "choose" && state.picks, waiting = state.step === "choose" && !listing;
+  const layout = name === "phone" ? "phone" : listing ? "choose" : ended || ["chosen", "gonechoose"].includes(name) ? "alone" : "code";
   const turn = show.turn = (show.turn || 0) + 1;
   const change = () => {
     if (turn !== show.turn) return; // the switch to another layout waits a moment, and something newer has come
@@ -474,7 +605,9 @@ function show(next) {
       show.key = key;
       document.title = `${title} · saidinchat`;
     }
-    tile();
+    $(".you").replaceChildren(...listing && state.account ? [el(`<span data-t="who"></span>${state.can_unlink ? ` <button class="quiet" data-open="wrong">Not you?</button>` : ""}`, { who: `${state.account.name ? state.account.name + ", " : ""}number ending in ${state.account.ending}` })] : []);
+    if (listing) { tile.kind = ""; stopPlaying(); listed.clear(); $("[data-do=keep]").hidden = !state.can_keep; listChats() }
+    else tile();
     if (name === "phone") form();
     if (performance.now() - refocus < 8000 && (document.activeElement === document.body || !document.activeElement)) (name === "phone" ? $("#number") : $("h1")).focus({ preventScroll: true });
   };
@@ -483,6 +616,7 @@ function show(next) {
 }
 
 const INFO = {
+  wipe: () => { const { chats, messages } = losing(); return `<h2>Stop sharing ${words.count(chats, "chat", "chats")}?</h2><p>This deletes ${chats === 1 ? "its" : "their"} ${words.count(messages, "saved message", "saved messages")} from this computer. They stay on your phone.</p><button class="do" data-share="sure">Delete and share ${words.count(picks.on.size, "chat", "chats")}</button> <button class="quiet" data-close>Cancel</button>` },
   read: () => `<h2>Before you link</h2><p>WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. So don’t link a number you can’t afford to lose.</p><p>Your messages are saved on this computer, in a folder that isn’t encrypted. Your agent sees the messages it reads, and so does the company behind its model.</p><p>${state.read_only ? "Sending is turned off, so your agent can only read." : "Right now your agent could also send messages. To turn that off, stop the bridge and start it with <b>WHATSAPP_READ_ONLY=1</b>."}</p><button class="do" data-close>Close</button>`,
   wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>What already came in moves to a separate folder. This page then says where it is, and you can delete it.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
 };
@@ -490,7 +624,18 @@ const INFO = {
 document.addEventListener("click", async event => {
   const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
   if (!button) return event.target === box && box.close();
-  if (data.view) { typed = true; refocus = performance.now(); show(state) }
+  if ("share" in data) {
+    if (data.share !== "sure" && losing().messages) { box.replaceChildren(el(INFO.wipe())); return box.showModal() }
+    box.close();
+    share();
+  }
+  else if ("every" in data) {
+    picks.all = !picks.on.size;
+    picks.on = new Set(picks.all ? picks.chats.keys() : []);
+    for (const row of picks.rows.values()) $("input", row).checked = picks.all;
+    countPicks();
+  }
+  else if (data.view) { typed = true; refocus = performance.now(); show(state) }
   else if (data.agent) { agent = data.agent; show.key = side()[0] + (state.problem?.text || ""); $(".rest").replaceChildren(commands()); $(`[data-agent=${agent}]`).focus() }
   else if ("copy" in data) {
     const command = button.closest(".agents") && $(".cmd code"), from = command || button.previousElementSibling;
@@ -510,6 +655,14 @@ document.addEventListener("click", async event => {
     await act(data.do).catch(() => {});
     button.disabled = false;
   }
+});
+document.addEventListener("input", event => {
+  if (!picks || state.step !== "choose") return;
+  if (event.target.type === "search") return sift();
+  const id = +event.target.value;
+  event.target.checked ? picks.on.add(id) : picks.on.delete(id);
+  picks.all = false;
+  countPicks();
 });
 document.addEventListener("submit", async event => {
   event.preventDefault();

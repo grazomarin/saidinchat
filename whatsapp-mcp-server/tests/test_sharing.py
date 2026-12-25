@@ -1,0 +1,102 @@
+"""The agent sees only the chats that the user shares."""
+import os
+import sqlite3
+import unittest
+from unittest import mock
+
+import main
+import read_chat
+import transcribe
+import whatsapp
+from tests.store import Store
+
+NORA, MUM = "100000000000002@lid", "100000000000003@lid"
+
+
+class Sharing(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(self)
+        for jid, name in ((NORA, "Nora (client)"), (MUM, "Mum")):
+            self.store.chat(jid, name)
+            self.store.message(f"M{jid[14]}", jid, "2026-12-20 10:00:00+00:00", f"words of {name}")
+        self.store.session([(MUM.split("@")[0], "15550102"), (NORA.split("@")[0], "15550103")],
+                           [("15550102@s.whatsapp.net", "Mum", ""), ("15550103@s.whatsapp.net", "Nora (client)", ""),
+                            ("15550104@s.whatsapp.net", "Dentist", "")])
+
+    def share(self, mode, *jids):
+        with sqlite3.connect(whatsapp.MESSAGES_DB_PATH) as con:
+            con.execute("CREATE TABLE IF NOT EXISTS sharing (id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL)")
+            if "shared" not in {row[1] for row in con.execute("PRAGMA table_info(chats)")}:
+                con.execute("ALTER TABLE chats ADD COLUMN shared INTEGER")
+            con.execute("INSERT OR REPLACE INTO sharing VALUES (1, ?)", (mode,))
+            con.execute(f"UPDATE chats SET shared = jid IN ({','.join('?' * len(jids))})", jids)
+        con.close()
+
+    def everything(self):
+        """What the reading tools say, as one text."""
+        answers = [main.list_chats(), main.list_messages(), main.search_contacts("n"), main.search_contacts("m"), main.search_contacts("1555"),
+                   main.get_chat(MUM), main.get_contact_chats("15550102"), main.get_last_interaction("15550102"),
+                   main.get_direct_chat_by_contact("15550102")]
+        for chat in ("Mum", MUM):
+            try:
+                answers.append(read_chat.read_chat(chat, day="2026-12-20"))
+            except LookupError as error:
+                answers.append(str(error).replace(repr(chat), ""))  # which says what was asked for
+        return "\n".join(map(str, answers))
+
+    def test_stores_of_earlier_bridges_show_everything(self):
+        self.assertIn("words of Mum", self.everything())
+        self.assertIn("Dentist", str(main.search_contacts("dent")))
+
+    def test_only_shared_chats_are_seen(self):
+        self.share("chosen", NORA)
+        said = self.everything()
+        self.assertIn("words of Nora", said)
+        for hidden in ("Mum", "15550102", MUM, "Dentist"):
+            self.assertNotIn(hidden, said)
+        self.assertIn("chats", said)
+        with self.assertRaisesRegex(LookupError, "whatsapp-bridge chats"):
+            read_chat.read_chat("Mum")
+
+    def test_nothing_is_seen_before_the_choice(self):
+        self.share("asking")
+        said = self.everything()
+        for hidden in ("words of", "Mum", "Nora", "Dentist"):
+            self.assertNotIn(hidden, said)
+        self.assertIn("has not chosen", said)
+
+    def test_a_mode_of_a_later_version_shows_nothing(self):
+        self.share("some day")
+        self.assertNotIn("words of", self.everything())
+
+    def test_everything_can_be_shared(self):
+        self.share("all")
+        self.assertIn("words of Mum", self.everything())
+
+    def test_a_locked_store_is_not_taken_for_one_that_shares_everything(self):
+        self.share("chosen", NORA)
+        with sqlite3.connect(whatsapp.MESSAGES_DB_PATH) as con:
+            con.execute("BEGIN EXCLUSIVE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                whatsapp.connect(timeout=0)
+        con.close()
+
+    def test_voice_notes_are_transcribed_in_shared_chats_only(self):
+        for jid in (NORA, MUM):
+            self.store.message(f"V{jid[14]}", jid, "2026-12-20 11:00:00+00:00", media_type="audio")
+        self.share("chosen", NORA)
+        asked = []
+        with mock.patch.object(transcribe, "_audio_path", lambda message_id, *_: (asked.append(message_id), (None, "not here"))[1]):
+            transcribe.transcribe_messages([("V2", NORA), ("V3", MUM)])
+        self.assertEqual(asked, ["V2"])
+        con = transcribe._connect()
+        try:
+            con.execute("UPDATE main.messages SET transcription = 'hello', transcription_model = 'x' WHERE id = 'V2'")
+            con.commit()
+        finally:
+            con.close()
+        self.assertIn("hello", read_chat.read_chat("Nora", day="2026-12-20", transcribe_voice=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

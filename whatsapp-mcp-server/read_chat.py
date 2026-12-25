@@ -78,6 +78,8 @@ def bridge_status():
             advice = EXIT_ADVICE.get(int(unit.get("ExecMainStatus") or 0))
             state = f"DOWN: {advice or f'the service is {active}. Try: systemctl --user start whatsapp-bridge'}."
     last = _rows(f"SELECT MAX({EPOCH}) FROM messages")[0][0]
+    if last is None and whatsapp.sharing_note() == whatsapp.NOT_CHOSEN:
+        return f"Bridge: {state} {whatsapp.NOT_CHOSEN}"
     if last is None:
         return f"Bridge: {state} {NOTHING_YET}"
     stored = f"{datetime.fromtimestamp(last):%Y-%m-%d %H:%M} ({_ago(datetime.now().timestamp() - last)})"
@@ -88,7 +90,7 @@ def bridge_problem(status=None):
     """The status line when messages may be missing, because the bridge is not connected or has stored none yet, else None."""
     status = status or bridge_status()
     # The demo puts a line of its own in the place of the status.
-    complete = status.startswith("Bridge: connected.") and not status.endswith(NOTHING_YET)
+    complete = status.startswith("Bridge: connected.") and not status.endswith((NOTHING_YET, whatsapp.NOT_CHOSEN))
     return status if status.startswith("Bridge: ") and not complete else None
 
 
@@ -109,7 +111,8 @@ def resolve_chat(query):
         twin = whatsapp.twin_jid(jid)
         found.setdefault(min(jid, twin or jid), (name, [jid, twin] if twin else [jid]))
     if not found:
-        raise LookupError(f"No chat matches {query!r}.")
+        note = whatsapp.sharing_note()
+        raise LookupError(f"No chat matches {query!r}." + (f" {note}" if note and note != whatsapp.NOT_CHOSEN else ""))
     if len(found) > 1:
         listing = "\n".join(whatsapp.inline(f"  {name} ({jids[0]})") for name, jids in list(found.values())[:15])
         raise LookupError(f"Several chats match {query!r}. Pass the JID of one:\n{listing}")

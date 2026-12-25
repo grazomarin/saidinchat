@@ -169,7 +169,9 @@ const (
 	stepExpired  = "expired" // the codes ran out
 	stepOther    = "other"   // refused, because the store holds the messages of another account
 	stepLinking  = "linking" // the phone has agreed, and WhatsApp has yet to connect
+	stepChoose   = "choose"  // linked, and somebody chooses the chats that the agent gets
 	stepLinked   = "linked"
+	stepChosen   = "chosen" // the command for choosing chats is done
 	stepProblem  = "problem"
 )
 
@@ -189,9 +191,13 @@ type linkState struct {
 	Agent     string         `json:"agent,omitempty"`
 	Commands  *agentCommands `json:"commands,omitempty"`
 	CanUnlink bool           `json:"can_unlink"`
-	ByNumber  bool           `json:"by_number"`      // linking with a phone number, whatever the step
-	Settled   bool           `json:"settled"`        // no more of the history has come for a minute
-	Over      bool           `json:"over,omitempty"` // the page's server ends, and the bridge goes on
+	ByNumber  bool           `json:"by_number"`          // linking with a phone number, whatever the step
+	Picks     int            `json:"picks,omitempty"`    // the version of the list to choose from, 0 while there is none
+	CanKeep   bool           `json:"can_keep,omitempty"` // the choice from before can stay
+	Shared    *int           `json:"shared,omitempty"`   // how many chats the agent gets, nil for all
+	Added     bool           `json:"added,omitempty"`    // chats came to those that were shared before
+	Settled   bool           `json:"settled"`            // no more of the history has come for a minute
+	Over      bool           `json:"over,omitempty"`     // the page's server ends, and the bridge goes on
 	Store     string         `json:"store,omitempty"`
 	Problem   *linkProblem   `json:"problem,omitempty"`
 }
@@ -256,6 +262,7 @@ func (b *linkBoard) change(edit func(*linkState)) {
 func (b *linkBoard) step(name string, edit func(*linkState)) {
 	b.change(func(s *linkState) {
 		s.Step, s.QR, s.Code, s.Account, s.Problem, s.ByNumber, s.Settled = name, nil, "", nil, nil, false, false
+		s.Picks, s.CanKeep, s.Shared = 0, false, nil
 		if edit != nil {
 			edit(s)
 		}
@@ -361,6 +368,8 @@ func (b *linkBoard) upToDate() bool {
 type linkOrder struct {
 	do     string
 	number string
+	all    bool  // chats
+	ids    []int // of chats, in the list
 	reply  chan error
 }
 
@@ -376,18 +385,19 @@ func (a advice) Error() string { return string(a) }
 var pageFiles embed.FS
 
 // linkPage serves the page on a port of its own. It never has the token of the API: whoever
-// takes over the page can link and unlink, but read no messages.
+// takes over the page can link and unlink, and choose chats, but read no messages.
 type linkPage struct {
 	board   *linkBoard
 	do      func(context.Context, linkOrder) error
+	chats   func() pickList
 	address string // with the port
 
 	mu             sync.Mutex
 	keys, sessions map[string]bool
 }
 
-func newLinkPage(address string, board *linkBoard, do func(context.Context, linkOrder) error) *linkPage {
-	return &linkPage{board: board, do: do, address: address, keys: map[string]bool{}, sessions: map[string]bool{}}
+func newLinkPage(address string, board *linkBoard, do func(context.Context, linkOrder) error, chats func() pickList) *linkPage {
+	return &linkPage{board: board, do: do, chats: chats, address: address, keys: map[string]bool{}, sessions: map[string]bool{}}
 }
 
 func randomHex(bytes int) string {
@@ -423,7 +433,7 @@ func (p *linkPage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Only the page that the bridge opened may use this address", http.StatusForbidden)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10) // some people have thousands of chats
 	handle, method := p.file, http.MethodGet
 	switch r.URL.Path {
 	case "/":
@@ -432,6 +442,8 @@ func (p *linkPage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		handle, method = p.exchange, http.MethodPost
 	case "/state":
 		handle = p.withSession(p.state)
+	case "/chats":
+		handle = p.withSession(func(w http.ResponseWriter, _ *http.Request) { answerJSON(w, http.StatusOK, p.chats()) })
 	case "/do":
 		handle, method = p.withSession(p.order), http.MethodPost
 	}
@@ -574,7 +586,11 @@ func (p *linkPage) state(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *linkPage) order(w http.ResponseWriter, r *http.Request) {
-	var asked struct{ Do, Number string }
+	var asked struct {
+		Do, Number string
+		All        bool
+		Chats      []int
+	}
 	var tooLarge *http.MaxBytesError
 	if err := json.NewDecoder(r.Body).Decode(&asked); errors.As(err, &tooLarge) {
 		answerJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "Too long"})
@@ -583,7 +599,7 @@ func (p *linkPage) order(w http.ResponseWriter, r *http.Request) {
 		answerJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid request format"})
 		return
 	}
-	err := p.do(r.Context(), linkOrder{do: asked.Do, number: asked.Number})
+	err := p.do(r.Context(), linkOrder{do: asked.Do, number: asked.Number, all: asked.All, ids: asked.Chats})
 	var help advice
 	switch {
 	case err == nil:
@@ -1038,6 +1054,7 @@ type linker struct {
 	trouble chan ending // what ends the bridge and does not come from WhatsApp
 
 	board     *linkBoard
+	choose    atomic.Pointer[chooser] // of the store that is linked
 	orders    chan linkOrder
 	over      chan struct{} // closed when the bridge ends
 	shown     chan struct{} // closed when the terminal goes back to the usual
@@ -1130,6 +1147,13 @@ func (l *linker) do(ctx context.Context, order linkOrder) error {
 	case <-l.over:
 	}
 	return errNotNow
+}
+
+func (l *linker) picks() pickList {
+	if choose := l.choose.Load(); choose != nil {
+		return choose.picks()
+	}
+	return pickList{Chats: []pick{}}
 }
 
 // look notes what is in the store before the next link.
@@ -1674,6 +1698,14 @@ func (l *linker) follow(a *attempt, connected chan<- struct{}, endings chan<- en
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	view := &linkView{linker: l, a: a, numbers: map[string]int{}}
+	store, lids := l.store, l.session.LIDMap
+	l.choose.Store(&chooser{
+		load: func() (sharingList, error) {
+			mode, chats, err := store.chatsToShare(lids)
+			return sharingList{mode, chats}, err
+		},
+		save: func(choice sharingChoice) error { return store.share(choice.All, choice.JIDs) },
+	})
 	over := func(end ending) {
 		ends.Store(true)
 		l.show(stepProblem, func(s *linkState) { s.Problem = &linkProblem{Text: end.reason} })
@@ -1697,13 +1729,7 @@ func (l *linker) follow(a *attempt, connected chan<- struct{}, endings chan<- en
 		case end := <-l.trouble:
 			over(end)
 		case order := <-l.orders:
-			if state := l.board.now(); order.do != "unlink" || state.Step != stepLinked || !state.CanUnlink {
-				order.reply <- errNotNow
-				continue
-			}
-			l.show(stepStarting, func(s *linkState) { s.Messages, s.ChatCount, s.Chats, s.CanUnlink = nil, nil, nil, false })
-			tell(endings, ending{code: startOver})
-			order.reply <- nil
+			order.reply <- view.obey(order, endings)
 		case <-done:
 			return
 		}
@@ -1724,12 +1750,74 @@ type linkView struct {
 
 func (v *linkView) start() {
 	v.since, v.news = time.Now(), time.Now()
+	if v.store.sharingMode() == shareAsking {
+		v.enter(stepChoose)
+	} else {
+		v.enter(stepLinked)
+	}
+}
+
+// enter goes to one of the two steps with an account that is linked.
+func (v *linkView) enter(step string) {
 	v.writes = -1
-	v.show(stepLinked, func(s *linkState) {
+	state := linkState{Step: step, Messages: new(int), ChatCount: new(int)}
+	v.count(&state)
+	v.show(step, func(s *linkState) {
 		s.Account = &linkAccount{Name: v.account.Name, Ending: v.account.Ending}
-		s.Messages, s.ChatCount, s.CanUnlink = new(int), new(int), v.before.messages == 0
+		s.Messages, s.ChatCount, s.Chats, s.CanUnlink = state.Messages, state.ChatCount, state.Chats, v.before.messages == 0
+		s.Picks, s.Shared = state.Picks, state.Shared
+		s.CanKeep = step == stepChoose && v.store.sharingMode() != shareAsking
 	})
 	v.update()
+}
+
+// count is what the store has for a step, if it has changed since the last time.
+func (v *linkView) count(state *linkState) {
+	writes := v.store.writes.Load()
+	switch {
+	case writes == v.writes:
+	case state.Step == stepChoose && v.listReady():
+		if version, err := v.choose.Load().refresh(); err == nil {
+			v.writes, state.Picks = writes, version
+		}
+	case state.Step == stepLinked:
+		if messages, chats, recent, err := v.store.overview(v.numbers); err == nil {
+			v.writes = writes
+			state.Messages, state.ChatCount, state.Chats, state.Shared = &messages, &chats, recent, nil
+			if v.store.sharingMode() == shareChosen {
+				state.Shared = &chats
+			}
+		}
+	}
+}
+
+func (v *linkView) obey(order linkOrder, endings chan<- ending) error {
+	state := v.board.now()
+	choosing := state.Step == stepChoose
+	switch {
+	case order.do == "unlink" && (choosing || state.Step == stepLinked) && state.CanUnlink:
+		v.show(stepStarting, func(s *linkState) { s.Messages, s.ChatCount, s.Chats, s.CanUnlink = nil, nil, nil, false })
+		tell(endings, ending{code: startOver})
+	case order.do == "share" && choosing:
+		if _, err := v.choose.Load().share(order.all, order.ids); err != nil {
+			return err
+		}
+		go catchUpNow(v.a.client, v.store)
+		v.enter(stepLinked)
+	case order.do == "choose" && state.Step == stepLinked:
+		v.enter(stepChoose)
+	case order.do == "keep" && choosing && state.CanKeep:
+		v.enter(stepLinked)
+	default:
+		return errNotNow
+	}
+	return nil
+}
+
+// listReady waits until the first part of the history is there. The chats in it would come
+// one after the other otherwise, and push each other around.
+func (v *linkView) listReady() bool {
+	return v.store.sharingMode() != shareAsking || v.store.histories.Load() > 0 || time.Since(v.since) > 8*time.Second
 }
 
 func (v *linkView) update() {
@@ -1740,21 +1828,17 @@ func (v *linkView) update() {
 		v.account.Name = v.ownName()
 	}
 	state := v.board.now()
-	if state.Step != stepLinked {
+	if state.Step != stepLinked && state.Step != stepChoose {
 		return // unlinking has begun
 	}
-	if writes := v.store.writes.Load(); writes != v.writes {
-		if messages, chats, recent, err := v.store.overview(v.numbers); err == nil {
-			v.writes = writes
-			state.Messages, state.ChatCount, state.Chats = &messages, &chats, recent
-		}
-	}
+	v.count(&state)
 	if agent := lastAgent.Load(); agent != nil {
 		state.Agent = *agent
 	}
 	v.board.change(func(s *linkState) {
 		s.Account = &linkAccount{Name: v.account.Name, Ending: v.account.Ending}
 		s.Messages, s.ChatCount, s.Chats, s.Agent = state.Messages, state.ChatCount, state.Chats, state.Agent
+		s.Picks, s.Shared = state.Picks, state.Shared
 	})
 	if parts := v.store.histories.Load(); parts != v.parts {
 		v.parts, v.news = parts, time.Now()
@@ -1766,7 +1850,7 @@ func (v *linkView) update() {
 		go v.closePage()
 		v.closePage = nil
 	}
-	if !v.quiet && v.closePage == nil && (late || settled) {
+	if !v.quiet && v.closePage == nil && (late || settled && state.Step == stepLinked) {
 		v.quiet = true
 		close(v.shown)
 		terminal.finish()
@@ -1800,7 +1884,8 @@ func (store *MessageStore) overview(numbers map[string]int) (messages, chats int
 	if messages, err = store.Count(); err != nil {
 		return 0, 0, nil, err
 	}
-	rows, err := store.db.Query("SELECT jid, COALESCE(name, '') FROM chats ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC, jid")
+	rows, err := store.db.Query(`SELECT jid, COALESCE(name, '') FROM chats WHERE shared OR (SELECT mode FROM sharing) IS NOT 'chosen'
+		ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC, jid`)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -1841,12 +1926,12 @@ func isRealName(name string) bool {
 
 // servePage starts the page's server. What it returns gives an address for the browser, and
 // ends the server once the requests that wait have the last state.
-func servePage(board *linkBoard, do func(context.Context, linkOrder) error) (newAddress func() string, end func(), err error) {
+func servePage(board *linkBoard, do func(context.Context, linkOrder) error, chats func() pickList) (newAddress func() string, end func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
-	page := newLinkPage(listener.Addr().String(), board, do)
+	page := newLinkPage(listener.Addr().String(), board, do, chats)
 	server := &http.Server{Handler: page, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	go server.Serve(listener)
 	return page.newAddress, sync.OnceFunc(func() {
@@ -1863,6 +1948,7 @@ func servePage(board *linkBoard, do func(context.Context, linkOrder) error) (new
 type linkFront struct {
 	board   *linkBoard
 	do      func(context.Context, linkOrder) error
+	chats   func() pickList
 	giveUp  func(ending)
 	lines   <-chan string // what is typed, nil or closed if nobody can type
 	size    func() (columns, rows int)
@@ -1874,6 +1960,11 @@ type linkFront struct {
 	qr     []string // the one that stands there
 	height int      // in lines, to draw over it
 	last   linkState
+
+	welcomed bool       // it was said which account is linked
+	listed   bool       // the chats
+	picked   []int      // of them
+	sure     *linkOrder // waits for a yes
 }
 
 // greet comes before anything that the linker has to say.
@@ -1897,13 +1988,16 @@ func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
 		case line, open := <-f.lines:
 			if open {
 				f.typed(line)
-			} else if f.lines = nil; !f.browser && state.Step != stepLinked {
+			} else if f.lines = nil; !f.browser && state.Step != stepLinked && state.Step != stepChoose && state.Step != stepChosen {
 				f.leftAlone()
 			}
 		case err := <-opened:
 			if opened = nil; err != nil && f.browser {
-				f.browser = false
-				f.introduce()
+				if f.browser = false; state.Step == stepChoose {
+					f.last = linkState{} // so that the list is shown here
+				} else {
+					f.introduce()
+				}
 			}
 		case <-changed:
 		case <-over:
@@ -1950,17 +2044,20 @@ func (f *linkFront) typed(line string) {
 	}
 	state := f.board.now()
 	switch line = strings.TrimSpace(line); {
-	case state.Step == stepLinked && state.CanUnlink && strings.EqualFold(line, "unlink"):
+	case (state.Step == stepLinked || state.Step == stepChoose) && state.CanUnlink && strings.EqualFold(line, "unlink"):
 		f.browser, f.wantQR = false, true
 		if f.order(linkOrder{do: "unlink"}) == nil {
 			terminal.print("Unlinking...\n")
 		}
 		return
+	case state.Step == stepChoose:
+		f.typedChoice(line, state)
+		return
 	case state.Step == stepLinked && line == "" && f.browser:
 		f.browser = false
 		f.connect(state.Commands)
 		return
-	case state.Step == stepLinking || state.Step == stepLinked || state.Step == stepProblem && !state.Problem.Retry:
+	case state.Step == stepLinking || state.Step == stepLinked || state.Step == stepChosen || state.Step == stepProblem && !state.Problem.Retry:
 		return
 	}
 	if f.browser {
@@ -1991,10 +2088,18 @@ func (f *linkFront) typed(line string) {
 func (f *linkFront) show(state linkState) {
 	last := f.last
 	f.last = state
-	if state.Step == stepLinked {
+	switch state.Step {
+	case stepLinked:
 		f.showLinked(state, last)
 		return
+	case stepChoose:
+		terminal.progress("")
+		f.showChoose(state, last)
+		return
+	case stepChosen:
+		return
 	}
+	f.welcomed, f.listed, f.picked, f.sure = false, false, nil, nil
 	if last.Step == stepLinked {
 		terminal.progress("")
 	}
@@ -2047,13 +2152,26 @@ func (f *linkFront) stopped(what, next string) {
 	terminal.print("\n%s %s\n", what, next)
 }
 
+// welcome says once which account is linked.
+func (f *linkFront) welcome(state linkState) {
+	if f.welcomed {
+		return
+	}
+	f.welcomed = true
+	f.erase()
+	terminal.print("\nLinked, number ending in %s.\n", state.Account.Ending)
+	if state.CanUnlink && !f.alone {
+		terminal.print("If that is the wrong account, type unlink and press Enter.\n")
+	}
+}
+
 func (f *linkFront) showLinked(state, last linkState) {
 	if last.Step != stepLinked {
-		f.erase()
-		terminal.print("\nLinked, number ending in %s.\n", state.Account.Ending)
-		if state.CanUnlink && !f.alone {
-			terminal.print("If that is the wrong account, type unlink and press Enter.\n")
+		f.welcome(state)
+		if state.Shared != nil {
+			terminal.print("\n%s\n", canRead(state.Shared))
 		}
+		f.listed, f.picked, f.sure = false, nil, nil
 		if f.browser && state.Commands != nil && !f.alone {
 			terminal.print("The page has the command for your agent. Press Enter to see it here.\n")
 		}
@@ -2183,14 +2301,14 @@ func linkInteractively(l *linker) int {
 	typing, cursor := isTerminal(os.Stdin), movesCursor(os.Stdout)
 	terminal.start(cursor)
 	defer terminal.finish()
-	front := &linkFront{board: l.board, do: l.do, giveUp: func(end ending) { tell(l.trouble, end) }, cursor: cursor,
+	front := &linkFront{board: l.board, do: l.do, chats: l.picks, giveUp: func(end ending) { tell(l.trouble, end) }, cursor: cursor,
 		size: func() (int, int) { return windowSize(os.Stdout) }}
 	if typing {
 		front.lines = typedLines(os.Stdin, l.shown, l.over)
 	}
 	opened := make(chan error, 1)
 	if command := browserCommand(runtime.GOOS, os.Getenv, exec.LookPath, typing); command != nil {
-		if newAddress, end, err := servePage(l.board, l.do); err != nil {
+		if newAddress, end, err := servePage(l.board, l.do, l.picks); err != nil {
 			l.logger.Warnf("Cannot show the page for linking: %v", err)
 		} else {
 			front.browser, l.closePage = true, end

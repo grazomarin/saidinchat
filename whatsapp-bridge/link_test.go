@@ -394,7 +394,7 @@ func (p *linkPage) ask(method, path, body string, header ...string) *httptest.Re
 }
 
 func newTestPage(do func(context.Context, linkOrder) error) *linkPage {
-	return newLinkPage("127.0.0.1:4567", newLinkBoard(), do)
+	return newLinkPage("127.0.0.1:4567", newLinkBoard(), do, func() pickList { return pickList{} })
 }
 
 // open is what a page does first.
@@ -640,7 +640,7 @@ func TestOrdersOfThePage(t *testing.T) {
 	if code, _ := send(`no json`); code != http.StatusBadRequest {
 		t.Errorf("no json: %d", code)
 	}
-	if code, _ := send(`{"do":"retry","number":"` + strings.Repeat("1", 5000) + `"}`); code != http.StatusRequestEntityTooLarge {
+	if code, _ := send(`{"do":"retry","number":"` + strings.Repeat("1", 300_000) + `"}`); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("too long: %d", code)
 	}
 	if len(got) != 0 {
@@ -1105,8 +1105,22 @@ func (lt *linkTest) link(id types.JID) *whatsmeow.Client {
 	}
 	lt.want(stepLinking)
 	sendEvent(client, &events.Connected{})
-	lt.want(stepLinked)
+	lt.shareAll()
 	return client
+}
+
+// shareAll is for tests that are about something else than choosing chats.
+func (lt *linkTest) shareAll() linkState {
+	lt.Helper()
+	synctest.Wait()
+	if state := lt.board.now(); state.Step == stepLinked {
+		return state // the store has messages from before
+	}
+	lt.want(stepChoose)
+	if err := lt.do(context.Background(), linkOrder{do: "share", all: true}); err != nil {
+		lt.Fatal(err)
+	}
+	return lt.want(stepLinked)
 }
 
 // want waits until nothing moves any more and checks the step.
@@ -2071,7 +2085,7 @@ func TestOrdersThatAreImpossibleRightNow(t *testing.T) {
 			}
 		}
 		sendEvent(client, &events.Connected{})
-		lt.want(stepLinked)
+		lt.shareAll()
 		for _, do := range []string{"phone", "scan", "retry", ""} {
 			if err := lt.order(do, "15550102890"); !errors.Is(err, errNotNow) {
 				lt.Errorf("%q when linked: %v", do, err)
@@ -2165,7 +2179,7 @@ func TestTheAPIFollowsTheLinkedClient(t *testing.T) {
 			lt.Error("the API changed before WhatsApp connected")
 		}
 		sendEvent(lt.client(0), &events.Connected{})
-		if lt.want(stepLinked); lt.api.handler.Load() == idle {
+		if lt.shareAll(); lt.api.handler.Load() == idle {
 			lt.Error("the API still answers for nobody")
 		}
 	})
@@ -2174,7 +2188,7 @@ func TestTheAPIFollowsTheLinkedClient(t *testing.T) {
 // A real server, with a real request that waits while it ends.
 func TestThePageServerEndsAfterTheLastAnswer(t *testing.T) {
 	board := newLinkBoard()
-	newAddress, end, err := servePage(board, func(context.Context, linkOrder) error { return nil })
+	newAddress, end, err := servePage(board, func(context.Context, linkOrder) error { return nil }, func() pickList { return pickList{} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2224,7 +2238,7 @@ func TestThePageServerEndsAfterTheLastAnswer(t *testing.T) {
 // linkByTerminal puts the terminal in front of a linker. type_ types a line.
 func (lt *linkTest) front(browser bool, columns, rows int) (typeLine func(string), opened chan error, over func()) {
 	lines, opened, done := make(chan string), make(chan error, 1), make(chan struct{})
-	front := &linkFront{board: lt.board, do: lt.do, lines: lines, browser: browser, cursor: true,
+	front := &linkFront{board: lt.board, do: lt.do, chats: lt.picks, lines: lines, browser: browser, cursor: true,
 		giveUp: func(end ending) { tell(lt.trouble, end) }, size: func() (int, int) { return columns, rows }}
 	if columns < 0 {
 		front.lines = nil
@@ -2477,6 +2491,7 @@ func TestTheBrowserAndTheTerminal(t *testing.T) {
 		lt.board.change(func(s *linkState) { s.Commands = &commands })
 		lt.link(myPhone)
 		if said := lt.since(&mark); said != "\nLinked, number ending in 2890.\nIf that is the wrong account, type unlink and press Enter.\n"+
+			"Choose on the page which chats your agent can read. Press Enter to do it here instead.\n\n"+
 			"The page has the command for your agent. Press Enter to see it here.\n\n" {
 			lt.Errorf("said %q", said)
 		}

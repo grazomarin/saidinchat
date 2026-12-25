@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -70,6 +71,8 @@ type MessageStore struct {
 	groupsAsked sync.Map
 	// How often something was written, and how many parts of the history were stored.
 	writes, histories atomic.Int64
+
+	sharing sharing
 
 	// life ends with the store. using is held by what works with it in the background.
 	life  context.Context
@@ -216,6 +219,13 @@ func NewMessageStore() (*MessageStore, error) {
 			id INTEGER PRIMARY KEY CHECK (id = 1),
 			account TEXT NOT NULL
 		);
+
+		CREATE TABLE IF NOT EXISTS sharing (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			mode TEXT NOT NULL
+		);
+
+		PRAGMA secure_delete = ON; -- so that nobody can read what was deleted
 	`)
 	if err != nil {
 		db.Close()
@@ -225,11 +235,12 @@ func NewMessageStore() (*MessageStore, error) {
 	// Add what databases created by older versions lack. A fresh DB already has
 	// these columns from CREATE TABLE above, so ignore the "duplicate column name"
 	// error that ALTER then returns.
-	for _, column := range []string{"direct_path", "status"} {
-		if _, err := db.Exec("ALTER TABLE messages ADD COLUMN " + column + " TEXT"); err != nil &&
-			!strings.Contains(err.Error(), "duplicate column name") {
+	for _, column := range []string{"messages ADD COLUMN direct_path TEXT", "messages ADD COLUMN status TEXT",
+		"chats ADD COLUMN shared INTEGER", "chats ADD COLUMN catch_up INTEGER", // see sharing.go
+		"chats ADD COLUMN last_id TEXT", "chats ADD COLUMN last_sender TEXT", "chats ADD COLUMN last_from_me INTEGER"} {
+		if _, err := db.Exec("ALTER TABLE " + column); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()
-			return nil, fmt.Errorf("failed to add %s column: %v", column, err)
+			return nil, fmt.Errorf("failed to change the table %s: %v", column, err)
 		}
 	}
 
@@ -243,6 +254,10 @@ func NewMessageStore() (*MessageStore, error) {
 
 	store := &MessageStore{db: db}
 	store.life, store.end = context.WithCancel(context.Background())
+	if err := store.loadSharing(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to read which chats are shared: %v", err)
+	}
 	return store, nil
 }
 
@@ -270,10 +285,16 @@ func (store *MessageStore) BelongsTo(account string) error {
 		return err
 	}
 	if owner != "" {
-		for _, table := range []string{"pending_history", "pending_deletions", "chats"} {
+		for _, table := range []string{"pending_history", "pending_deletions", "chats", "sharing"} {
 			if _, err := store.write("DELETE FROM " + table + " WHERE NOT EXISTS (SELECT 1 FROM messages)"); err != nil {
 				return err
 			}
+		}
+		store.sharing.mu.Lock()
+		err := store.loadSharing()
+		store.sharing.mu.Unlock()
+		if err != nil {
+			return err
 		}
 	}
 	_, err = store.write(`INSERT INTO owner (id, account) VALUES (1, ?)
@@ -645,10 +666,6 @@ func documentToSend(path, caption string, upload whatsmeow.UploadResponse) *waPr
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
-	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
-	}
-
 	// Create JID for recipient
 	var recipientJID types.JID
 	var err error
@@ -668,6 +685,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 			User:   recipient,
 			Server: "s.whatsapp.net", // For personal chats
 		}
+	}
+
+	messageStore.sharing.mu.RLock()
+	shared := messageStore.shares(recipientJID, client.Store.GetAltJID)
+	messageStore.sharing.mu.RUnlock()
+	if !shared {
+		return false, "This chat is not shared with the agent. To share it, run this in the folder of the bridge: " + chooseCommand(runtime.GOOS)
+	}
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
 	}
 
 	msg := &waProto.Message{}
@@ -1201,7 +1228,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Eager-download media now, while the CDN URL is still valid (best-effort,
 	// off the event path). Live messages only — history-sync media is usually
 	// already expired. See eagerDownloadEnabled for the why.
-	if wantsAutomaticDownload(msg, mediaBytes) {
+	if wantsAutomaticDownload(msg, mediaBytes) && messageStore.sharingMode() != shareAsking {
 		downloadAutomatically(client, messageStore, msg.Info.ID, storedChat(client, messageStore, msg.Info.ID, chat).String(), logger)
 	}
 	return nil
@@ -1211,9 +1238,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 // edit or deletion it carries. It calls makeChat before it adds a row, and returns what
 // kind of message it was, "" if there was nothing to store, and the declared size
 // of a newly stored file.
+//
+// Of a message in a chat that is not shared, only the chat's name and time are kept.
 func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chat types.JID, makeChat func(types.JID) error) (kind string, mediaBytes uint64, err error) {
+	messageStore.sharing.mu.RLock()
+	defer messageStore.sharing.mu.RUnlock()
+	shared := messageStore.shares(chat, client.Store.GetAltJID)
 	// REVOKE is the zero value, so a message without this part would match too.
 	if revoke := msg.Message.GetProtocolMessage(); revoke.GetKey() != nil && revoke.GetType() == waProto.ProtocolMessage_REVOKE {
+		if !shared {
+			return "", 0, nil
+		}
 		author := msg.Info.Sender
 		if msg.Info.IsGroup && msg.Info.Edit == types.EditAttributeAdminRevoke {
 			if author, err = types.ParseJID(revoke.GetKey().GetParticipant()); err != nil {
@@ -1249,6 +1284,13 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		return "", 0, nil
 	}
 
+	if !shared {
+		if err := makeChat(chat); err != nil || edited {
+			return "", 0, err
+		}
+		return "", 0, messageStore.passOver(chatJID, id, msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp)
+	}
+
 	sender := storedSender(client, messageStore, id, chatJID, msg.Info.Sender, msg.Info.IsFromMe)
 	if edited {
 		if found, err := messageStore.EditMessage(id, chatJID, sender, content, msg.Info.IsFromMe); err != nil || found {
@@ -1263,7 +1305,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		filename = uniqueMediaFilename(id, filename)
 	}
 
-	if err := makeChat(chat); err != nil {
+	if err := errors.Join(makeChat(chat), messageStore.markShared(chatJID)); err != nil {
 		return "", 0, err
 	}
 	err = messageStore.StoreMessage(id, chatJID, sender, content, msg.Info.Timestamp, msg.Info.IsFromMe,
@@ -1621,6 +1663,12 @@ func downloadMedia(ctx context.Context, media mediaServer, messageStore *Message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
+	// Somebody may have stopped sharing the chat in the meantime.
+	if n := 0; messageStore.db.QueryRow("SELECT COUNT(*) FROM messages WHERE id = ? AND chat_jid = ?", messageID, chatJID).Scan(&n) == nil && n == 0 {
+		os.Remove(localPath)
+		return false, "", "", "", errors.New("this chat is not shared any more")
+	}
+
 	say("Successfully downloaded %s media for message %s (%d bytes)\n", mediaType, printable(messageID), len(mediaData))
 	return true, mediaType, filename, absPath, nil
 }
@@ -1835,8 +1883,13 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 			return
 		}
 		defer messageStore.done()
+		if r.URL.Path != "/api/sharing" && messageStore.sharingMode() == shareAsking {
+			http.Error(w, "No chats are shared yet. To choose them, run this in the folder of the bridge: "+chooseCommand(runtime.GOOS), http.StatusForbidden)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
+	mux.HandleFunc("/api/sharing", sharingHandler(client, messageStore))
 
 	// Handler for sending messages
 	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
@@ -2143,7 +2196,15 @@ func printableLines(msg string, args []any) string {
 }
 
 func main() {
-	os.Exit(run())
+	switch command := strings.Join(os.Args[1:], " "); command {
+	case "":
+		os.Exit(run())
+	case "chats":
+		os.Exit(chooseChats())
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command %q. Without one, the bridge starts. With \"chats\", you choose which chats your agent can read.\n", command)
+		os.Exit(2)
+	}
 }
 
 // run returns the exit code.
@@ -2243,8 +2304,14 @@ func run() int {
 	if err == nil && owner == "" {
 		err = messageStore.BelongsTo(deviceStore.ID.User)
 	}
+	if err == nil {
+		err = messageStore.noteSharing(shareAll) // as earlier versions did
+	}
 	if err != nil {
 		return fail("Failed to note whose messages these are: %v", err)
+	}
+	if messageStore.sharingMode() == shareAsking {
+		fmt.Printf("No chats are shared with your agent yet. To choose them, run this in a second terminal: %s\n", chooseCommand(runtime.GOOS))
 	}
 
 	// Create client instance
@@ -2410,6 +2477,7 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 			defer importing.Unlock()
 			waiting.Store(false)
 			err := importHistories(client, client, messageStore, logger)
+			messageStore.forgetLog()                                   // the history was in it with all chats, also those that are not shared
 			nameChats(messageStore.life, messageStore, client, logger) // some names come with a history, after the chats
 			if saved(err, endings) && err != nil {
 				if again != nil {
@@ -2461,13 +2529,14 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 			watchSession(client.Store, endings) // linking has just given it its stores
 			if !v.ID.IsEmpty() {
 				login.Store(&v.ID)
-				saved(messageStore.BelongsTo(v.ID.User), endings)
+				saved(errors.Join(messageStore.BelongsTo(v.ID.User), messageStore.decideLater()), endings)
 			}
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			tell(connected, struct{}{})
 			importInBackground() // what the last run did not finish
+			go catchUpNow(client, messageStore)
 		}
 		return true
 	}
@@ -2848,7 +2917,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	if historySync.Data.Progress != nil {
 		progress = fmt.Sprintf(", %d%% done", historySync.Data.GetProgress())
 	}
-	if syncedCount > 0 {
+	if syncedCount > 0 || len(historySync.Data.Conversations) > 0 && messageStore.sharingMode() == shareChosen {
 		messageStore.histories.Add(1)
 	}
 	say("History sync: %s from %s stored%s (%s)\n", counted(syncedCount, "message"), counted(len(chats), "chat"), progress, historySync.Data.GetSyncType())
