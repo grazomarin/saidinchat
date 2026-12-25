@@ -15,7 +15,7 @@ Everything stays in the store folder on your computer (`whatsapp-bridge/store/`,
 - `api-token`: the password for the bridge's local interface.
 - One folder per chat with its photos, voice notes and documents.
 
-When you take a chat out, its messages and files are deleted, and the database is overwritten where they were. A backup you made before still has them.
+When you take a chat out, its messages and files are deleted, and the databases are overwritten where they were. New messages from chats you didn't pick pass through `whatsapp.db`, and the last traces of them are gone about a minute later. A backup you made before still has everything.
 
 If you link the wrong account and unlink it right away, on the page or in the terminal, what came with it moves to a folder `store-other-account-…` beside the store, or inside it if there's no room beside it. It stays there until you delete it.
 

@@ -114,7 +114,7 @@ The bridge has to keep running to receive new messages, so you'll probably want 
 
 ## Choose what your agent can read
 
-You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers the name of each chat and when it was last active, so that you can still find it in the list.
+You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called and which message was the last one, but not what it says, so that you can still add the chat later.
 
 If you change your mind, run this in the `whatsapp-bridge` folder. It opens the same list again, and the bridge can keep running while you do it:
 
@@ -122,9 +122,11 @@ If you change your mind, run this in the `whatsapp-bridge` folder. It opens the 
 ./whatsapp-bridge chats
 ```
 
-On Windows it's `.\whatsapp-bridge.exe chats`. When you add a chat, the bridge asks your phone for its last messages, so your phone has to be online for that. When you take one out, its messages get deleted from your computer, but they stay on your phone.
+On Windows it's `.\whatsapp-bridge.exe chats`. When you add a chat, the bridge asks your phone for about its last 50 messages, so both have to be online for that. When you take one out, its messages get deleted from your computer, and you can't undo that. You could add the chat again, but then you'd only get those 50 or so back, and none that disappeared or got deleted in WhatsApp in the meantime.
 
 You can also share everything, including the chats that start later. That's what **Pick all** does.
+
+Someone new who writes to you isn't in there until you add them, and your agent can't write to a new number either. If you need that, pick all.
 
 ## Before you link your account
 
@@ -184,7 +186,7 @@ If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/g
 |---|---|
 | `read_chat` says the bridge is DOWN | Start it in a terminal. It says there what's wrong |
 | "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
-| Your agent can't find a chat, or can't send to it | You may not have picked it. Run `./whatsapp-bridge chats` in the `whatsapp-bridge` folder |
+| Your agent can't find a chat, or can't send to it | You may not have [picked it](#choose-what-your-agent-can-read). Run `./whatsapp-bridge chats` in the `whatsapp-bridge` folder |
 | WhatsApp logged the device out | Start the bridge in a terminal and link it again. Your stored messages and the chats you picked stay |
 | "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
 | "No audio available" for a voice note | The reason is in the same answer. Either the bridge isn't running, or the voice note is no longer on WhatsApp's servers |

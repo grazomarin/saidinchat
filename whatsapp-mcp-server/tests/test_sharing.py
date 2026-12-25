@@ -112,6 +112,7 @@ class Sharing(unittest.TestCase):
         with mock.patch.object(transcribe, "_audio_path", lambda message_id, *_: (asked.append(message_id), (None, "not here"))[1]):
             transcribe.transcribe_messages([("V2", NORA), ("V3", MUM)])
         self.assertEqual(asked, ["V2"])
+        self.assertEqual(whatsapp.connect().execute("PRAGMA secure_delete").fetchone()[0], 1)
         con = transcribe._connect()
         try:
             con.execute("UPDATE main.messages SET transcription = 'hello', transcription_model = 'x' WHERE id = 'V2'")

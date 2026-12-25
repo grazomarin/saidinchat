@@ -86,6 +86,7 @@ def connect(timeout: float = 5) -> sqlite3.Connection:
     conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=timeout)
     conn.text_factory = _text
     try:
+        conn.execute("PRAGMA secure_delete = ON")  # so that nobody can read what the bridge deletes later
         _hide_what_is_not_shared(conn)
     except BaseException:
         conn.close()

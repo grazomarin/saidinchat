@@ -97,8 +97,11 @@ def transcribe_messages(keys, language=None, force=False):
         failed_before, models, done_elsewhere = set(failed), [], []
 
         def wanted(path):
-            text, model = con.execute("SELECT transcription, transcription_model FROM messages WHERE id=? AND chat_jid=?",
-                                      owner[path]).fetchone()
+            row = con.execute("SELECT transcription, transcription_model FROM messages WHERE id=? AND chat_jid=?",
+                              owner[path]).fetchone()
+            if not row:  # the user has stopped sharing the chat
+                return False
+            text, model = row
             if force or ("gigaam" not in (model or "") if path in upgrade else not text and model in (None, NO_TEXT_YET)):
                 return True
             (skipped if _missing(text, model) else done_elsewhere).append(path)
