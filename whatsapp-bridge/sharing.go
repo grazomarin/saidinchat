@@ -277,7 +277,7 @@ func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, 
 				(SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, row DESC) AS place FROM
 				(SELECT *, rowid AS row, CAST(strftime('%s', timestamp) AS INTEGER) AS at FROM messages
 				WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)))
-				WHERE place <= ? AND at IS NOT NULL ORDER BY at, row ON CONFLICT DO UPDATE SET deleted = excluded.deleted`, []any{noted}},
+				WHERE place <= ? AND at IS NOT NULL ORDER BY at, row ON CONFLICT DO NOTHING`, []any{noted}},
 			{`DELETE FROM passed_over WHERE rowid IN (SELECT row FROM
 				(SELECT rowid AS row, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, rowid DESC) AS place FROM passed_over) WHERE place > ?)`, []any{noted}},
 			{"DELETE FROM messages WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)", nil},

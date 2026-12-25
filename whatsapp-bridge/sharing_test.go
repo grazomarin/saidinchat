@@ -679,7 +679,7 @@ func TestTheNotesGoWithTheAccount(t *testing.T) {
 
 func TestAPersonWithTwoIDsHasOneListOfNotes(t *testing.T) {
 	store, client := newTestStore(t), newTestClient(t)
-	if err := errors.Join(store.noteSharing(shareAll), store.StoreChat(sentToPN.String(), "Nora", sentAt),
+	if err := errors.Join(store.noteSharing(shareAll), store.StoreChat(sentToPN.String(), "Nora", sentAt), store.StoreChat(sentChat.String(), "Nora", sentAt),
 		store.StoreMessage("OLDPN", sentToPN.String(), sentToPN.User, "x", sentAt, false, "", "", "", "", nil, nil, nil, 0),
 		store.StoreChat(clientChat.String(), "c", sentAt)); err != nil {
 		t.Fatal(err)
@@ -700,7 +700,15 @@ func TestAPersonWithTwoIDsHasOneListOfNotes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for i := range noted {
+		if err := store.StoreMessage(fmt.Sprint("BOTH", i), []types.JID{sentToPN, sentChat}[i%2].String(), sentToPN.User, "x", sentAt.Add(-time.Hour), false, "", "", "", "", nil, nil, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	choose(clientChat)
+	if n := countRows(t, store, "SELECT COUNT(*) FROM passed_over"); n != noted {
+		t.Errorf("%d messages of one person are noted", n)
+	}
 	for i := range 60 {
 		m := liveEvent(fmt.Sprintf("L%02d", i), sentChat, sentChat, text("x"))
 		m.Info.Timestamp = sentAt.Add(time.Duration(i+1) * time.Hour)
