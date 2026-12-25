@@ -190,6 +190,8 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
     tail = [] if rows else ["No messages in this range."]
     if not rows and whatsapp.sharing_note() and not _rows(f"SELECT 1 FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) LIMIT 1", jids):
         tail = [whatsapp.NOT_SAVED_YET]
+    elif note := whatsapp.newest_note(jids[0], start, end):
+        tail.append(note)
     if len(lines) < len(messages):
         rest = f"since={messages[len(lines)].timestamp.astimezone().isoformat()}"
         if until or not since:

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -343,6 +344,88 @@ func TestAChatThatIsAddedLaterAsksThePhoneForItsMessages(t *testing.T) {
 	}
 	if ask(); len(asked) != 2 {
 		t.Errorf("asked for %q after the failure", asked)
+	}
+}
+
+// The phone sends what came before a message, and not the message itself. So the newest one from
+// before a chat was added comes only when there is a newer one to ask with.
+func TestTheNewestMessageComesWithTheNextOne(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	receive(t, client, store, "C", clientChat, text("x"))
+	receive(t, client, store, "MISSING", familyChat, text("x"))
+	share(t, store, clientChat)
+	share(t, store, clientChat, familyChat)
+	asked := func() (requests []string) {
+		t.Helper()
+		if err := catchUp(t.Context(), client, store, func(_ context.Context, m *waE2E.Message) error {
+			request := m.GetProtocolMessage().GetPeerDataOperationRequestMessage()
+			requests = append(requests, cmp.Or(request.GetHistorySyncOnDemandRequest().GetOldestMsgID(), "itself"))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return requests
+	}
+	arrives := func(id string, minutes int, m *waE2E.Message) {
+		t.Helper()
+		live := liveEvent(id, familyChat, familyChat, m)
+		live.Info.Timestamp = sentAt.Add(time.Duration(minutes) * time.Minute)
+		if err := handleMessage(client, store, live, waLog.Noop); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := asked(); !slices.Equal(got, []string{"itself", "MISSING"}) {
+		t.Fatalf("after the choice: %q", got)
+	}
+	arrives("REACTION", 1, &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: proto.String("x")}})
+	if got := asked(); len(got) != 0 {
+		t.Errorf("a reaction cannot be asked with: %q", got)
+	}
+	arrives("NEXT", 2, text("y"))
+	if got := asked(); !slices.Equal(got, []string{"NEXT"}) {
+		t.Errorf("after the next message: %q", got)
+	}
+	arrives("LATER", 3, text("z"))
+	if got := asked(); len(got) != 0 {
+		t.Errorf("asked again: %q", got)
+	}
+
+	// It is not missing if the phone has sent it.
+	share(t, store, clientChat)
+	share(t, store, clientChat, familyChat)
+	if got := asked(); !slices.Equal(got, []string{"itself", "LATER"}) {
+		t.Fatalf("added again: %q", got)
+	}
+	arrives("LATER", 3, text("z"))
+	arrives("LAST", 4, text("z"))
+	if got := asked(); len(got) != 0 {
+		t.Errorf("nothing is missing: %q", got)
+	}
+
+	// The bridge can send the next one, too, and one can come while the phone is asked.
+	share(t, store, clientChat)
+	share(t, store, clientChat, familyChat)
+	if err := catchUp(t.Context(), client, store, func(_ context.Context, m *waE2E.Message) error {
+		if m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest() != nil {
+			ok, said := deliverMessage(fakeSender{resp: whatsmeow.SendResponse{ID: "SENT", Chat: familyChat, Sender: sentByMe, Timestamp: sentAt.Add(time.Hour)}},
+				store, familyChat, "x", text("y"), noChatName, noTwin, waLog.Noop)
+			if !ok {
+				t.Error(said)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := asked(); !slices.Equal(got, []string{"SENT"}) {
+		t.Errorf("after a message of mine: %q", got)
+	}
+
+	// Somebody may take the chat out just when a message has come.
+	share(t, store, clientChat, familyChat)
+	share(t, store, clientChat)
+	if gap, err := store.closeGap(familyChat, noTwin, "X", familyChat.String(), false); gap || err != nil {
+		t.Errorf("asks for a chat that is not shared: %v, %v", gap, err)
 	}
 }
 

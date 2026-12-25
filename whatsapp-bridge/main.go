@@ -831,7 +831,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
-	return deliverMessage(client, messageStore, recipientJID, recipient, msg, sentChatName(client, messageStore), client.Store.GetAltJID, client.Log)
+	ok, said := deliverMessage(client, messageStore, recipientJID, recipient, msg, sentChatName(client, messageStore), client.Store.GetAltJID, client.Log)
+	go catchUpNow(client, messageStore) // see closeGap
+	return ok, said
 }
 
 type messageSender interface {
@@ -852,6 +854,9 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 	if err := recordSentMessage(store, resp, msg, chatName, twin); err != nil {
 		logger.Warnf("Sent message %s to %s but failed to store it: %v", resp.ID, resp.Chat, err)
 		return true, fmt.Sprintf("Message sent to %s, but it was not saved to the local history: %v", recipient, err)
+	}
+	if _, err := store.closeGap(resp.Chat, twin, resp.ID, resp.Sender.ToNonAD().String(), true); err != nil {
+		logger.Warnf("Failed to look for messages that are missing: %v", err)
 	}
 	return true, fmt.Sprintf("Message sent to %s (saved in chat %s as %s)", recipient, resp.Chat, resp.ID)
 }
@@ -1251,6 +1256,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Never the text, and nobody's name or number, here and everywhere else: a service
 	// manager keeps this output outside the store.
 	say("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
+
+	if kind != "edit" && kind != "deletion" {
+		stored := storedChat(client, messageStore, msg.Info.ID, chat)
+		gap, err := messageStore.closeGap(stored, client.Store.GetAltJID, readable(msg.Info.ID), msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe)
+		if err != nil {
+			logger.Warnf("Failed to look for messages that are missing: %v", err)
+		} else if gap {
+			go catchUpNow(client, messageStore)
+		}
+	}
 
 	// Eager-download media now, while the CDN URL is still valid (best-effort,
 	// off the event path). Live messages only — history-sync media is usually

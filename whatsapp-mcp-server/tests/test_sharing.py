@@ -64,6 +64,44 @@ class Sharing(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, "whatsapp-bridge chats"):
             read_chat.read_chat("Mum")
 
+    def test_a_newest_message_that_is_missing_is_not_passed_over_in_silence(self):
+        """The phone keeps it back when a chat is added. An older one must not pass for the newest."""
+        self.share("chosen", NORA)
+        self.store.con.execute("ALTER TABLE chats ADD COLUMN last_id TEXT")
+        self.store.con.execute("UPDATE chats SET last_message_time = '2026-12-24 10:41:00+00:00'")
+        self.store.con.commit()
+        ask = {"list_messages": lambda: main.list_messages(chat_jid=NORA), "of a person": lambda: main.list_messages(sender_phone_number="15550103"),
+               "searched": lambda: main.list_messages(chat_jid=NORA, query="nowhere"),
+               "list_chats": main.list_chats, "chat": lambda: main.get_chat(NORA), "contact": lambda: main.get_contact_chats("15550103"),
+               "direct": lambda: main.get_direct_chat_by_contact("15550103"), "last": lambda: main.get_last_interaction("15550103"),
+               "voice notes": lambda: main.transcribe_chat(NORA),
+               "read_chat": lambda: read_chat.read_chat("Nora", day="2026-12-24"),
+               "read_chat since": lambda: read_chat.read_chat("Nora", since="2026-12-20")}
+        without = {"before": lambda: main.list_messages(chat_jid=NORA, before="2026-12-21T00:00:00+00:00"),
+                   "read_chat of an earlier day": lambda: read_chat.read_chat("Nora", day="2026-12-20"),
+                   "chats only": lambda: main.list_chats(include_last_message=False)}
+        note = "newest message of this chat is not here yet"
+        for name, tool in {**ask, **without}.items():
+            with self.subTest(name):
+                self.assertNotIn(note, str(tool()))
+        for known, tools, says in (("GONE", ask, self.assertIn), ("GONE", without, self.assertNotIn), ("M2", ask, self.assertNotIn)):
+            self.store.con.execute("UPDATE chats SET last_id = ?", (known,))
+            self.store.con.commit()
+            for name, tool in tools.items():
+                with self.subTest(name, known=known):
+                    says(note, str(tool()))
+        self.store.con.execute("UPDATE chats SET last_id = 'GONE'")
+        self.store.con.commit()
+        for name in ("list_chats", "chat", "contact", "direct"):
+            with self.subTest(name, older="in its place"):
+                self.assertNotIn("words of Nora", str(ask[name]()))
+        self.store.con.execute("DELETE FROM messages")  # all of them are still on their way
+        self.store.con.commit()
+        self.assertIn("have to come from the phone first", read_chat.read_chat("Nora"))
+        for name, tool in ask.items():
+            with self.subTest(name, saved=0):
+                self.assertNotIn(note, str(tool()))
+
     def test_an_empty_answer_says_that_chats_may_not_be_shared(self):
         self.store.con.execute("DELETE FROM messages WHERE chat_jid = ?", (NORA,))
         self.store.con.commit()

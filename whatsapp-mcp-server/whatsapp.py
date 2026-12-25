@@ -7,7 +7,7 @@ import sys
 from datetime import datetime
 from dataclasses import dataclass
 from itertools import zip_longest
-from typing import Optional, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 import os.path
 import requests
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
@@ -137,6 +137,35 @@ def nothing(answer: str, jid: Optional[str] = None) -> str:
         finally:
             conn.close()
     return f"{answer} {note}"
+
+
+def _newest_missing(conn) -> Dict[str, datetime]:
+    """The chats whose newest message the bridge knows of but does not have, and when they were last active.
+
+    A phone keeps the newest message of a chat to itself when the chat is added. See closeGap in the bridge."""
+    if "last_id" not in {row[1] for row in conn.execute("PRAGMA main.table_info(chats)")}:
+        return {}  # an older bridge
+    return {jid: _when(at) for jid, at in conn.execute(
+        "SELECT jid, last_message_time FROM chats WHERE last_id IS NOT NULL AND last_message_time IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM messages WHERE id = last_id) "
+        "AND EXISTS (SELECT 1 FROM messages WHERE chat_jid = jid)")}  # without any, they are all on their way
+
+
+def _newest_note(at: datetime) -> str:
+    return (f"The newest message of this chat is not here yet. The chat was last active at {at:%Y-%m-%d %H:%M}. "
+            "The phone sends that message only once something new is written in the chat, by the user or somebody else. "
+            "Tell the user, and do not take an older message for the newest.")
+
+
+def newest_note(jid: str, after: float = 0, before: float = float("inf")) -> Optional[str]:
+    """What an answer about this chat has to add if its newest message is missing, and would be in that time."""
+    conn = connect()
+    try:
+        missing = _newest_missing(conn)
+    finally:
+        conn.close()
+    at = max((missing[j] for j in person_jids(jid) if j in missing), default=None) if missing else None
+    return _newest_note(at) if at and after <= at.timestamp() < before else None
 
 
 CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
@@ -557,8 +586,10 @@ def list_messages(
             )
             result.append(message)
             
+        of = chat_jid or sender_phone_number
+        note = newest_note(of, after_dt.timestamp() if after else 0, before_dt.timestamp() if before else float("inf")) if of and not page else None
         if not result:
-            return nothing("No messages to display.", chat_jid)
+            return "\n".join(filter(None, (nothing("No messages to display.", chat_jid), note)))
 
         # Newest match first, until the answer is full.
         texts, shown, used, answered, trimmed = {}, [], 0, 0, 0
@@ -596,7 +627,7 @@ def list_messages(
             output += f"Left out: {trimmed} messages around this one, too long for one answer.\n"
         if answered < len(result):
             output += _more("messages", answered, offset)
-        return output
+        return f"{output.rstrip()}\n{note}" if note else output
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -802,7 +833,7 @@ def list_chats(
         params.extend([_one_more(limit), offset])
         
         cursor.execute(" ".join(query_parts), tuple(params))
-        return _fitting_chats(cursor.fetchall(), limit, offset)
+        return _fitting_chats(cursor.fetchall(), limit, offset, _newest_missing(conn) if include_last_message else {})
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -813,10 +844,12 @@ def list_chats(
             conn.close()
 
 
-def _fitting_chats(rows, limit: int, offset: int) -> List[Union[Chat, str]]:
+def _fitting_chats(rows, limit: int, offset: int, missing: Dict[str, datetime]) -> List[Union[Chat, str]]:
     """The chats that fit in one answer, and a last line on how to get the rest."""
     chats, used = [], 0
     for chat_data in rows[:min(limit, MAX_ROWS)]:
+        if chat_data[0] in missing:
+            chat_data = (*chat_data[:3], _newest_note(missing[chat_data[0]]), None, None, None, None, None)
         last_message = _brief(*chat_data[3:7])
         used += 200 + len(chat_data[1] or "") + len(last_message or "")
         if chats and used > ANSWER_LIMIT:
@@ -929,7 +962,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Union[Ch
             LIMIT ? OFFSET ?
         """, (*jids, *users, _one_more(limit), page * limit))
 
-        return _fitting_chats(cursor.fetchall(), limit, page * limit)
+        return _fitting_chats(cursor.fetchall(), limit, page * limit, _newest_missing(conn))
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as an empty result.
@@ -973,7 +1006,7 @@ def get_last_interaction(jid: str) -> str:
             status=msg_data[8]
         )
 
-        return format_message(message)
+        return format_message(message) + (newest_note(jid, message.timestamp.timestamp()) or "")
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as "no interaction found".
@@ -1007,8 +1040,10 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
                 ORDER BY {_epoch("timestamp")} DESC, id DESC
                 LIMIT 1
             """, jids)
-            last = cursor.fetchone()
-            if last:
+            last, missing = cursor.fetchone(), _newest_missing(conn)
+            if missing.keys() & set(jids):
+                chat.last_message = _newest_note(max(missing[j] for j in jids if j in missing))
+            elif last:
                 chat.last_message, chat.last_sender, chat.last_is_from_me = _brief(*last[:4]), last[4], last[5]
                 chat.last_sender_name = _name_of(*last[4:6])
         return chat

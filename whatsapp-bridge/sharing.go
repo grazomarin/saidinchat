@@ -480,23 +480,46 @@ func labelForChat(lids lidMapper, jid types.JID, name string) string {
 	return "Unknown number"
 }
 
+// closeGap is for a new message in a chat that was added to the shared ones. The phone sends the
+// messages before one it is given, so the newest of those days is still missing. It has the new
+// message take its place for catchUp, and reports whether there is something to ask for.
+func (store *MessageStore) closeGap(chat types.JID, twin twinOf, id, sender string, fromMe bool) (bool, error) {
+	other, err := otherID(chat.String(), twin)
+	if err != nil {
+		return false, err
+	}
+	result, err := store.write(`UPDATE chats SET last_id = ?1, last_sender = ?2, last_from_me = ?3, catch_up = 1
+		WHERE shared AND jid IN (?4, ?5) AND last_id <> ?1
+		AND NOT EXISTS (SELECT 1 FROM messages WHERE id = last_id AND chat_jid IN (?4, ?5))`, id, sender, fromMe, chat.String(), other)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
+}
+
 // catchUp asks the phone for the last messages of chats that were added to the shared ones: the
-// very last, and the 50 before it. They arrive like any others, once the phone is online.
+// very last, and the 50 before it. They arrive like any others, once the phone is online. It
+// often does not have the very last one, see closeGap.
 func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore, send func(context.Context, *waE2E.Message) error) error {
-	rows, err := store.db.Query(`SELECT jid, last_id, COALESCE(last_sender, ''), COALESCE(last_from_me, 0), COALESCE(CAST(strftime('%s', last_message_time) AS INTEGER), 0)
+	rows, err := store.db.Query(`SELECT jid, last_id, COALESCE(last_sender, ''), COALESCE(last_from_me, 0), COALESCE(CAST(strftime('%s', last_message_time) AS INTEGER), 0),
+		EXISTS (SELECT 1 FROM messages WHERE id = last_id AND chat_jid = jid)
 		FROM chats WHERE catch_up AND last_id IS NOT NULL ORDER BY 5 DESC LIMIT 50`) // the rest with the next connection
 	if err != nil {
 		return err
 	}
 	var wanted []types.MessageInfo
+	stored := map[types.MessageID]bool{}
 	for rows.Next() {
 		var chat, sender string
 		var last types.MessageInfo
 		var at int64
-		if err := rows.Scan(&chat, &last.ID, &sender, &last.IsFromMe, &at); err != nil {
+		var here bool
+		if err := rows.Scan(&chat, &last.ID, &sender, &last.IsFromMe, &at, &here); err != nil {
 			rows.Close()
 			return err
 		}
+		stored[last.ID] = here
 		if last.Chat, err = types.ParseJID(chat); err != nil {
 			continue
 		}
@@ -522,15 +545,17 @@ func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore,
 				last.Sender = hidden
 			}
 		}
-		for _, request := range []*waE2E.Message{
-			client.BuildUnavailableMessageRequest(last.Chat, last.Sender, last.ID),
-			client.BuildHistorySyncRequest(&last, 50),
-		} {
+		requests := []*waE2E.Message{client.BuildUnavailableMessageRequest(last.Chat, last.Sender, last.ID), client.BuildHistorySyncRequest(&last, 50)}
+		if stored[last.ID] {
+			requests = requests[1:]
+		}
+		for _, request := range requests {
 			if err := send(ctx, request); err != nil {
 				return fmt.Errorf("failed to ask the phone for the messages of a chat: %w", err)
 			}
 		}
-		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid = ?", last.Chat.String()); err != nil {
+		// Another message may have come in the meantime, and closeGap wants to ask again.
+		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid = ? AND last_id = ?", last.Chat.String(), last.ID); err != nil {
 			return err
 		}
 	}
