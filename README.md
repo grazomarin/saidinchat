@@ -116,7 +116,7 @@ The bridge has to keep running to receive new messages, so you'll probably want 
 
 You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called and which message was the last one, but not what it says, so that you can still add the chat later.
 
-If you change your mind, just tell your agent, for example "share the chat with Nora, too". It opens the same list in your browser with that chat already ticked, and you confirm it there. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands on your computer could get around that, so keep an eye on what it runs.
+If you change your mind, just tell your agent, for example "share the chat with Nora, too". It opens the same list in your browser with that chat already ticked, and you confirm it there. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands or use your browser could get around that, so keep an eye on what it does.
 
 You can also open the list yourself. Run this in the `whatsapp-bridge` folder, and the bridge can keep running while you do it:
 
