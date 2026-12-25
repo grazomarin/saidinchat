@@ -188,7 +188,7 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
             summary += f", {result['unavailable']} with no audio available"
     head = [status, f"Chat: {name} | {label} | {summary}"] + [f"Note: {note}" for note in notes]
     tail = [] if rows else ["No messages in this range."]
-    if not rows and whatsapp.sharing_note() and not _rows(f"SELECT 1 FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) LIMIT 1", jids):
+    if not rows and whatsapp.nothing("", jids[0]) == whatsapp.NOT_SAVED_YET:
         tail = [whatsapp.NOT_SAVED_YET]
     elif note := whatsapp.missing_note(jids[0], start, end):
         tail.append(note)
@@ -196,7 +196,7 @@ def read_chat(chat, day="today", since=None, until=None, transcribe_voice=True):
         rest = f"since={messages[len(lines)].timestamp.astimezone().isoformat()}"
         if until or not since:
             rest += f" until={until or datetime.fromtimestamp(end).astimezone().isoformat()}"
-        tail = [f"Left out: {len(messages) - len(lines)} later messages. Continue with {rest}"]
+        tail.append(f"Left out: {len(messages) - len(lines)} later messages. Continue with {rest}")
     return "\n".join([whatsapp.inline(line) for line in head] + lines + tail)
 
 

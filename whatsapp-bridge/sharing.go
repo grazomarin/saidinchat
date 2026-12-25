@@ -166,26 +166,56 @@ type passedOver struct {
 	id, sender string
 	fromMe     bool
 	at         time.Time
+	deleted    bool
 }
 
-// passOver notes a message, so that catchUp can ask the phone for it if the chat gets shared.
-func (store *MessageStore) passOver(chatJID string, m passedOver) error {
-	if _, err := store.write("INSERT INTO passed_over (chat_jid, id, sender, from_me, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-		chatJID, m.id, m.sender, m.fromMe, m.at.Unix()); err != nil {
+// isShared is for a row of chats. Those that are new since somebody shared everything have no mark.
+const isShared = "(COALESCE(shared, 0) OR (SELECT mode FROM sharing) = 'all')"
+
+// passOver notes a message, so that catchUp can ask the phone for it if the chat gets shared. The
+// deletion may have come first, see forget.
+func (store *MessageStore) passOver(chat types.JID, twin twinOf, m passedOver) error {
+	const bare = "substr(%[1]s, 1, instr(%[1]s || '@', '@') - 1)"
+	if _, err := store.write(`INSERT INTO passed_over (chat_jid, id, sender, from_me, at, deleted) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET
+		deleted = deleted AND (from_me AND excluded.from_me OR `+fmt.Sprintf(bare, "sender")+" = "+fmt.Sprintf(bare, "excluded.sender")+`),
+		sender = excluded.sender, from_me = excluded.from_me, at = excluded.at`, chat.String(), m.id, m.sender, m.fromMe, m.at.Unix(), m.deleted); err != nil {
 		return err
 	}
-	_, err := store.write("DELETE FROM passed_over WHERE chat_jid = ?1 AND rowid NOT IN (SELECT rowid FROM passed_over WHERE chat_jid = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2)", chatJID, noted)
+	return trimNotes(store.write, chat.String(), twin)
+}
+
+// trimNotes keeps the last messages of a chat. Those of a person can be under two ids.
+func trimNotes(exec func(string, ...any) (sql.Result, error), chat string, twin twinOf) error {
+	other, err := otherID(chat, twin)
+	if err != nil {
+		return err
+	}
+	_, err = exec(`DELETE FROM passed_over WHERE chat_jid IN (?1, ?2) AND rowid NOT IN
+		(SELECT rowid FROM passed_over WHERE chat_jid IN (?1, ?2) ORDER BY at DESC, rowid DESC LIMIT ?3)`, chat, other, noted)
 	return err
 }
 
-// forget is for a message that its sender has deleted, so that nobody asks for it.
-func (store *MessageStore) forget(chat types.JID, twin twinOf, id string, author types.JID) error {
+// forget is for a message that its sender has deleted, so that nobody asks for it. The note stays,
+// because it counts, and one is made if the message itself is still to come with the history. In a
+// chat that is shared, pending_deletions is for that.
+func (store *MessageStore) forget(chat types.JID, twin twinOf, id string, author types.JID, mine bool, at time.Time, shared bool) error {
 	other, err := otherID(chat.String(), twin)
 	if err != nil {
 		return err
 	}
-	_, err = store.write("UPDATE passed_over SET deleted = 1 WHERE id = ? AND chat_jid IN (?, ?) AND sender IN (?, ?)", id, chat.String(), other, author.ToNonAD().String(), author.User)
-	return err
+	alias, err := otherID(author.ToNonAD().String(), twin)
+	if err != nil {
+		return err
+	}
+	result, err := store.write(`UPDATE passed_over SET deleted = deleted OR (from_me AND ?) OR sender IN (?, ?, ?, ?) WHERE id = ? AND chat_jid IN (?, ?)`,
+		mine, author.ToNonAD().String(), author.User, alias, cmp.Or(strings.Split(alias, "@")[0], author.User), id, chat.String(), other)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n > 0 || shared {
+		return err
+	}
+	return store.passOver(chat, twin, passedOver{id, author.ToNonAD().String(), mine, at, true})
 }
 
 var (
@@ -247,7 +277,7 @@ func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, 
 				(SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, row DESC) AS place FROM
 				(SELECT *, rowid AS row, CAST(strftime('%s', timestamp) AS INTEGER) AS at FROM messages
 				WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)))
-				WHERE place <= ? AND at IS NOT NULL ORDER BY at, row ON CONFLICT DO NOTHING`, []any{noted}},
+				WHERE place <= ? AND at IS NOT NULL ORDER BY at, row ON CONFLICT DO UPDATE SET deleted = excluded.deleted`, []any{noted}},
 			{`DELETE FROM passed_over WHERE rowid IN (SELECT row FROM
 				(SELECT rowid AS row, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, rowid DESC) AS place FROM passed_over) WHERE place > ?)`, []any{noted}},
 			{"DELETE FROM messages WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)", nil},
@@ -260,6 +290,9 @@ func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, 
 			return false, fmt.Errorf("%w: %w", errNotSaved, err)
 		}
 	}
+	if err := trimBoth(tx, twin); err != nil {
+		return false, fmt.Errorf("%w: %w", errNotSaved, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("%w: %w", errNotSaved, err)
 	}
@@ -268,6 +301,33 @@ func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, 
 		return false, err
 	}
 	return store.wipe() != nil, nil
+}
+
+// trimBoth is for people whose messages are under both ids, which only stores of earlier versions have.
+func trimBoth(tx *sql.Tx, twin twinOf) error {
+	rows, err := tx.Query("SELECT DISTINCT chat_jid FROM passed_over WHERE chat_jid LIKE '%@" + types.DefaultUserServer + "'")
+	if err != nil {
+		return err
+	}
+	var chats []string
+	for rows.Next() {
+		var chat string
+		if err := rows.Scan(&chat); err != nil {
+			rows.Close()
+			return err
+		}
+		chats = append(chats, chat)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, chat := range chats {
+		if err := trimNotes(tx.Exec, chat, twin); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // compare looks for chats that would lose something without having been in the list as they are now.
@@ -516,22 +576,30 @@ func (store *MessageStore) closeGap(chat types.JID, twin twinOf, m passedOver) (
 	}
 	var gap bool
 	err = store.db.QueryRow(`SELECT p.id <> ?3 AND p.at <= ?4 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = p.id)
-		FROM passed_over p JOIN chats ON jid = p.chat_jid WHERE shared AND NOT deleted AND p.chat_jid IN (?1, ?2) ORDER BY p.at DESC, p.rowid DESC LIMIT 1`,
+		FROM passed_over p JOIN chats ON jid = p.chat_jid WHERE `+isShared+` AND NOT deleted AND p.chat_jid IN (?1, ?2) ORDER BY p.at DESC, p.rowid DESC LIMIT 1`,
 		chat.String(), other, m.id, m.at.Unix()).Scan(&gap)
 	if errors.Is(err, sql.ErrNoRows) || err != nil || !gap {
 		return false, ignoreNoRows(err)
 	}
-	if err := store.passOver(chat.String(), m); err != nil {
+	if err := store.passOver(chat, twin, m); err != nil {
 		return false, err
 	}
-	_, err = store.write("UPDATE chats SET catch_up = 1 WHERE shared AND jid = ?", chat.String())
+	_, err = store.write("UPDATE chats SET catch_up = 1 WHERE jid = ? AND "+isShared, chat.String())
 	return true, err
 }
 
 // wantOlder is for somebody who asks for older messages than catchUp has.
-func (store *MessageStore) wantOlder(chatJID string) error {
-	_, err := store.write("UPDATE chats SET since = NULL WHERE jid = ?", chatJID)
-	return err
+func (store *MessageStore) wantOlder(twin twinOf, chats ...string) error {
+	for _, chat := range chats {
+		other, err := otherID(chat, twin)
+		if err != nil {
+			return err
+		}
+		if _, err := store.write("UPDATE chats SET since = NULL WHERE jid IN (?, ?)", chat, other); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ignoreNoRows(err error) error {
@@ -549,7 +617,7 @@ func ignoreNoRows(err error) error {
 // nothing was written since the link, the newest message comes with the next one, see closeGap.
 func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore, send func(context.Context, *waE2E.Message) error) error {
 	rows, err := store.db.Query(`SELECT jid FROM chats WHERE catch_up AND EXISTS (SELECT 1 FROM passed_over WHERE chat_jid = jid AND NOT deleted)
-		ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC LIMIT 50`) // the rest with the next connection
+		ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC`)
 	if err != nil {
 		return err
 	}
@@ -569,19 +637,26 @@ func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore,
 		return err
 	}
 	for _, chat := range chats {
-		last, missing, since, err := store.passedOverIn(chat)
+		last, missing, since, err := store.passedOverIn(chat, client.Store.GetAltJID)
+		if err != nil {
+			return err
+		}
+		if last.ID == "" {
+			continue // taken out in the meantime, or asked for under the other id
+		}
+		other, err := otherID(chat.String(), client.Store.GetAltJID)
 		if err != nil {
 			return err
 		}
 		// Older messages would leave a gap that nobody sees.
-		if _, err := store.write("UPDATE chats SET since = ? WHERE jid = ?", since, chat.String()); err != nil {
+		if _, err := store.write("UPDATE chats SET since = ? WHERE jid IN (?, ?)", since, chat.String(), other); err != nil {
 			return err
 		}
 		var requests []*waE2E.Message
 		if len(missing) > 0 {
 			var all *waE2E.Message
 			for _, m := range missing {
-				one := client.BuildUnavailableMessageRequest(chat, m.Sender, m.ID)
+				one := client.BuildUnavailableMessageRequest(m.Chat, m.Sender, m.ID)
 				if all == nil {
 					all = one
 					continue
@@ -597,38 +672,42 @@ func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore,
 			}
 		}
 		// Another message may have come in the meantime, and closeGap wants to ask again.
-		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid = ?1 AND ?2 = (SELECT id FROM passed_over WHERE chat_jid = ?1 AND NOT deleted ORDER BY at DESC, rowid DESC LIMIT 1)", chat.String(), last.ID); err != nil {
+		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid IN (?1, ?2) AND ?3 = (SELECT id FROM passed_over WHERE chat_jid IN (?1, ?2) AND NOT deleted ORDER BY at DESC, rowid DESC LIMIT 1)", chat.String(), other, last.ID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// passedOverIn returns the newest message that is noted for a chat, and those that are missing. If
-// there may have been more, since is the time of the oldest one.
-func (store *MessageStore) passedOverIn(chat types.JID) (last types.MessageInfo, missing []types.MessageInfo, since *int64, err error) {
-	rows, err := store.db.Query(`SELECT id, sender, from_me, at, deleted, EXISTS (SELECT 1 FROM messages WHERE id = p.id) FROM passed_over p
-		WHERE chat_jid = ? ORDER BY at DESC, rowid DESC`, chat.String())
+// passedOverIn returns the newest message that is noted for a chat that needs catchUp, and those
+// that are missing. If there may have been more, since is the time of the oldest one.
+func (store *MessageStore) passedOverIn(chat types.JID, twin twinOf) (last types.MessageInfo, missing []types.MessageInfo, since *int64, err error) {
+	other, err := otherID(chat.String(), twin)
+	if err != nil {
+		return last, nil, nil, err
+	}
+	rows, err := store.db.Query(`SELECT chat_jid, id, sender, from_me, at, deleted, EXISTS (SELECT 1 FROM messages WHERE id = p.id) FROM passed_over p
+		WHERE chat_jid IN (?1, ?2) AND EXISTS (SELECT 1 FROM chats WHERE jid IN (?1, ?2) AND catch_up AND `+isShared+`) ORDER BY at DESC, rowid DESC LIMIT ?3`, chat.String(), other, noted)
 	if err != nil {
 		return last, nil, nil, err
 	}
 	defer rows.Close()
 	n := 0
 	for ; rows.Next(); n++ {
-		var sender string
+		var under, sender string
 		var at int64
 		var deleted, here bool
-		m := types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}}
-		if err := rows.Scan(&m.ID, &sender, &m.IsFromMe, &at, &deleted, &here); err != nil {
+		var m types.MessageInfo
+		if err := rows.Scan(&under, &m.ID, &sender, &m.IsFromMe, &at, &deleted, &here); err != nil {
 			return last, nil, nil, err
 		}
 		since = &at
-		if deleted {
+		if m.Chat, err = types.ParseJID(under); err != nil || deleted {
 			continue
 		}
 		m.Timestamp = time.Unix(at, 0)
 		if !m.IsFromMe { // an empty sender stands for the account itself
-			m.Sender = chat
+			m.Sender = m.Chat
 			if chat.Server == types.GroupServer {
 				m.Sender, _ = types.ParseJID(sender)
 			}
@@ -658,11 +737,16 @@ func catchUpNow(client *whatsmeow.Client, store *MessageStore) {
 	}
 	defer store.done()
 	store.sharing.askOnce(func() {
+		asked := 0
 		err := catchUp(store.life, client, store, func(ctx context.Context, request *waE2E.Message) error {
-			select { // not all at once
+			pause := 500 * time.Millisecond // not all at once
+			if asked++; asked > 100 {
+				pause = 3 * time.Second // somebody has shared everything, and the phone has other things to do
+			}
+			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(pause):
 			}
 			_, err := client.SendPeerMessage(ctx, request)
 			return err

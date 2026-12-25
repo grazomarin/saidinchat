@@ -547,7 +547,9 @@ func TestAChatThatIsTakenOutAndAddedAgain(t *testing.T) {
 
 func TestOlderMessagesOnRequest(t *testing.T) {
 	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: 10}
-	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	if err := errors.Join(p.store.decideLater(), p.store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
 	old := p.write(10)
 	share(t, p.store, clientChat)
 	for _, id := range p.write(60) {
@@ -558,10 +560,13 @@ func TestOlderMessagesOnRequest(t *testing.T) {
 	if got := p.stored(); len(got) != noted || got[0] != "M020" {
 		t.Fatalf("stored %q", got)
 	}
-	if err := p.store.wantOlder(teamChat.String()); err != nil {
+	request, _, err := olderMessages(p.client, p.store, 100, "", "", "") // before the oldest that is stored
+	if err != nil {
 		t.Fatal(err)
 	}
-	p.history(waHistorySync.HistorySync_ON_DEMAND, old...)
+	if err := p.answer(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
 	if got := p.stored(); len(got) != noted+len(old) {
 		t.Errorf("%d messages after somebody asked for older ones", len(got))
 	}
@@ -643,8 +648,329 @@ func TestTheNewestMessageComesWithTheNextOne(t *testing.T) {
 	// Somebody may take the chat out just when a message has come.
 	share(t, store, clientChat, familyChat)
 	share(t, store, clientChat)
-	if gap, err := store.closeGap(familyChat, noTwin, passedOver{"X", familyChat.String(), false, sentAt.Add(2 * time.Hour)}); gap || err != nil {
+	if gap, err := store.closeGap(familyChat, noTwin, passedOver{id: "X", sender: familyChat.String(), at: sentAt.Add(2 * time.Hour)}); gap || err != nil {
 		t.Errorf("asks for a chat that is not shared: %v, %v", gap, err)
+	}
+}
+
+// What a review found on 25 December 2026.
+
+func TestTheNotesGoWithTheAccount(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.BelongsTo("111"), store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, client, store, "A1", teamChat, text("x"))
+	share(t, store, clientChat) // it has no messages
+	receive(t, client, store, "A2", teamChat, text("y"))
+	if n := countRows(t, store, "SELECT COUNT(*) FROM messages"); n != 0 {
+		t.Fatal("messages", n)
+	}
+	if err := store.BelongsTo("222"); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, store, "SELECT COUNT(*) FROM chats"); n != 0 {
+		t.Errorf("%d chats", n)
+	}
+	if n := countRows(t, store, "SELECT COUNT(*) FROM passed_over"); n != 0 {
+		t.Errorf("%d notes of the first account are still there", n)
+	}
+}
+
+func TestAPersonWithTwoIDsHasOneListOfNotes(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.noteSharing(shareAll), store.StoreChat(sentToPN.String(), "Nora", sentAt),
+		store.StoreMessage("OLDPN", sentToPN.String(), sentToPN.User, "x", sentAt, false, "", "", "", "", nil, nil, nil, 0),
+		store.StoreChat(clientChat.String(), "c", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	twin := client.Store.GetAltJID
+	choose := func(chats ...types.JID) {
+		choice := sharingChoice{Seen: map[string]bool{}}
+		_, list, _ := store.chatsToShare(client.Store.LIDs)
+		for _, c := range list {
+			for _, j := range c.JIDs {
+				choice.Seen[j] = c.Shared
+			}
+		}
+		for _, c := range chats {
+			choice.JIDs = append(choice.JIDs, c.String())
+		}
+		if _, err := store.share(choice, twin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	choose(clientChat)
+	for i := range 60 {
+		m := liveEvent(fmt.Sprintf("L%02d", i), sentChat, sentChat, text("x"))
+		m.Info.Timestamp = sentAt.Add(time.Duration(i+1) * time.Hour)
+		if err := handleMessage(client, store, m, waLog.Noop); err != nil {
+			t.Fatal(err)
+		}
+	}
+	choose(clientChat, sentChat)
+	send := func(_ context.Context, m *waE2E.Message) error {
+		for _, one := range m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetPlaceholderMessageResendRequest() {
+			id := one.GetMessageKey().GetID()
+			chat, _ := types.ParseJID(one.GetMessageKey().GetRemoteJID())
+			e := liveEvent(id, chat, chat, text("x"))
+			e.UnavailableRequestID = "R"
+			if id != "OLDPN" {
+				var n int
+				fmt.Sscanf(id, "L%d", &n)
+				e.Info.Timestamp = sentAt.Add(time.Duration(n+1) * time.Hour)
+			}
+			if err := handleMessage(client, store, e, waLog.Noop); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := catchUp(t.Context(), client, store, send); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, store, "SELECT COUNT(*) FROM messages WHERE id BETWEEN 'L10' AND 'L59'"); n != noted || storedMessage(t, store, "OLDPN") != "" {
+		t.Errorf("%d of the last 50 messages are there, and the one before them: %q", n, storedMessage(t, store, "OLDPN"))
+	}
+
+	// Whoever wants older ones may name the chat by its phone number.
+	if _, _, err := olderMessages(client, store, 100, sentChat.String(), "L10", sentToPN.String()); err != nil {
+		t.Fatal(err)
+	}
+	{
+		item := historyItem("ANCIENT", types.EmptyJID, text("old"))
+		item.Message.MessageTimestamp = proto.Uint64(uint64(sentAt.Add(-time.Hour).Unix()))
+		if err := handleHistorySync(client, store, &events.HistorySync{Data: &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_ON_DEMAND.Enum(),
+			Conversations: []*waHistorySync.Conversation{{ID: proto.String(sentToPN.String()), Messages: []*waHistorySync.HistorySyncMsg{item}}}}}, waLog.Noop); err != nil {
+			t.Fatal(err)
+		}
+		if storedMessage(t, store, "ANCIENT") == "" {
+			t.Errorf("the older message that somebody asked for was dropped")
+		}
+	}
+}
+
+func TestAChatThatIsTakenOutInTheMeantimeIsNotAskedFor(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, clientChat)
+	receive(t, client, store, "T1", teamChat, text("x"))
+	receive(t, client, store, "F1", familyChat, text("x"))
+	share(t, store, clientChat, teamChat, familyChat)
+	var asked []string
+	if err := catchUp(t.Context(), client, store, func(_ context.Context, m *waE2E.Message) error {
+		r := m.GetProtocolMessage().GetPeerDataOperationRequestMessage()
+		if h := r.GetHistorySyncOnDemandRequest(); h != nil {
+			asked = append(asked, h.GetChatJID())
+			if len(asked) == 1 {
+				share(t, store, clientChat) // both are taken out again
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 {
+		t.Errorf("asked for %q although nothing but %s is shared", asked, clientChat)
+	}
+}
+
+func TestADeletionUnderTheOtherID(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, clientChat)
+	e := liveEvent("G1", teamChat, sentChat, text("x")) // by LID
+	if err := handleMessage(client, store, e, waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	if err := handleMessage(client, store, liveEvent("D1", teamChat, sentToPN, revokeOf("G1", sentToPN)), waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, store, "SELECT COUNT(*) FROM passed_over WHERE id = 'G1' AND deleted"); n != 1 {
+		t.Errorf("the deletion of G1 was not noted, so it is asked for and counts as missing")
+	}
+	// the store itself knows that both are the same person
+	share(t, store, clientChat, teamChat)
+	if err := handleMessage(client, store, liveEvent("G2", teamChat, sentChat, text("x")), waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	handleMessage(client, store, liveEvent("D2", teamChat, sentToPN, revokeOf("G2", sentToPN)), waLog.Noop)
+	t.Log("the same in a shared chat:", storedMessage(t, store, "G2"))
+}
+
+func TestMyOwnDeletion(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	own := client.Store.GetJID().ToNonAD()
+	alt, err := client.Store.GetAltJID(t.Context(), own)
+	t.Log("other id of mine:", alt, err)
+	if err := errors.Join(store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, clientChat)
+	e := liveEvent("G1", teamChat, sentByMe, text("x"))
+	e.Info.IsFromMe = true
+	if err := handleMessage(client, store, e, waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	d := liveEvent("D1", teamChat, own, revokeOf("G1", own))
+	d.Info.IsFromMe = true
+	if err := handleMessage(client, store, d, waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, store, "SELECT COUNT(*) FROM passed_over WHERE id = 'G1' AND deleted"); n != 1 {
+		t.Errorf("the deletion of my own G1 was not noted")
+	}
+}
+
+func TestManyChatsAtOnce(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, clientChat)
+	for i := range 60 {
+		receive(t, client, store, fmt.Sprint("M", i), types.NewJID(fmt.Sprint(120363000000001000+i), types.GroupServer), text("x"))
+	}
+	if _, err := store.share(sharingChoice{All: true}, noTwin); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	var s sharing
+	s.askOnce(func() {
+		catchUp(t.Context(), client, store, func(_ context.Context, m *waE2E.Message) error {
+			if m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest() != nil {
+				asked++
+			}
+			return nil
+		})
+	})
+	if left := countRows(t, store, "SELECT COUNT(*) FROM chats WHERE catch_up"); left != 0 {
+		t.Errorf("asked for %d chats, %d wait for another connection", asked, left)
+	}
+}
+
+func TestAnAnswerForAChatThatIsTakenOutAgain(t *testing.T) {
+	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: 5}
+	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	p.history(waHistorySync.HistorySync_RECENT, p.write(5)...)
+	share(t, p.store, clientChat)
+	for _, id := range p.write(60) {
+		p.live(id, "")
+	}
+	share(t, p.store, clientChat, teamChat)
+	var requests []*waE2E.Message
+	if err := catchUp(t.Context(), p.client, p.store, func(_ context.Context, m *waE2E.Message) error { requests = append(requests, m); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	share(t, p.store, clientChat)
+	for _, r := range requests {
+		p.answer(t.Context(), r)
+	}
+	if got := p.stored(); len(got) != 0 {
+		t.Errorf("stored %q", got)
+	}
+	if n := countRows(t, p.store, "SELECT COUNT(*) FROM passed_over WHERE chat_jid = ?", teamChat.String()); n != 50 {
+		t.Errorf("%d notes", n)
+	}
+	share(t, p.store, clientChat, teamChat)
+	p.catchUp()
+	if got := p.stored(); len(got) != 50 || !slices.IsSorted(got) || got[0] != "M015" {
+		t.Errorf("added again: %d %q", len(got), got)
+	}
+}
+
+func TestTheNextMessageUnderTheOtherIDAfterSharingEverything(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.noteSharing(shareAll), store.StoreChat(sentToPN.String(), "Nora", sentAt),
+		store.StoreMessage("X", sentToPN.String(), sentToPN.User, "x", sentAt, false, "", "", "", "", nil, nil, nil, 0),
+		store.StoreChat(clientChat.String(), "c", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	twin := client.Store.GetAltJID
+	if _, err := store.share(sharingChoice{JIDs: []string{clientChat.String()}, Seen: map[string]bool{sentToPN.String(): true, clientChat.String(): true}}, twin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.share(sharingChoice{All: true}, twin); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	ask := func() {
+		asked = nil
+		if err := catchUp(t.Context(), client, store, func(_ context.Context, m *waE2E.Message) error {
+			if h := m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest(); h != nil {
+				asked = append(asked, h.GetOldestMsgID())
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask()
+	t.Log("first", asked)
+	n := liveEvent("N", sentChat, sentChat, text("y"))
+	n.Info.Timestamp = sentAt.Add(time.Hour)
+	if err := handleMessage(client, store, n, waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	if ask(); len(asked) != 1 {
+		t.Errorf("X is still missing, and the next message asks for %q", asked)
+	}
+}
+
+func TestADeletionThatComesBeforeItsMessage(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := errors.Join(store.decideLater(), store.StoreChat(clientChat.String(), "Nora", sentAt)); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, clientChat)
+	receive(t, client, store, "D", teamChat, revokeOf("H1", clientChat))
+	syncHistory(client, store, teamChat, historyItem("H1", clientChat, text("x")))
+	if n := countRows(t, store, "SELECT COUNT(*) FROM passed_over WHERE id = 'H1' AND NOT deleted"); n != 0 {
+		t.Errorf("H1 counts as there to be fetched")
+	}
+}
+
+func TestWhatIsNotedOfAChatThatIsTakenOut(t *testing.T) {
+	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}}
+	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	for _, id := range p.write(60) {
+		p.live(id, "")
+	}
+	if err := handleMessage(p.client, p.store, liveEvent("D", teamChat, clientChat, revokeOf("M058", clientChat)), waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	share(t, p.store, clientChat)
+	if n, oldest := countRows(t, p.store, "SELECT COUNT(*) FROM passed_over"), countRows(t, p.store, "SELECT COUNT(*) FROM passed_over WHERE id < 'M010'"); n != noted || oldest != 0 {
+		t.Errorf("%d messages are noted, %d of them too old", n, oldest)
+	}
+	share(t, p.store, clientChat, teamChat)
+	_, missing, since, err := p.store.passedOverIn(teamChat, noTwin)
+	if err != nil || since == nil || *since != p.when("M010").Unix() || slices.ContainsFunc(missing, func(m types.MessageInfo) bool { return m.ID == "M058" }) {
+		t.Errorf("asks for %d messages, back to %v, %v", len(missing), since, err)
+	}
+	// An old message that is sent late is no reason to ask again.
+	if gap, err := p.store.closeGap(teamChat, noTwin, passedOver{id: "LATE", sender: clientChat.String(), at: p.when("M030")}); gap || err != nil {
+		t.Errorf("asks because of an old message: %v, %v", gap, err)
+	}
+}
+
+// The phone may have messages from before the link that this bridge has never seen.
+func TestOldMessagesThatWereNeverNoted(t *testing.T) {
+	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: 30}
+	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	p.write(30)
+	share(t, p.store, clientChat)
+	for _, id := range p.write(5) {
+		p.live(id, "")
+	}
+	share(t, p.store, clientChat, teamChat)
+	p.catchUp()
+	if got := p.stored(); len(got) != 35 {
+		t.Errorf("%d messages, want all 35", len(got))
 	}
 }
 

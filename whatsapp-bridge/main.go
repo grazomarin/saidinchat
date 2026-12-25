@@ -306,7 +306,7 @@ func (store *MessageStore) BelongsTo(account string) error {
 		return err
 	}
 	if owner != "" {
-		for _, change := range []string{"DELETE FROM pending_history", "DELETE FROM pending_deletions", "DELETE FROM chats",
+		for _, change := range []string{"DELETE FROM pending_history", "DELETE FROM pending_deletions", "DELETE FROM passed_over", "DELETE FROM chats",
 			"UPDATE sharing SET mode = 'asking', wipe = 0"} {
 			if _, err := store.write(change + " WHERE NOT EXISTS (SELECT 1 FROM messages)"); err != nil {
 				return err
@@ -869,7 +869,7 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 	if at.IsZero() {
 		at = time.Now()
 	}
-	if _, err := store.closeGap(resp.Chat, twin, passedOver{resp.ID, resp.Sender.ToNonAD().String(), true, at}); err != nil {
+	if _, err := store.closeGap(resp.Chat, twin, passedOver{id: resp.ID, sender: resp.Sender.ToNonAD().String(), fromMe: true, at: at}); err != nil {
 		logger.Warnf("Failed to look for messages that are missing: %v", err)
 	}
 	return true, fmt.Sprintf("Message sent to %s (saved in chat %s as %s)", recipient, resp.Chat, resp.ID)
@@ -910,7 +910,7 @@ func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *wa
 		return err
 	}
 	if !shared { // somebody has taken the chat out while the message was on its way
-		return store.passOver(chatJID, passedOver{resp.ID, resp.Sender.ToNonAD().String(), true, timestamp})
+		return store.passOver(resp.Chat, twin, passedOver{id: resp.ID, sender: resp.Sender.ToNonAD().String(), fromMe: true, at: timestamp})
 	}
 	if err := store.markShared(chatJID); err != nil {
 		return err
@@ -1277,7 +1277,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if !asked && kind != "edit" && kind != "deletion" {
 		stored := storedChat(client, messageStore, msg.Info.ID, chat)
 		gap, err := messageStore.closeGap(stored, client.Store.GetAltJID,
-			passedOver{readable(msg.Info.ID), msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp})
+			passedOver{id: readable(msg.Info.ID), sender: msg.Info.Sender.ToNonAD().String(), fromMe: msg.Info.IsFromMe, at: msg.Info.Timestamp})
 		if err != nil {
 			logger.Warnf("Failed to look for messages that are missing: %v", err)
 		} else if gap {
@@ -1316,7 +1316,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 			}
 		}
 		id := readable(revoke.GetKey().GetID()) // as write stores it
-		if err := messageStore.forget(chat, client.Store.GetAltJID, id, author); err != nil || !shared {
+		if err := messageStore.forget(chat, client.Store.GetAltJID, id, author, msg.Info.IsFromMe, msg.Info.Timestamp, shared); err != nil || !shared {
 			return "", 0, err
 		}
 		chatJID := storedChat(client, messageStore, id, chat).String()
@@ -1351,7 +1351,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		if err := makeChat(chat); err != nil || edited {
 			return "", 0, err
 		}
-		return "", 0, messageStore.passOver(chatJID, passedOver{id, msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp})
+		return "", 0, messageStore.passOver(chat, client.Store.GetAltJID, passedOver{id: id, sender: msg.Info.Sender.ToNonAD().String(), fromMe: msg.Info.IsFromMe, at: msg.Info.Timestamp})
 	}
 
 	sender := storedSender(client, messageStore, id, chatJID, msg.Info.Sender, msg.Info.IsFromMe)
@@ -2947,7 +2947,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		chatJID = jid.String()
 		since := int64(0)
 		if historySync.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
-			if err := messageStore.db.QueryRow("SELECT COALESCE(since, 0) FROM chats WHERE jid = ?", chatJID).Scan(&since); ignoreNoRows(err) != nil {
+			other, err := otherID(chatJID, client.Store.GetAltJID)
+			if err != nil {
+				return err
+			}
+			if err := messageStore.db.QueryRow("SELECT COALESCE(MAX(since), 0) FROM chats WHERE jid IN (?, ?)", chatJID, other).Scan(&since); err != nil {
 				return err
 			}
 		}
@@ -3058,22 +3062,9 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		count = 100
 	}
 
-	anchor, err := historyAnchor(messageStore, chatJID, messageID)
+	historyMsg, before, err := olderMessages(client, messageStore, count, chatJID, messageID, requestChatJID)
 	if err != nil {
 		return err
-	}
-	if requestChatJID != "" {
-		if anchor.Chat, err = types.ParseJID(requestChatJID); err != nil {
-			return fmt.Errorf("invalid request chat JID %q: %w", requestChatJID, err)
-		}
-	}
-
-	if err := messageStore.wantOlder(chatJID); err != nil {
-		return err
-	}
-	historyMsg := client.BuildHistorySyncRequest(&anchor, count)
-	if historyMsg == nil {
-		return fmt.Errorf("failed to build history sync request")
 	}
 
 	// On-demand history requests are peer-data-operation messages addressed to
@@ -3082,8 +3073,26 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		return fmt.Errorf("failed to request history sync: %w", err)
 	}
 
-	say("History sync requested (%d messages before %s). Waiting for server response...\n", count, printable(anchor.ID))
+	say("History sync requested (%d messages before %s). Waiting for server response...\n", count, printable(before))
 	return nil
+}
+
+// olderMessages builds the request for requestHistorySync, and returns the anchor's id.
+func olderMessages(client *whatsmeow.Client, messageStore *MessageStore, count int, chatJID, messageID, requestChatJID string) (*waE2E.Message, string, error) {
+	anchor, err := historyAnchor(messageStore, chatJID, messageID)
+	if err != nil {
+		return nil, "", err
+	}
+	stored := anchor.Chat.String()
+	if requestChatJID != "" {
+		if anchor.Chat, err = types.ParseJID(requestChatJID); err != nil {
+			return nil, "", fmt.Errorf("invalid request chat JID %q: %w", requestChatJID, err)
+		}
+	}
+	if err := messageStore.wantOlder(client.Store.GetAltJID, stored, anchor.Chat.String()); err != nil {
+		return nil, "", err
+	}
+	return client.BuildHistorySyncRequest(&anchor, count), anchor.ID, nil
 }
 
 // historyAnchor returns the stored message (messageID in chatJID) to request

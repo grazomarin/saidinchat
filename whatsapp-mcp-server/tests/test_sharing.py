@@ -15,6 +15,7 @@ import whatsapp
 from tests.store import Store
 
 NORA, MUM = "100000000000002@lid", "100000000000003@lid"
+PN, TEAM = "15550103@s.whatsapp.net", "120363000000000001@g.us"
 
 
 class Sharing(unittest.TestCase):
@@ -114,6 +115,90 @@ class Sharing(unittest.TestCase):
             self.store.con.commit()
             says("2 messages of this chat, from 2026-12-18", read_chat.read_chat("Nora", since="2026-12-01"))
             self.assertEqual("x", main.get_chat(NORA).last_message)
+
+    def note(self, chat, id, at, sender=""):
+        self.store.con.execute("CREATE TABLE IF NOT EXISTS passed_over (chat_jid TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me BOOLEAN NOT NULL, at INTEGER NOT NULL, deleted BOOLEAN NOT NULL DEFAULT 0, PRIMARY KEY (chat_jid, id))")
+        self.store.con.execute("INSERT INTO passed_over VALUES (?, ?, ?, 0, ?, 0)", (chat, id, sender, int(datetime.fromisoformat(at + "+00:00").timestamp())))
+        self.store.con.commit()
+
+    def test_share_everything_and_nothing_has_come(self):
+        """After a choice the user shares everything. 50 messages of Mum are known and on their way."""
+        for i in range(50):
+            self.note(MUM, f"X{i}", f"2026-12-24T10:{i:02}:00")
+        self.store.con.execute("DELETE FROM messages WHERE chat_jid = ?", (MUM,))
+        self.store.con.commit()
+        self.share("all", NORA, MUM)
+        for name, said in {"list_messages": main.list_messages(chat_jid=MUM), "last": main.get_last_interaction("15550102"),
+                           "read_chat": read_chat.read_chat("Mum", since="2026-12-01"), "get_chat": main.get_chat(MUM), "chats": main.list_chats()}.items():
+            with self.subTest(name):
+                self.assertRegex(str(said), "come from the phone|not here yet")
+
+    def test_no_chat_given(self):
+        self.share("chosen", NORA)
+        self.note(NORA, "GONE", "2026-12-24T10:41:00")
+        said = main.list_messages()
+        self.assertIn("not here yet", said)
+
+    def test_person_in_a_group(self):
+        """Nora's last message is in the team group, and missing. Her chat has an older one."""
+        self.store.chat(TEAM, "Team")
+        self.store.message("T1", TEAM, "2026-12-01 10:00:00+00:00", "old", sender="100000000000002")
+        self.share("chosen", NORA, TEAM)
+        self.note(TEAM, "GONE", "2026-12-24T10:41:00", NORA)
+        for name, said in {"last": main.get_last_interaction("15550103"), "messages": main.list_messages(sender_phone_number="15550103")}.items():
+            with self.subTest(name):
+                self.assertIn("not here yet", said)
+
+    def test_two_ids_nothing_saved_under_one(self):
+        self.store.chat(PN, "Nora")
+        self.share("chosen", NORA, PN)
+        self.note(PN, "GONE", "2026-12-24T10:41:00")  # newer than what is under the LID
+        for name, said in {"messages": main.list_messages(chat_jid=NORA), "chat": main.get_chat(NORA), "last": main.get_last_interaction("15550103")}.items():
+            with self.subTest(name):
+                self.assertIn("not here yet", str(said))
+
+    def test_two_ids_newer_under_the_other(self):
+        self.store.chat(PN, "Nora")
+        self.store.message("P1", PN, "2026-12-01 10:00:00+00:00", "older")
+        self.share("chosen", NORA, PN)
+        self.note(PN, "GONE", "2026-12-10T10:41:00")  # M2 of 20 December is newer and here
+        said = main.get_chat(NORA)
+        self.assertIn("words of Nora", said.last_message)
+
+    def test_read_chat_cut(self):
+        for i in range(20):
+            self.store.message(f"N{i}", NORA, f"2026-12-22 10:{i:02}:00+00:00", "x" * 200)
+        self.share("chosen", NORA)
+        self.note(NORA, "GONE", "2026-12-21T10:00:00")
+        with mock.patch.object(whatsapp, "ANSWER_LIMIT", 3000):
+            said = read_chat.read_chat("Nora", since="2026-12-19T00:00:00+00:00")
+            rest = said.rsplit("since=", 1)[1].split(" ")[0]
+            all_said = said
+            for _ in range(20):
+                said = read_chat.read_chat("Nora", since=rest)
+                all_said += said
+                if "Left out" not in said:
+                    break
+                rest = said.rsplit("since=", 1)[1].split(" ")[0]
+        self.assertIn("1 message of this chat, from 2026-12-21", all_said)
+
+    def test_still_on_their_way(self):
+        """The phone sleeps. Nora writes, and that message arrives live."""
+        self.store.con.execute("DELETE FROM messages")
+        self.store.con.commit()
+        self.share("chosen", NORA)
+        for i in range(50):
+            self.note(NORA, f"X{i}", f"2026-12-24T10:{i:02}:00")
+        self.store.message("NEXT", NORA, "2026-12-25 10:00:00+00:00", "x")
+        said = main.list_messages(chat_jid=NORA)
+        self.assertIn("50 messages of this chat, from 2026-12-24", said)
+        self.assertIn("may still come", said)
+
+    def test_context_of_the_last_one(self):
+        self.share("chosen", NORA)
+        self.note(NORA, "GONE", "2026-12-24T10:41:00")
+        self.assertIn("not here yet", main.get_message_context("M2", chat_jid=NORA).note)
+        self.assertIsNone(main.get_message_context("M2", after=0, chat_jid=NORA).note)
 
     def test_an_empty_answer_says_that_chats_may_not_be_shared(self):
         self.store.con.execute("DELETE FROM messages WHERE chat_jid = ?", (NORA,))
