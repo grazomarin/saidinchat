@@ -289,6 +289,51 @@ func TestReadingEndsWithTheLinking(t *testing.T) {
 	}
 }
 
+// Ctrl+D ends the command wherever it is, and nothing has changed.
+func TestCtrlDEndsTheCommandForChats(t *testing.T) {
+	store := storeForTheCommand(t)
+	store.Close()
+	dir := "WHATSAPP_STORE=" + storeDir()
+	for name, before := range map[string][]string{
+		"at the list":          {"keep it as it is: "},
+		"at the last question": {"keep it as it is: ", "1\n", "Press Enter to share it", "\n", "Type yes to go on: "},
+		"while the page waits": {"choose here instead.\n"},
+		"in place of the page": {"choose here instead.\n", "\n", "keep it as it is: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			browser, more := "exit 0", []string{dir}
+			if before[0] == "keep it as it is: " {
+				browser, more = "exit 1", append(more, "DISPLAY=", "WAYLAND_DISPLAY=")
+			}
+			p := runInTerminal(t, browser, "chats", more...)
+			for i, text := range before {
+				if i%2 == 0 {
+					p.wait(text)
+				} else {
+					p.press(text)
+				}
+			}
+			p.press("\x04")
+			select {
+			case <-p.ended:
+			case <-time.After(20 * time.Second):
+				t.Fatalf("still runs:\n%s", p.output())
+			}
+			if said := p.output(); !strings.HasSuffix(said, "Nothing has changed.\n") {
+				t.Errorf("said\n%s", said)
+			}
+		})
+	}
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if n := countRows(t, store, "SELECT COUNT(*) FROM messages"); store.sharingMode() != shareAll || n == 0 {
+		t.Errorf("mode %s, %d messages", store.sharingMode(), n)
+	}
+}
+
 func TestTheCommandForChatsInATerminal(t *testing.T) {
 	store := storeForTheCommand(t)
 	store.Close()

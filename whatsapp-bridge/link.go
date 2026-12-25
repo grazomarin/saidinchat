@@ -1999,7 +1999,7 @@ func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
 		case line, open := <-f.lines:
 			if open {
 				f.typed(line)
-			} else if f.lines = nil; f.gone != nil && !f.browser {
+			} else if f.lines = nil; f.gone != nil {
 				f.gone()
 			} else if choosing := state.Step == stepChoose; choosing || state.Step == stepLinked || state.Step == stepChosen {
 				f.alone = true

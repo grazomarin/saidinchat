@@ -2356,15 +2356,23 @@ func run() int {
 	offline := make(chan struct{}, 1)
 	keepTrying(client, offline)
 	ctx, cancel := context.WithCancel(context.Background())
-	if err := client.ConnectContext(ctx); err != nil {
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	connecting := make(chan error, 1)
+	go func() { connecting <- client.ConnectContext(ctx) }()
+	select {
+	case err = <-connecting:
+	case <-stop:
+		time.AfterFunc(time.Second, cancel) // whatsmeow would call it an error
+		terminal.last("Disconnecting...\n")
+		return 0
+	}
+	if err != nil {
 		cancel()
 		logger.Errorf("Failed to connect: %v", err)
 		return 1
 	}
 	defer client.Disconnect()
 	defer time.AfterFunc(time.Second, cancel) // Disconnect would wait for a connection attempt
-
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	renaming, stopRenaming := context.WithCancel(context.Background())
 	defer stopRenaming()

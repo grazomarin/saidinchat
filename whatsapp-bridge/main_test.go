@@ -2995,9 +2995,14 @@ func TestSettingsShareTheirWordsForOff(t *testing.T) {
 // At login the bridge may start before the Wi-Fi is there, and on macOS and Windows
 // nothing starts it a second time.
 func TestALinkedBridgeWaitsForTheNetwork(t *testing.T) {
+	t.Run("the first attempt hangs", func(t *testing.T) { stopWhileConnecting(t, 0) })
+	t.Run("the second attempt hangs", func(t *testing.T) { stopWhileConnecting(t, 1) })
+}
+
+// stopWhileConnecting has so many attempts fail at once. The next one hangs, like in a network
+// that drops everything, and must not hold up Ctrl+C.
+func stopWhileConnecting(t *testing.T, fail int) {
 	dir := linkedStore(t)
-	// The first attempt fails at once. The next one hangs, like in a network that drops
-	// everything, and must not hold up Ctrl+C.
 	proxy, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -3005,11 +3010,13 @@ func TestALinkedBridgeWaitsForTheNetwork(t *testing.T) {
 	defer proxy.Close()
 	hanging := make(chan net.Conn, 1)
 	go func() {
-		if first, err := proxy.Accept(); err == nil {
-			first.Close()
+		for range fail {
+			if conn, err := proxy.Accept(); err == nil {
+				conn.Close()
+			}
 		}
-		if second, err := proxy.Accept(); err == nil {
-			hanging <- second
+		if conn, err := proxy.Accept(); err == nil {
+			hanging <- conn
 		}
 	}()
 	cmd := bridgeProgram(t, "WHATSAPP_STORE="+dir, "HTTPS_PROXY=http://"+proxy.Addr().String(), "https_proxy=http://"+proxy.Addr().String())
@@ -3042,7 +3049,7 @@ func TestALinkedBridgeWaitsForTheNetwork(t *testing.T) {
 		t.Error("Ctrl+C had to wait for the network")
 	}
 	said := out.String()
-	if code := cmd.ProcessState.ExitCode(); code != 0 || !strings.Contains(said, "ERROR") || strings.Contains(said, "Connected to WhatsApp") {
+	if code := cmd.ProcessState.ExitCode(); code != 0 || strings.Contains(said, "ERROR") != (fail > 0) || !strings.Contains(said, "Disconnecting...") || strings.Contains(said, "Connected to WhatsApp") {
 		t.Errorf("exit code %d after Ctrl+C:\n%s", code, said)
 	}
 }
