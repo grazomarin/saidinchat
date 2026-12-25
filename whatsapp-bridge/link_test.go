@@ -1302,7 +1302,7 @@ func TestLinkingFromTheFirstCodeToTheChats(t *testing.T) {
 			lt.Fatal(err)
 		}
 		sendEvent(client, &events.Connected{})
-		state = lt.want(stepLinked)
+		state = lt.shareAll()
 		if *state.Account != (linkAccount{"Alex", "2890"}) || *state.Messages != 0 || *state.ChatCount != 0 || !state.CanUnlink {
 			lt.Errorf("%+v %+v", state, state.Account)
 		}

@@ -407,7 +407,7 @@ func TestLinkingWithTheRealProtocol(t *testing.T) {
 					t.Errorf("the code is %q", code)
 				}
 				server.scan(<-clients, otherPhone)
-				reach(stepLinked)
+				reach(stepChoose)
 				if _, status := getStatus(l.api); !strings.Contains(status, `"connected":true,"logged_in":true`) {
 					t.Errorf("the API says %s", status)
 				}
@@ -434,6 +434,10 @@ func TestLinkingWithTheRealProtocol(t *testing.T) {
 				}
 
 				server.scan(<-clients, myPhone)
+				reach(stepChoose)
+				if err := l.do(context.Background(), linkOrder{do: "share", all: true}); err != nil {
+					t.Fatal(err)
+				}
 				reach(stepLinked)
 				if err := l.store.StoreChat(sentChat.String(), "x", sentAt); err != nil {
 					t.Fatal(err)
