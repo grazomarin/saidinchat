@@ -360,6 +360,17 @@ func TestNothingComesAfterTheLastLine(t *testing.T) {
 	if said != clearLine+"2 chats so far\nDisconnecting...\n" {
 		t.Errorf("said %q", said)
 	}
+
+	// Whoever starts anew sees the line again.
+	said = captureStdout(t, func() {
+		defer func() { terminal = console{} }()
+		terminal.last("Disconnecting...\n")
+		terminal.start(true)
+		terminal.progress("1 chat so far")
+	})
+	if !strings.HasSuffix(said, "1 chat so far") {
+		t.Errorf("said %q", said)
+	}
 }
 
 func quoteJSON(text string) string {

@@ -69,7 +69,7 @@ func say(format string, args ...any) {
 func (c *console) start(cursor bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.quiet, c.cursor = true, cursor
+	c.quiet, c.cursor, c.over = true, cursor, false
 }
 
 // finish leaves the line at the bottom where it is and lets the routine lines come back.
