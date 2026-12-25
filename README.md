@@ -2,8 +2,8 @@
 
 Let your AI agent read the WhatsApp chats you pick, including the voice notes, which get turned into text on your own computer.
 
-> [!WARNING]
-> **Heads up: this is an unofficial tool, and WhatsApp can ban accounts for using one.** WhatsApp and Meta didn't make it and have nothing to do with it. It links to your account the way WhatsApp Web does, but their rules don't allow unofficial clients. Please read [what to know first](#before-you-link-your-account) before you link yours.
+> [!NOTE]
+> **This is an unofficial tool.** WhatsApp and Meta didn't make it and have nothing to do with it. It links to your account the way WhatsApp Web does, but their rules don't allow unofficial clients, so there's some risk to your account. Please read [what to know first](#before-you-link-your-account) before you link yours.
 
 <picture>
   <source media="(max-width: 600px)" srcset="docs/demo-phone.png">
@@ -132,7 +132,7 @@ Someone new who writes to you isn't in there until you add them, and your agent 
 
 ## Before you link your account
 
-WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. Most of the bans that people report came after bulk messages, messages to strangers or automation on a new number, but some people say they got locked out after only linking. So don't link a number you can't afford to lose.
+WhatsApp can restrict or ban your account for using an unofficial tool, even if you only read. I use this on my own account and nothing has happened to it so far, and the developer of the library it's built on says that [just using a bridge like this shouldn't cause a ban](https://docs.mau.fi/bridges/go/whatsapp/authentication.html). Most of the bans that people report came after bulk messages, messages to strangers or automation on a new number. A few people say it happened to them with normal use, and nobody outside WhatsApp knows the odds. So don't link a number you can't afford to lose.
 
 Your agent sees the messages it reads, and so does the company behind its model. That includes what other people wrote to you, so only [pick the chats](#choose-what-your-agent-can-read) where you're fine with that.
 

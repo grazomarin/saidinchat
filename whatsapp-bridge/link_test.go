@@ -2291,7 +2291,7 @@ func TestLinkingInTheTerminal(t *testing.T) {
 		lt.closePage = nil
 		mark := 0
 		typeLine, _, over := lt.front(false, 80, 50)
-		wantSaid(lt.T, lt.since(&mark), "\nsaidinchat\n\nSending is on (WHATSAPP_READ_ONLY=1 turns it off)\n\nsaidinchat is unofficial, and WhatsApp can ban accounts", "can't afford to lose",
+		wantSaid(lt.T, lt.since(&mark), "\nsaidinchat\n\nSending is on (WHATSAPP_READ_ONLY=1 turns it off)\n\nsaidinchat is unofficial, so there's some risk to your account.\nDon't link a number you can't afford to lose.\n",
 			"Your stored messages stay (1 message). Link the number ending in 2890 again.", "just Enter for a QR code: ")
 		time.Sleep(10 * time.Minute)
 		if lt.attempts() != 0 {

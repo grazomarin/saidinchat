@@ -2030,7 +2030,7 @@ func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
 }
 
 func (f *linkFront) introduce() {
-	terminal.print("saidinchat is unofficial, and WhatsApp can ban accounts for using tools like it.\nDon't link a number you can't afford to lose.\n\n")
+	terminal.print("saidinchat is unofficial, so there's some risk to your account.\nDon't link a number you can't afford to lose.\n\n")
 	if again := f.board.now().Again; again != nil && again.Ending != "" {
 		terminal.print("Your stored messages stay (%s). Link the number ending in %s again.\n\n", counted(again.Messages, "message"), again.Ending)
 	} else if again != nil {
