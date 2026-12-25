@@ -1,6 +1,6 @@
 [project]
 name = "saidinchat"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lets an AI assistant read your own WhatsApp chats, with voice notes turned into text"
 requires-python = ">=3.11"
 dependencies = [
