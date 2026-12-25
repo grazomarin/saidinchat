@@ -1,4 +1,4 @@
-# saidinchat
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg"><img src="docs/logo.svg" width="40" align="absmiddle" alt=""></picture> saidinchat</h1>
 
 Let your AI agent read the WhatsApp chats you pick, including the voice notes, which get turned into text on your own computer.
 
