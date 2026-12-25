@@ -23,6 +23,11 @@ func lockedElsewhere(file *os.File) bool {
 	return errors.Is(unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK)
 }
 
+// nobodyListens reports whether a call failed because no program has the port.
+func nobodyListens(err error) bool {
+	return errors.Is(err, unix.ECONNREFUSED)
+}
+
 // windowSize returns 0, 0 if it is not known.
 func windowSize(file *os.File) (columns, rows int) {
 	size, err := unix.IoctlGetWinsize(int(file.Fd()), unix.TIOCGWINSZ)

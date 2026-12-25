@@ -453,7 +453,7 @@ func (b otherBridge) call(method string, body, answer any) error {
 	request.Header.Set("Authorization", "Bearer "+b.token)
 	client := &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{}} // without a proxy
 	response, err := client.Do(request)
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if nobodyListens(err) {
 		return errNoBridge
 	} else if err != nil {
 		return err

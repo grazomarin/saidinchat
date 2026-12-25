@@ -22,6 +22,12 @@ func lockedElsewhere(file *os.File) bool {
 	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
+// nobodyListens reports whether a call failed because no program has the port. Windows has a number
+// of its own for that, which syscall.ECONNREFUSED does not match.
+func nobodyListens(err error) bool {
+	return errors.Is(err, windows.WSAECONNREFUSED)
+}
+
 // windowSize returns 0, 0 if it is not known.
 func windowSize(file *os.File) (columns, rows int) {
 	var screen windows.ConsoleScreenBufferInfo
