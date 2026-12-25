@@ -114,7 +114,7 @@ The bridge has to keep running to receive new messages, so you'll probably want 
 
 ## Choose what your agent can read
 
-You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called and which message was the last one, but not what it says, so that you can still add the chat later.
+You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called, and for its last 50 messages who wrote them and when, but not what they say, so that you can still add the chat later.
 
 If you want to add a chat later, just ask your agent about it, for example "What did Nora write last?". It tells you that it doesn't get that chat and offers to add it. If you say yes, the same list opens in your browser with that chat already ticked, and you confirm it there. You can also say "I want to add another chat to saidinchat", or that you want to take one out. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands or use your browser could get around that, so keep an eye on what it does.
 
