@@ -23,6 +23,10 @@ func lockedElsewhere(file *os.File) bool {
 	return errors.Is(unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK)
 }
 
+// inUse reports whether a file could not be moved because a program has it open. That is no
+// obstacle here.
+func inUse(error) bool { return false }
+
 // nobodyListens reports whether a call failed because no program has the port.
 func nobodyListens(err error) bool {
 	return errors.Is(err, unix.ECONNREFUSED)

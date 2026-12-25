@@ -22,6 +22,11 @@ func lockedElsewhere(file *os.File) bool {
 	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
+// inUse reports whether a file could not be moved because a program has it open.
+func inUse(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
 // nobodyListens reports whether a call failed because no program has the port. Windows has a number
 // of its own for that, which syscall.ECONNREFUSED does not match.
 func nobodyListens(err error) bool {

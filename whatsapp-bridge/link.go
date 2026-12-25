@@ -1333,13 +1333,23 @@ func moveOut(store, parent string, before map[string]bool) (string, error) {
 		}
 	}
 	for i, name := range append(databases, chats...) {
-		if err := os.Rename(filepath.Join(store, name), filepath.Join(folder, name)); err != nil && i == 0 {
+		if err := moveFile(filepath.Join(store, name), filepath.Join(folder, name)); err != nil && i == 0 {
 			return "", err
 		} else if err != nil {
 			return folder, err
 		}
 	}
 	return folder, nil
+}
+
+// moveFile waits while somebody else has the file open, which only Windows minds: the library may
+// still finish something in the database, or a virus scanner looks at it.
+func moveFile(from, to string) error {
+	for start := time.Now(); ; time.Sleep(50 * time.Millisecond) {
+		if err := os.Rename(from, to); !inUse(err) || time.Since(start) > 5*time.Second {
+			return err
+		}
+	}
 }
 
 var databaseFile = regexp.MustCompile(`^(messages|whatsapp)\.db(-wal|-shm|-journal)?$`)

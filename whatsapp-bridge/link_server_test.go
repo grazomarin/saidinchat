@@ -387,7 +387,7 @@ func TestLinkingWithTheRealProtocol(t *testing.T) {
 					// is connected. A busy disk takes many seconds for that.
 					for start := time.Now(); l.board.now().Step != step; time.Sleep(5 * time.Millisecond) {
 						if time.Since(start) > time.Minute {
-							t.Fatalf("waited in vain for %s: %+v", step, l.board.now())
+							t.Fatalf("waited in vain for %s: %+v, the problem: %+v", step, l.board.now(), l.board.now().Problem)
 						}
 					}
 					return l.board.now()

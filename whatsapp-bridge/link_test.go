@@ -1793,6 +1793,23 @@ func TestEndingsAfterLinking(t *testing.T) {
 	})
 }
 
+// On Windows a file cannot be moved while somebody has it open.
+func TestPutAsideWaitsForAFileThatIsStillOpen(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("store", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	open, err := os.Create("store/whatsapp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { open.Close() })
+	folder, err := putAside(nil)
+	if _, missing := os.Stat(filepath.Join(folder, "whatsapp.db")); err != nil || missing != nil {
+		t.Errorf("%q: %v, %v", folder, err, missing)
+	}
+}
+
 func TestAStoreTakesNoOtherAccount(t *testing.T) {
 	inLinkTest(t, true, storeOldMessages(t, myPhone.User), func(lt *linkTest) {
 		state := lt.want(stepScan)
