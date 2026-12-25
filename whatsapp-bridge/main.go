@@ -1913,13 +1913,14 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 			return
 		}
 		defer messageStore.done()
-		if r.URL.Path != "/api/sharing" && client.Store.ID != nil && messageStore.sharingMode() == shareAsking {
-			http.Error(w, "No chats are shared yet. To choose them, run this in the folder of the bridge: "+chooseCommand(runtime.GOOS), http.StatusForbidden)
+		if !strings.HasPrefix(r.URL.Path, "/api/sharing") && client.Store.ID != nil && messageStore.sharingMode() == shareAsking {
+			http.Error(w, "No chats are shared yet. "+offerTheList(runtime.GOOS), http.StatusForbidden)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
 	mux.HandleFunc("/api/sharing", sharingHandler(client, messageStore))
+	mux.Handle("/api/sharing/page", newListOpener(client, messageStore))
 
 	// Handler for sending messages
 	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {

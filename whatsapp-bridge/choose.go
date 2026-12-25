@@ -40,6 +40,7 @@ type chooser struct {
 	numbers map[string]int // by every id of a chat
 	merged  map[int]int    // the number of a chat that turned out to be the same person's, and the one it has now
 	version int
+	asked   []string // for by an agent, see suggest
 }
 
 // pickList is what the page gets.
@@ -47,6 +48,8 @@ type pickList struct {
 	Asking bool   `json:"asking"` // nobody has chosen yet
 	All    bool   `json:"all"`    // the agent gets all of them, and new ones
 	Chats  []pick `json:"chats"`
+
+	Asked []askedFor `json:"asked,omitempty"`
 }
 
 type pick struct {
@@ -112,6 +115,9 @@ func (c *chooser) picks() pickList {
 		}
 		slices.Sort(also)
 		picks.Chats = append(picks.Chats, pick{number, chat.Name, chat.Group, chat.Last.Unix(), chat.Shared, chat.Messages, also})
+	}
+	for _, name := range c.asked {
+		picks.Asked = append(picks.Asked, askedFor{name, c.meant(name)})
 	}
 	return picks
 }
@@ -183,16 +189,17 @@ func finds(wanted, name string) bool {
 	if !likeAPhone.MatchString(strings.TrimSpace(wanted)) {
 		return false
 	}
-	digits := func(text string) string {
-		return strings.Map(func(r rune) rune {
-			if r < '0' || r > '9' {
-				return -1
-			}
-			return r
-		}, text)
-	}
-	number := strings.TrimLeft(digits(wanted), "0")
-	return len(number) >= 4 && strings.HasPrefix(name, "+") && strings.Contains(digits(name), number)
+	number := strings.TrimLeft(digitsOf(wanted), "0")
+	return len(number) >= 4 && strings.HasPrefix(name, "+") && strings.Contains(digitsOf(name), number)
+}
+
+func digitsOf(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r < '0' || r > '9' {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func folded(text string) string {

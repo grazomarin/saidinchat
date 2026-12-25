@@ -54,10 +54,11 @@ def read_only():
     return os.environ.get("WHATSAPP_READ_ONLY", "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
-def plain_tool(mcp, sends=False):
+def plain_tool(mcp, sends=False, asks=False):
     """A decorator for tools that answer in compact text and say why they failed.
 
-    sends=True marks tools that send messages, and leaves them out in read-only mode.
+    sends=True marks tools that send messages, and leaves them out in read-only mode. asks=True marks
+    those that open something in which the user can change what is shared.
 
     Without it the SDK holds results to the annotated type, which our dataclasses don't match, sends
     them twice, indents them, and hides the reason of an exception from the client.
@@ -67,7 +68,7 @@ def plain_tool(mcp, sends=False):
     from pydantic_core import to_json
 
     # A client uses these to decide what it may run without asking.
-    hints = ToolAnnotations(read_only_hint=not sends, destructive_hint=sends, open_world_hint=sends)
+    hints = ToolAnnotations(read_only_hint=not (sends or asks), destructive_hint=sends, open_world_hint=sends)
 
     def compact(value):
         return value if value is None or isinstance(value, str) else to_json(value).decode()

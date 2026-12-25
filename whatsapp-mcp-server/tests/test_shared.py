@@ -255,9 +255,9 @@ class StartTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_read_only_leaves_out_every_tool_that_sends(self):
         everything = await self.tools()
-        sends = {name for name, hints in everything.items() if not hints.read_only_hint}
+        sends = {name for name, hints in everything.items() if hints.destructive_hint}
         self.assertEqual(sends, {"send_message", "send_file", "send_audio_message"})
-        self.assertTrue(all(everything[name].destructive_hint for name in sends))
+        self.assertEqual({name for name, hints in everything.items() if not hints.read_only_hint}, sends | {"choose_chats"})
         self.assertEqual(set(await self.tools(WHATSAPP_READ_ONLY="1")), set(everything) - sends)
         self.assertEqual(set(await self.tools(WHATSAPP_READ_ONLY="0")), set(everything))
 
@@ -266,7 +266,7 @@ class StartTest(unittest.IsolatedAsyncioTestCase):
         async with Client(stdio_client(server)) as client:
             names = {tool.name for tool in (await client.list_tools()).tools}
         self.assertLessEqual({"read_chat", "list_messages", "send_message", "transcribe_chat"}, names)
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 16)
 
 
 class NameOfTheAgentTest(unittest.IsolatedAsyncioTestCase):

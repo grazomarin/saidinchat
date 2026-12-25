@@ -555,9 +555,14 @@ func (store *MessageStore) whyNotSent(chat types.JID, twin twinOf) string {
 	store.db.QueryRow("SELECT EXISTS (SELECT 1 FROM chats WHERE jid IN (?, ?))", chat.String(), other).Scan(&known)
 	if !known {
 		return "Not sent. The user has chosen which chats you get, and there is no chat with this recipient yet. " +
-			"The user has to write the first message on the phone, and can then add the chat by running this in the whatsapp-bridge folder: " + chooseCommand(runtime.GOOS)
+			"The user has to write the first message on the phone, and can then add the chat. " + offerTheList(runtime.GOOS)
 	}
-	return "Not sent. The user does not share this chat with you. To add it, the user can run this in the whatsapp-bridge folder: " + chooseCommand(runtime.GOOS)
+	return "Not sent. The user does not share this chat with you. " + offerTheList(runtime.GOOS)
+}
+
+// offerTheList is for the agent, as OPEN_LIST in whatsapp.py.
+func offerTheList(goos string) string {
+	return "Offer to open the list of chats for the user with the tool choose_chats. Without that tool, the user can run this in the whatsapp-bridge folder: " + chooseCommand(goos)
 }
 
 // chooseCommand is how somebody opens the list again.

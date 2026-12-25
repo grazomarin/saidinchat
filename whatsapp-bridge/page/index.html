@@ -104,7 +104,7 @@ b { font-weight: 600 }
 .app[data-view=choose] .rest { display: contents }
 .app[data-view=choose] .tile { display: none }
 .app[data-view=choose] h1 { font-size: clamp(30px, 3.4vw, 46px) }
-.app[data-view=choose] .lead { margin: 10px 0 0 }
+.app[data-view=choose] .lead { margin: 10px 0 0; overflow-wrap: anywhere }
 .mark .you { margin-left: auto; font: 400 15px/1.3 "Page", sans-serif; color: var(--soft); text-align: right; min-width: 0; overflow-wrap: anywhere }
 .find { position: relative; width: 300px }
 .find svg { position: absolute; left: 13px; top: 13px; width: 18px; height: 18px; color: var(--soft); pointer-events: none }
@@ -260,7 +260,7 @@ const day = seconds => { const date = new Date(seconds * 1000), old = date.getFu
 let picks = null; // the list from the bridge: chats by id, what is picked, and whether that is everything
 
 function chooser() {
-  picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), all: false, asking: true };
+  picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), asked: new Set(), all: false, asking: true };
   return el(`<div class="find">${GLASS}<input type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off"></div><div class="foot"><button class="main" data-share></button><button class="quiet" data-every></button><button class="quiet" data-do="keep" hidden>Keep it as it was</button><p role="status"></p></div><ul class="chats"></ul>`);
 }
 
@@ -301,8 +301,27 @@ async function listChats() {
     $("i", mine.rows.get(chat.id)).textContent = day(chat.last);
   }
   $(".chats").append(...fresh);
+  suggest(mine, answer.asked || []);
   sift();
   countPicks();
+}
+
+// What an agent asks for comes first. It is ticked if only one chat can be meant, and somebody
+// who takes the tick away again has decided.
+const inWords = names => new Intl.ListFormat("en-GB").format(names);
+function suggest(mine, asked) {
+  const fresh = asked.filter(({ name }) => !mine.asked.has(name));
+  if (!fresh.length) return;
+  for (const { name, ids } of fresh) {
+    mine.asked.add(name);
+    if (ids.length === 1) mine.on.add(ids[0]), $("input", mine.rows.get(ids[0])).checked = true;
+  }
+  $(".chats").prepend(...new Set(fresh.flatMap(({ ids }) => ids.map(id => mine.rows.get(id)))));
+  scrollTo(0, 0);
+  const names = hit => asked.filter(({ ids }) => hit(ids)).map(({ name, ids }) => ids.length === 1 ? mine.chats.get(ids[0]).name : `“${name}”`);
+  const one = names(ids => ids.length === 1 && !mine.chats.get(ids[0]).on), several = names(ids => ids.length > 1), none = names(ids => !ids.length);
+  const said = [one.length && `Your agent asks for ${inWords(one)}.`, several.length && `More than one chat matches ${inWords(several)}.`, none.length && `No chat matches ${inWords(none)}.`].filter(Boolean).join(" ");
+  if (said) $(".lead").textContent = said;
 }
 
 function sift() {
@@ -367,7 +386,7 @@ function side() {
     case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
     case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
     case "gone":
-      if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, run ./whatsapp-bridge chats.", ""];
+      if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, ask your agent or run ./whatsapp-bridge chats.", ""];
       if (s.was === "choose") return ["gonechoose", s.over ? "This page has ended" : "The bridge has stopped", "Your account is linked, but no chats are shared yet. Go back to the terminal to choose them.", ""];
       if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
       if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
@@ -644,7 +663,7 @@ document.addEventListener("click", async event => {
   const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
   if (!button) return event.target === box && box.close();
   if ("share" in data) {
-    if (data.share !== "sure" && losing().messages) { const { names } = losing(), more = names.length - 3; box.replaceChildren(el(INFO.wipe(), { title: `Stop sharing ${names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${more} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1")}?` })); return box.showModal() }
+    if (data.share !== "sure" && losing().messages) { const { names } = losing(), more = names.length - 3; box.replaceChildren(el(INFO.wipe(), { title: `Stop sharing ${names.length > 4 ? inWords([...names.slice(0, 3), `${more} more`]) : inWords(names)}?` })); return box.showModal() }
     box.close();
     share();
   }

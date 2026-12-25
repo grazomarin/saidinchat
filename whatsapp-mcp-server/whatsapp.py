@@ -122,7 +122,9 @@ def nothing(answer: str) -> str:
 
 
 CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
-NOT_CHOSEN = f"The user has not chosen yet which chats to share with you. Ask the user to run this in the whatsapp-bridge folder: {CHOOSE}"
+OPEN_LIST = ("Offer to open the list of chats for the user with the tool choose_chats. Without that tool, "
+             f"the user can run this in the whatsapp-bridge folder: {CHOOSE}")
+NOT_CHOSEN = f"The user has not chosen yet which chats to share with you. {OPEN_LIST}"
 
 
 def sharing_note() -> Optional[str]:
@@ -138,8 +140,7 @@ def sharing_note() -> Optional[str]:
         if mode != "chosen":
             return NOT_CHOSEN
         count = conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
-        return (f"The user shares only {count} {'chat' if count == 1 else 'chats'} with you. "
-                f"To add one, the user can run this in the whatsapp-bridge folder: {CHOOSE}")
+        return f"The user shares only {count} {'chat' if count == 1 else 'chats'} with you. {OPEN_LIST}"
     finally:
         conn.close()
 
@@ -1055,6 +1056,37 @@ def other_store() -> str:
     """What a 401 from the bridge means."""
     return ("the bridge and this server do not share the same store folder. This server uses "
             f"{os.path.normpath(os.path.dirname(MESSAGES_DB_PATH))}. Set WHATSAPP_STORE to one folder for both")
+
+
+def choose_chats(add: Optional[List[str]] = None, wait: int = 45) -> str:
+    """Have the bridge open its list of chats in the browser, and wait so many seconds for the choice.
+
+    Some clients give up on a tool after a minute.
+    """
+    by_hand = f"Ask the user to run this in the whatsapp-bridge folder: {CHOOSE}"
+    try:
+        response = direct("POST", f"{WHATSAPP_API_BASE_URL}/sharing/page", json={"add": add or [], "wait": wait},
+                          headers=bridge_headers(), timeout=(5, wait + 10))
+    except requests.ConnectionError:
+        return f"The list did not open, because the bridge is not running. {by_hand}"
+    except requests.Timeout:
+        return f"The bridge did not answer. If no page has opened in the browser: {by_hand}"
+    if response.status_code == 401:
+        return f"The list did not open: {other_store()}."
+    if response.status_code == 404:
+        return "The list did not open, because the bridge that is running is an older version. The user has to update it and start it again."
+    if response.status_code != 200:
+        return f"The list did not open: {response.text.strip()[:300]}"
+    said = response.json()
+    if said["result"] == "chosen":
+        shared = said.get("shared")
+        now = "all chats, new ones too" if shared is None else f"{shared} {'chat' if shared == 1 else 'chats'}"
+        return f"The user has chosen, and shares {now} with you now." + (
+            " The phone sends the last messages of the added chats, which can take a minute." if said.get("added") else "")
+    return {
+        "closed": "The user closed the list, and nothing has changed.",
+        "no browser": f"The bridge cannot open a browser here. {by_hand}",
+    }.get(said["result"], "The list is open in the user's browser, and the user has not chosen yet. Ask the user to tell you when it is done.")
 
 
 def _send(payload, seconds) -> Tuple[bool, str]:

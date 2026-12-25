@@ -1,8 +1,11 @@
 """The agent sees only the chats that the user shares."""
+import json
 import os
 import sqlite3
 import unittest
 from unittest import mock
+
+import requests
 
 import main
 import read_chat
@@ -76,7 +79,7 @@ class Sharing(unittest.TestCase):
         for name, tool in ask.items():
             with self.subTest(name):
                 self.assertIn("The user shares only 1 chat with you.", str(tool()))
-                self.assertIn("whatsapp-bridge chats", str(tool()))
+                self.assertIn("choose_chats", str(tool()))
         self.assertIn("have to come from the phone first", read_chat.read_chat("Nora"))
         self.store.message("NEW", NORA, "2026-12-01 10:00:00+00:00", "x")
         self.assertNotIn("from the phone first", read_chat.read_chat("Nora"))
@@ -120,6 +123,28 @@ class Sharing(unittest.TestCase):
         finally:
             con.close()
         self.assertIn("hello", read_chat.read_chat("Nora", day="2026-12-20", transcribe_voice=False))
+
+    def test_the_agent_can_open_the_list(self):
+        for status, said, expected in (
+                (200, {"result": "open"}, "has not chosen yet"),
+                (200, {"result": "closed"}, "nothing has changed"),
+                (200, {"result": "no browser"}, "whatsapp-bridge chats"),
+                (200, {"result": "chosen", "shared": 1}, "shares 1 chat with you now."),
+                (200, {"result": "chosen", "shared": 3, "added": True}, "3 chats with you now. The phone sends"),
+                (200, {"result": "chosen"}, "all chats, new ones too"),
+                (404, "404 page not found", "older version"),
+                (401, "Unauthorized", "WHATSAPP_STORE"),
+                (500, "There are no chats yet", "There are no chats yet")):
+            answer = requests.Response()
+            answer.status_code, answer._content = status, (said if isinstance(said, str) else json.dumps(said)).encode()
+            with self.subTest(said), mock.patch.object(whatsapp, "direct", return_value=answer) as asked:
+                self.assertIn(expected, main.choose_chats(["Mum"]))
+                self.assertEqual(asked.call_args.kwargs["json"], {"add": ["Mum"], "wait": 45})
+        for error, expected in ((requests.ConnectionError(), "not running"), (requests.ReadTimeout(), "did not answer")):
+            with self.subTest(expected), mock.patch.object(whatsapp, "direct", side_effect=error):
+                self.assertIn(expected, main.choose_chats())
+                self.assertIn("whatsapp-bridge chats", main.choose_chats())
+        self.assertIn("not running", main.choose_chats())  # nothing listens at port 1
 
 
 if __name__ == "__main__":

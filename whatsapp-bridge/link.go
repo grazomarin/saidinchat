@@ -354,6 +354,13 @@ func (b *linkBoard) unasked() time.Duration {
 	return time.Since(b.lastAsked)
 }
 
+// expectPage counts unasked from now, because the browser has yet to load the page.
+func (b *linkBoard) expectPage() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastAsked = time.Now()
+}
+
 func (b *linkBoard) deliver(version int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
