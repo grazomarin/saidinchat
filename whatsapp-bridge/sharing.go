@@ -394,7 +394,8 @@ type sharedChat struct {
 	Messages int       `json:"messages"` // that are stored
 }
 
-// chatsToShare lists all chats that are known, the newest first.
+// chatsToShare lists all chats that are known, the newest first. Those that somebody has chosen
+// come before all others.
 func (store *MessageStore) chatsToShare(lids lidMapper) (mode string, chats []sharedChat, err error) {
 	mode = store.sharingMode()
 	rows, err := store.db.Query(`SELECT jid, COALESCE(name, ''), COALESCE(CAST(strftime('%s', last_message_time) AS INTEGER), 0), COALESCE(shared, 0), COALESCE(stored, 0)
@@ -443,6 +444,17 @@ func (store *MessageStore) chatsToShare(lids lidMapper) (mode string, chats []sh
 		places[person] = len(chats)
 		chats = append(chats, sharedChat{JIDs: []string{r.jid}, Name: name, Group: jid.Server == types.GroupServer,
 			Last: time.Unix(r.last, 0), Shared: shared, Messages: r.messages})
+	}
+	if mode == shareChosen {
+		slices.SortStableFunc(chats, func(a, b sharedChat) int {
+			switch {
+			case a.Shared == b.Shared:
+				return 0
+			case a.Shared:
+				return -1
+			}
+			return 1
+		})
 	}
 	return mode, chats, nil
 }

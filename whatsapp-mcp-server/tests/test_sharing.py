@@ -81,8 +81,14 @@ class Sharing(unittest.TestCase):
                 self.assertIn("The user shares only 1 chat with you.", str(tool()))
                 self.assertIn("choose_chats", str(tool()))
         self.assertIn("have to come from the phone first", read_chat.read_chat("Nora"))
+        for tool in (lambda: main.list_messages(chat_jid=NORA), lambda: main.get_last_interaction("15550103"), lambda: main.transcribe_chat(NORA)):
+            self.assertIn("have to come from the phone first", str(tool()))
+            self.assertNotIn("choose_chats", str(tool()))
         self.store.message("NEW", NORA, "2026-12-01 10:00:00+00:00", "x")
         self.assertNotIn("from the phone first", read_chat.read_chat("Nora"))
+        for said in (read_chat.read_chat("Nora"), str(main.list_messages(chat_jid=NORA, query="nowhere"))):
+            self.assertNotIn("from the phone first", said)
+            self.assertNotIn("choose_chats", said)
 
     def test_nothing_is_seen_before_the_choice(self):
         self.share("asking")

@@ -115,10 +115,28 @@ def _hide_what_is_not_shared(conn) -> None:
     conn.execute(f"CREATE TEMP VIEW messages AS SELECT * FROM main.messages WHERE chat_jid IN (SELECT jid FROM main.chats WHERE {shown})")
 
 
-def nothing(answer: str) -> str:
-    """An answer without results, which the agent must not take for "never happened" if some chats are kept from it."""
+NOT_SAVED_YET = "None of its messages are saved yet. If the user has only just shared this chat, they have to come from the phone first."
+
+
+def nothing(answer: str, jid: Optional[str] = None) -> str:
+    """An answer without results, which the agent must not take for "never happened" if some chats are kept from it.
+
+    jid is the chat or person that it is about. For a chat that is shared, there is nothing to offer.
+    """
     note = sharing_note()
-    return f"{answer} {note}" if note and note != NOT_CHOSEN else answer  # bridge_problem() says the other one
+    if not note or note == NOT_CHOSEN:  # bridge_problem() says that one
+        return answer
+    if jid:
+        jids = person_jids(jid)
+        conn = connect()
+        try:
+            if conn.execute(f"SELECT 1 FROM messages WHERE chat_jid IN ({_placeholders(jids)}) LIMIT 1", jids).fetchone():
+                return answer
+            if conn.execute(f"SELECT 1 FROM chats WHERE jid IN ({_placeholders(jids)}) LIMIT 1", jids).fetchone():
+                return NOT_SAVED_YET
+        finally:
+            conn.close()
+    return f"{answer} {note}"
 
 
 CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
@@ -540,7 +558,7 @@ def list_messages(
             result.append(message)
             
         if not result:
-            return nothing("No messages to display.")
+            return nothing("No messages to display.", chat_jid)
 
         # Newest match first, until the answer is full.
         texts, shown, used, answered, trimmed = {}, [], 0, 0, 0
@@ -941,7 +959,7 @@ def get_last_interaction(jid: str) -> str:
         msg_data = cursor.fetchone()
 
         if not msg_data:
-            return nothing("No messages from or to this number or id.")
+            return nothing("No messages from or to this number or id.", jid)
 
         message = Message(
             timestamp=_when(msg_data[0]),
