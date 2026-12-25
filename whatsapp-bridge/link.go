@@ -498,6 +498,7 @@ func (p *linkPage) index(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; font-src 'self'; img-src data:; "+
 		"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", nonce, nonce))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	html = bytes.Replace(html, []byte("__STEP__"), []byte(p.board.now().Step), 1)
 	w.Write(bytes.ReplaceAll(html, []byte("__NONCE__"), []byte(nonce)))
 }
 

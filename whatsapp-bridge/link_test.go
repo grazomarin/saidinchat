@@ -436,6 +436,11 @@ func TestThePageIsServedSafely(t *testing.T) {
 	if nonceOf(first) == nonceOf(second) {
 		t.Error("a nonce was used twice")
 	}
+	// Who only changes the chats must not see for a moment how to link.
+	page.board.step(stepChoose, nil)
+	if body := page.ask("GET", "/", "").Body.String(); !strings.Contains(body, `data-step="choose"`) || !strings.Contains(first.Body.String(), `data-step="starting"`) {
+		t.Error("the page does not know where it starts")
+	}
 	for name, want := range map[string]string{
 		"Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer",
 		"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "",

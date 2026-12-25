@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Link WhatsApp to saidinchat</title>
+<title>saidinchat</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Cpath fill=%22none%22 stroke=%22%23b93a08%22 stroke-width=%224%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22 transform=%22matrix(1.450%2C0%2C0%2C1.450%2C0%2C0)%22 d=%22M14.200 23.400H12L2.200 29V11Q2.200 3 10 3H20Q28 3 28 11V14.200%22/%3E%3Cpath fill=%22%23b93a08%22 transform=%22matrix(1.450%2C0%2C0%2C1.450%2C0%2C0)%22 d=%22M16.350 17.200Q15.750 15.650 17.200 16.300L31.250 21.700Q32.650 22.250 31.300 22.800L25.450 25.400L22.950 31.350Q22.400 32.650 21.800 31.300Z%22/%3E%3C/svg%3E">
 <style nonce="__NONCE__">
 @font-face { font-family: "Page"; font-weight: 400; src: url(inter-regular.woff2) format("woff2") }
@@ -80,6 +80,7 @@ b { font-weight: 600 }
 /* nothing to scan any more */
 .app[data-view=alone] .stage { grid-template-columns: minmax(0, 38em) }
 .app[data-view=alone] .tile { display: none }
+.app[data-view=wait] .tile { visibility: hidden }
 
 /* linking with the phone number: everything in one column, the code on top */
 .app[data-view=phone] .stage { grid-template-columns: minmax(0, 40em); justify-items: center; gap: 24px; text-align: center; padding-top: max(20px, calc(50vh - 340px)) }
@@ -135,6 +136,7 @@ html:has([data-view=choose]) { scroll-padding-bottom: 110px }
 
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }
+dialog .do { margin-bottom: 8px }
 dialog h2 { font: 700 25px/1.2 "Page head", "Page", sans-serif; margin-bottom: 12px; overflow-wrap: anywhere }
 dialog p { margin-bottom: 12px }
 dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 600; margin: 6px 12px 0 0 }
@@ -147,7 +149,7 @@ dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px
 </style>
 </head>
 <body>
-<div class="app" data-view="code">
+<div class="app" data-view="wait" data-step="__STEP__">
   <header class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="none" stroke="#b93a08" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" transform="matrix(1.450,0,0,1.450,0,0)" d="M14.200 23.400H12L2.200 29V11Q2.200 3 10 3H20Q28 3 28 11V14.200"/><path fill="#b93a08" transform="matrix(1.450,0,0,1.450,0,0)" d="M16.350 17.200Q15.750 15.650 17.200 16.300L31.250 21.700Q32.650 22.250 31.300 22.800L25.450 25.400L22.950 31.350Q22.400 32.650 21.800 31.300Z"/></svg><span>saidinchat</span><span class="you"></span></header>
   <main class="stage">
     <div class="side" aria-live="polite"><div class="head"></div><div class="rest"></div></div>
@@ -366,7 +368,7 @@ function side() {
     case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
     case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
     case "gone":
-      if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, run whatsapp-bridge chats.", ""];
+      if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, run ./whatsapp-bridge chats.", ""];
       if (s.was === "choose") return ["gonechoose", s.over ? "This page has ended" : "The bridge has stopped", "Your account is linked, but no chats are shared yet. Go back to the terminal to choose them.", ""];
       if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
       if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
@@ -633,7 +635,7 @@ function show(next) {
 const INFO = {
   wipe: () => {
     const { names, messages } = losing(), one = names.length === 1;
-    return `<h2 data-t="title"></h2><p>${words.count(messages, "saved message", "saved messages")} will be deleted from this computer, and you can’t undo it. If you add ${one ? "the chat" : "a chat"} again later, your phone only sends about its last 50 messages.</p><button class="do" data-share="sure">Delete and share ${words.count(picks.on.size, "chat", "chats")}</button> <button class="quiet" data-close autofocus>Cancel</button>`;
+    return `<h2 data-t="title"></h2><p>${words.count(messages, "saved message", "saved messages")} will be deleted from this computer, and you can’t undo it. If you add ${one ? "the chat" : "a chat"} again later, your phone only sends about its last 50 messages.</p><button class="do" data-share="sure">Delete ${words.count(messages, "message", "messages")}</button> <button class="quiet" data-close autofocus>Cancel</button>`;
   },
   read: () => `<h2>Before you link</h2><p>WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. So don’t link a number you can’t afford to lose.</p><p>Your messages are saved on this computer, in a folder that isn’t encrypted. Your agent sees the messages it reads, and so does the company behind its model.</p><p>${state.read_only ? "Sending is turned off, so your agent can only read." : "Right now your agent could also send messages. To turn that off, stop the bridge and start it with <b>WHATSAPP_READ_ONLY=1</b>."}</p><button class="do" data-close>Close</button>`,
   wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>What already came in moves to a separate folder. This page then says where it is, and you can delete it.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
@@ -697,7 +699,7 @@ addEventListener("resize", () => {
   else if (phase === "wait") measure(), scene.prepare?.();
 });
 
-show(state);
+if (["starting", "scan"].includes($(".app").dataset.step)) show(state); // otherwise nothing until the bridge has said more
 follow();
 </script>
 </body>
