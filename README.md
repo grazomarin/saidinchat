@@ -116,7 +116,9 @@ The bridge has to keep running to receive new messages, so you'll probably want 
 
 You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called and which message was the last one, but not what it says, so that you can still add the chat later.
 
-If you change your mind, run this in the `whatsapp-bridge` folder. It opens the same list again, and the bridge can keep running while you do it:
+If you change your mind, just tell your agent, for example "share the chat with Nora, too". It opens the same list in your browser with that chat already ticked, and you confirm it there. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands on your computer could get around that, so keep an eye on what it runs.
+
+You can also open the list yourself. Run this in the `whatsapp-bridge` folder, and the bridge can keep running while you do it:
 
 ```bash
 ./whatsapp-bridge chats
@@ -152,6 +154,7 @@ You don't have to call these yourself. You ask in plain words, and your agent pi
 | `search_contacts` | finds people by name or number. If you share all chats, also those you have no chat with | "Do I have Nora's number?" |
 | `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction` | finds where and when you last talked to someone | "When did I last talk to Nora?" |
 | `get_message_context` | shows what was said before and after a message | "What was that about?" |
+| `choose_chats` | opens the list in your browser where you pick the chats it gets | "Share the chat with Nora, too." |
 | `transcribe_message`, `transcribe_chat` | transcribes voice notes only | "Transcribe the last voice note from Nora." |
 | `download_media` | saves a photo, video or document and returns its path | "Save the PDF that Nora sent." |
 | `send_message`, `send_file`, `send_audio_message` | sends. They're left out with `WHATSAPP_READ_ONLY=1` | "Tell Nora that the new form is online." |
@@ -186,7 +189,7 @@ If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/g
 |---|---|
 | `read_chat` says the bridge is DOWN | Start it in a terminal. It says there what's wrong |
 | "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
-| Your agent can't find a chat, or can't send to it | You may not have [picked it](#choose-what-your-agent-can-read). Run `./whatsapp-bridge chats` in the `whatsapp-bridge` folder |
+| Your agent can't find a chat, or can't send to it | You may not have [picked it](#choose-what-your-agent-can-read). Ask your agent to open the list of chats |
 | WhatsApp logged the device out | Start the bridge in a terminal and link it again. Your stored messages and the chats you picked stay |
 | "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
 | "No audio available" for a voice note | The reason is in the same answer. Either the bridge isn't running, or the voice note is no longer on WhatsApp's servers |
