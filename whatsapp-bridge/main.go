@@ -272,6 +272,9 @@ func NewMessageStore() (*MessageStore, error) {
 // Close the database connection
 func (store *MessageStore) Close() error {
 	store.end()
+	if store.sharingMode() == shareChosen {
+		tidySession(false) // the next minute of keepClean does not come
+	}
 	return store.db.Close()
 }
 

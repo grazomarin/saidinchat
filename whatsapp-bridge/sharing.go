@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -37,7 +38,20 @@ type sharing struct {
 	wipe  bool     // something may still be left of the other chats, see wipe
 	chats sync.Map // the ids of the shared ones
 
-	asking sync.Mutex // one catchUp at a time
+	asking sync.Mutex // see askOnce
+	again  atomic.Bool
+}
+
+// askOnce does one catchUp at a time. A choice made in the meantime gets another one afterwards,
+// however many choices there were, and nobody waits here for the phone.
+func (s *sharing) askOnce(ask func()) {
+	s.again.Store(true)
+	for s.again.Load() && s.asking.TryLock() {
+		for s.again.Swap(false) {
+			ask()
+		}
+		s.asking.Unlock()
+	}
 }
 
 func (store *MessageStore) loadSharing() error {
@@ -518,20 +532,20 @@ func catchUpNow(client *whatsmeow.Client, store *MessageStore) {
 		return
 	}
 	defer store.done()
-	store.sharing.asking.Lock()
-	defer store.sharing.asking.Unlock()
-	err := catchUp(store.life, client, store, func(ctx context.Context, request *waE2E.Message) error {
-		select { // not all at once
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+	store.sharing.askOnce(func() {
+		err := catchUp(store.life, client, store, func(ctx context.Context, request *waE2E.Message) error {
+			select { // not all at once
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			_, err := client.SendPeerMessage(ctx, request)
+			return err
+		})
+		if err != nil && store.life.Err() == nil {
+			client.Log.Warnf("%v", err)
 		}
-		_, err := client.SendPeerMessage(ctx, request)
-		return err
 	})
-	if err != nil && store.life.Err() == nil {
-		client.Log.Warnf("%v", err)
-	}
 }
 
 // whyNotSent is for the agent, which tells the user.

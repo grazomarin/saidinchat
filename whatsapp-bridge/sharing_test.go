@@ -546,35 +546,37 @@ func TestWhatWasDeletedCannotBeReadInTheFiles(t *testing.T) {
 }
 
 func TestTheLibraryKeepsNoTextOfOtherChats(t *testing.T) {
-	t.Chdir(t.TempDir())
-	session, err := openSession(waLog.Noop)
-	if os.IsNotExist(err) || err != nil {
-		if err = makeStoreDir(); err == nil {
-			session, err = openSession(waLog.Noop)
-		}
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	client := newTestClient(t)
-	device := session.NewDevice()
-	(&linkTest{T: t}).save(&whatsmeow.Client{Store: device}, *client.Store.ID)
-	ctx := t.Context()
-	for i := range 80 {
-		hash := sha256.Sum256([]byte(strconv.Itoa(i)))
-		if err := errors.Join(device.EventBuffer.PutBufferedEvent(ctx, hash, []byte("quetzalcoatlus "+strings.Repeat("x", 300)), time.Now()),
-			device.EventBuffer.ClearBufferedEventPlaintext(ctx, hash)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tidySession(false); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"whatsapp.db", "whatsapp.db-wal"} {
-		if data, _ := os.ReadFile(filepath.Join(storeDir(), name)); strings.Contains(string(data), "quetzalcoatlus") {
-			t.Errorf("still readable in %s", name)
-		}
+	for when, tidy := range map[string]func(*MessageStore) error{
+		"every minute": func(*MessageStore) error { return tidySession(false) },
+		"at the end":   (*MessageStore).Close,
+	} {
+		t.Run(when, func(t *testing.T) {
+			store, client := newTestStore(t), newTestClient(t)
+			receive(t, client, store, "C", clientChat, text("x"))
+			share(t, store, clientChat)
+			session, err := openSession(waLog.Noop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			device := session.NewDevice()
+			(&linkTest{T: t}).save(&whatsmeow.Client{Store: device}, *client.Store.ID)
+			for i := range 80 {
+				hash := sha256.Sum256([]byte(strconv.Itoa(i)))
+				if err := errors.Join(device.EventBuffer.PutBufferedEvent(t.Context(), hash, []byte("quetzalcoatlus "+strings.Repeat("x", 300)), time.Now()),
+					device.EventBuffer.ClearBufferedEventPlaintext(t.Context(), hash)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tidy(store); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"whatsapp.db", "whatsapp.db-wal"} {
+				if data, _ := os.ReadFile(filepath.Join(storeDir(), name)); strings.Contains(string(data), "quetzalcoatlus") {
+					t.Errorf("still readable in %s", name)
+				}
+			}
+		})
 	}
 }
 
@@ -639,5 +641,29 @@ func TestTheAgentHearsWhyItCannotSend(t *testing.T) {
 		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || !strings.Contains(said, says) || !strings.Contains(said, "whatsapp-bridge chats") {
 			t.Errorf("%s: %q", recipient, said)
 		}
+	}
+}
+
+func TestManyChoicesAskThePhoneOnlyOnceMore(t *testing.T) {
+	var state sharing
+	begun, end, rounds := make(chan struct{}), make(chan struct{}), 0
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		state.askOnce(func() {
+			if rounds++; rounds == 1 {
+				close(begun)
+				<-end
+			}
+		})
+	}()
+	<-begun
+	for range 20 { // none of them waits for the phone
+		state.askOnce(func() { t.Error("two rounds at once") })
+	}
+	close(end)
+	<-first
+	if rounds != 2 {
+		t.Errorf("%d rounds", rounds)
 	}
 }
