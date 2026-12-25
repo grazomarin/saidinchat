@@ -2383,7 +2383,7 @@ func run() int {
 	renaming, stopRenaming := context.WithCancel(context.Background())
 	defer stopRenaming()
 	return waitForEnd(logger, client, offline, connected, endings, stop, func() {
-		fmt.Println("\n✓ Connected to WhatsApp. Press Ctrl+C to disconnect and exit.")
+		fmt.Println("\n✓ Connected to WhatsApp. Leave this running. Ctrl+C stops it.")
 		nameChats(renaming, messageStore, client, logger)
 	})
 }
