@@ -158,11 +158,33 @@ func (store *MessageStore) markShared(chatJID string) error {
 	return nil
 }
 
-// passOver notes which message was the last in a chat that is not shared, without what it
-// says. See catchUp.
-func (store *MessageStore) passOver(chatJID, id, sender string, fromMe bool, at time.Time) error {
-	_, err := store.write(`UPDATE chats SET last_id = ?, last_sender = ?, last_from_me = ? WHERE jid = ?
-		AND (last_id IS NULL OR CAST(strftime('%s', ?) AS INTEGER) >= CAST(strftime('%s', last_message_time) AS INTEGER))`, id, sender, fromMe, chatJID, at)
+// noted is how many messages the bridge can fetch in a chat that is not shared so far.
+const noted = 50
+
+// passedOver is a message that came in a chat that is not shared, without what it says.
+type passedOver struct {
+	id, sender string
+	fromMe     bool
+	at         time.Time
+}
+
+// passOver notes a message, so that catchUp can ask the phone for it if the chat gets shared.
+func (store *MessageStore) passOver(chatJID string, m passedOver) error {
+	if _, err := store.write("INSERT INTO passed_over (chat_jid, id, sender, from_me, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+		chatJID, m.id, m.sender, m.fromMe, m.at.Unix()); err != nil {
+		return err
+	}
+	_, err := store.write("DELETE FROM passed_over WHERE chat_jid = ?1 AND rowid NOT IN (SELECT rowid FROM passed_over WHERE chat_jid = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2)", chatJID, noted)
+	return err
+}
+
+// forget is for a message that its sender has deleted, so that nobody asks for it.
+func (store *MessageStore) forget(chat types.JID, twin twinOf, id string, author types.JID) error {
+	other, err := otherID(chat.String(), twin)
+	if err != nil {
+		return err
+	}
+	_, err = store.write("UPDATE passed_over SET deleted = 1 WHERE id = ? AND chat_jid IN (?, ?) AND sender IN (?, ?)", id, chat.String(), other, author.ToNonAD().String(), author.User)
 	return err
 }
 
@@ -221,9 +243,13 @@ func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, 
 		steps = []step{
 			{"UPDATE chats SET catch_up = COALESCE(catch_up, 0) OR (? AND NOT COALESCE(shared, 0)), shared = 1 WHERE jid IN " + these, []any{wasChosen, string(picked)}},
 			{"UPDATE chats SET shared = 0, catch_up = 0 WHERE jid NOT IN " + these, []any{string(picked)}},
-			{`UPDATE chats SET (last_id, last_sender, last_from_me) = (SELECT id, sender, is_from_me FROM messages WHERE chat_jid = chats.jid
-				ORDER BY CAST(strftime('%s', timestamp) AS INTEGER) DESC LIMIT 1)
-				WHERE NOT shared AND EXISTS (SELECT 1 FROM messages WHERE chat_jid = chats.jid)`, nil},
+			{`INSERT INTO passed_over (chat_jid, id, sender, from_me, at, deleted) SELECT chat_jid, id, COALESCE(sender, ''), COALESCE(is_from_me, 0), at, COALESCE(status, '') = 'deleted' FROM
+				(SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, row DESC) AS place FROM
+				(SELECT *, rowid AS row, CAST(strftime('%s', timestamp) AS INTEGER) AS at FROM messages
+				WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)))
+				WHERE place <= ? AND at IS NOT NULL ORDER BY at, row ON CONFLICT DO NOTHING`, []any{noted}},
+			{`DELETE FROM passed_over WHERE rowid IN (SELECT row FROM
+				(SELECT rowid AS row, ROW_NUMBER() OVER (PARTITION BY chat_jid ORDER BY at DESC, rowid DESC) AS place FROM passed_over) WHERE place > ?)`, []any{noted}},
 			{"DELETE FROM messages WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)", nil},
 			{"DELETE FROM pending_deletions WHERE chat_jid NOT IN " + these, []any{string(picked)}},
 		}
@@ -480,86 +506,149 @@ func labelForChat(lids lidMapper, jid types.JID, name string) string {
 	return "Unknown number"
 }
 
-// closeGap is for a new message in a chat that was added to the shared ones. The phone sends the
-// messages before one it is given, so the newest of those days is still missing. It has the new
-// message take its place for catchUp, and reports whether there is something to ask for.
-func (store *MessageStore) closeGap(chat types.JID, twin twinOf, id, sender string, fromMe bool) (bool, error) {
+// closeGap is for a new message in a chat that was added to the shared ones, see catchUp. It
+// reports whether the newest message from before is still missing. The phone can be asked again
+// then, for what came before the new one.
+func (store *MessageStore) closeGap(chat types.JID, twin twinOf, m passedOver) (bool, error) {
 	other, err := otherID(chat.String(), twin)
 	if err != nil {
 		return false, err
 	}
-	result, err := store.write(`UPDATE chats SET last_id = ?1, last_sender = ?2, last_from_me = ?3, catch_up = 1
-		WHERE shared AND jid IN (?4, ?5) AND last_id <> ?1
-		AND NOT EXISTS (SELECT 1 FROM messages WHERE id = last_id AND chat_jid IN (?4, ?5))`, id, sender, fromMe, chat.String(), other)
-	if err != nil {
+	var gap bool
+	err = store.db.QueryRow(`SELECT p.id <> ?3 AND p.at <= ?4 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = p.id)
+		FROM passed_over p JOIN chats ON jid = p.chat_jid WHERE shared AND NOT deleted AND p.chat_jid IN (?1, ?2) ORDER BY p.at DESC, p.rowid DESC LIMIT 1`,
+		chat.String(), other, m.id, m.at.Unix()).Scan(&gap)
+	if errors.Is(err, sql.ErrNoRows) || err != nil || !gap {
+		return false, ignoreNoRows(err)
+	}
+	if err := store.passOver(chat.String(), m); err != nil {
 		return false, err
 	}
-	n, err := result.RowsAffected()
-	return n > 0, err
+	_, err = store.write("UPDATE chats SET catch_up = 1 WHERE shared AND jid = ?", chat.String())
+	return true, err
 }
 
-// catchUp asks the phone for the last messages of chats that were added to the shared ones: the
-// very last, and the 50 before it. They arrive like any others, once the phone is online. It
-// often does not have the very last one, see closeGap.
+// wantOlder is for somebody who asks for older messages than catchUp has.
+func (store *MessageStore) wantOlder(chatJID string) error {
+	_, err := store.write("UPDATE chats SET since = NULL WHERE jid = ?", chatJID)
+	return err
+}
+
+func ignoreNoRows(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+// catchUp asks the phone for the last messages of chats that were added to the shared ones. They
+// arrive like any others, once the phone is online. There are two ways to ask, and it takes both:
+//
+// The history before a message holds only what is older than the link of this device, and not
+// that message itself. Newer ones the phone sends only one by one, to whoever knows their ids. If
+// nothing was written since the link, the newest message comes with the next one, see closeGap.
 func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore, send func(context.Context, *waE2E.Message) error) error {
-	rows, err := store.db.Query(`SELECT jid, last_id, COALESCE(last_sender, ''), COALESCE(last_from_me, 0), COALESCE(CAST(strftime('%s', last_message_time) AS INTEGER), 0),
-		EXISTS (SELECT 1 FROM messages WHERE id = last_id AND chat_jid = jid)
-		FROM chats WHERE catch_up AND last_id IS NOT NULL ORDER BY 5 DESC LIMIT 50`) // the rest with the next connection
+	rows, err := store.db.Query(`SELECT jid FROM chats WHERE catch_up AND EXISTS (SELECT 1 FROM passed_over WHERE chat_jid = jid AND NOT deleted)
+		ORDER BY CAST(strftime('%s', last_message_time) AS INTEGER) DESC LIMIT 50`) // the rest with the next connection
 	if err != nil {
 		return err
 	}
-	var wanted []types.MessageInfo
-	stored := map[types.MessageID]bool{}
+	var chats []types.JID
 	for rows.Next() {
-		var chat, sender string
-		var last types.MessageInfo
-		var at int64
-		var here bool
-		if err := rows.Scan(&chat, &last.ID, &sender, &last.IsFromMe, &at, &here); err != nil {
+		var jid string
+		if err := rows.Scan(&jid); err != nil {
 			rows.Close()
 			return err
 		}
-		stored[last.ID] = here
-		if last.Chat, err = types.ParseJID(chat); err != nil {
-			continue
+		if chat, err := types.ParseJID(jid); err == nil {
+			chats = append(chats, chat)
 		}
-		last.Timestamp = time.Unix(at, 0)
-		if !last.IsFromMe { // an empty sender stands for the account itself
-			last.Sender = last.Chat
-			if strings.Contains(sender, "@") {
-				last.Sender, _ = types.ParseJID(sender)
-			} else if sender != "" {
-				last.Sender = types.NewJID(sender, types.DefaultUserServer)
-			}
-		}
-		wanted = append(wanted, last)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, last := range wanted {
-		if last.Sender.Server == types.DefaultUserServer && last.Chat.Server == types.GroupServer { // messages hold a sender without the server
-			hidden := types.NewJID(last.Sender.User, types.HiddenUserServer)
-			if number, err := client.Store.LIDs.GetPNForLID(ctx, hidden); err == nil && !number.IsEmpty() {
-				last.Sender = hidden
+	for _, chat := range chats {
+		last, missing, since, err := store.passedOverIn(chat)
+		if err != nil {
+			return err
+		}
+		// Older messages would leave a gap that nobody sees.
+		if _, err := store.write("UPDATE chats SET since = ? WHERE jid = ?", since, chat.String()); err != nil {
+			return err
+		}
+		var requests []*waE2E.Message
+		if len(missing) > 0 {
+			var all *waE2E.Message
+			for _, m := range missing {
+				one := client.BuildUnavailableMessageRequest(chat, m.Sender, m.ID)
+				if all == nil {
+					all = one
+					continue
+				}
+				request := all.ProtocolMessage.PeerDataOperationRequestMessage
+				request.PlaceholderMessageResendRequest = append(request.PlaceholderMessageResendRequest, one.ProtocolMessage.PeerDataOperationRequestMessage.PlaceholderMessageResendRequest...)
 			}
+			requests = append(requests, all)
 		}
-		requests := []*waE2E.Message{client.BuildUnavailableMessageRequest(last.Chat, last.Sender, last.ID), client.BuildHistorySyncRequest(&last, 50)}
-		if stored[last.ID] {
-			requests = requests[1:]
-		}
-		for _, request := range requests {
+		for _, request := range append(requests, client.BuildHistorySyncRequest(&last, noted)) {
 			if err := send(ctx, request); err != nil {
 				return fmt.Errorf("failed to ask the phone for the messages of a chat: %w", err)
 			}
 		}
 		// Another message may have come in the meantime, and closeGap wants to ask again.
-		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid = ? AND last_id = ?", last.Chat.String(), last.ID); err != nil {
+		if _, err := store.write("UPDATE chats SET catch_up = 0 WHERE jid = ?1 AND ?2 = (SELECT id FROM passed_over WHERE chat_jid = ?1 AND NOT deleted ORDER BY at DESC, rowid DESC LIMIT 1)", chat.String(), last.ID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// passedOverIn returns the newest message that is noted for a chat, and those that are missing. If
+// there may have been more, since is the time of the oldest one.
+func (store *MessageStore) passedOverIn(chat types.JID) (last types.MessageInfo, missing []types.MessageInfo, since *int64, err error) {
+	rows, err := store.db.Query(`SELECT id, sender, from_me, at, deleted, EXISTS (SELECT 1 FROM messages WHERE id = p.id) FROM passed_over p
+		WHERE chat_jid = ? ORDER BY at DESC, rowid DESC`, chat.String())
+	if err != nil {
+		return last, nil, nil, err
+	}
+	defer rows.Close()
+	n := 0
+	for ; rows.Next(); n++ {
+		var sender string
+		var at int64
+		var deleted, here bool
+		m := types.MessageInfo{MessageSource: types.MessageSource{Chat: chat}}
+		if err := rows.Scan(&m.ID, &sender, &m.IsFromMe, &at, &deleted, &here); err != nil {
+			return last, nil, nil, err
+		}
+		since = &at
+		if deleted {
+			continue
+		}
+		m.Timestamp = time.Unix(at, 0)
+		if !m.IsFromMe { // an empty sender stands for the account itself
+			m.Sender = chat
+			if chat.Server == types.GroupServer {
+				m.Sender, _ = types.ParseJID(sender)
+			}
+		}
+		if last.ID == "" {
+			last = m
+		}
+		if !here {
+			missing = append(missing, m)
+			if !m.IsFromMe && m.Sender.User == "" { // messages hold a sender without the server, so ask for both
+				missing[len(missing)-1].Sender = types.NewJID(sender, types.HiddenUserServer)
+				m.Sender = types.NewJID(sender, types.DefaultUserServer)
+				missing = append(missing, m)
+			}
+		}
+	}
+	if n < noted {
+		since = nil
+	}
+	return last, missing, since, rows.Err()
 }
 
 // catchUpNow does it over the connection, if there is one. The next connection tries again.

@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import requests
@@ -67,8 +68,9 @@ class Sharing(unittest.TestCase):
     def test_a_newest_message_that_is_missing_is_not_passed_over_in_silence(self):
         """The phone keeps it back when a chat is added. An older one must not pass for the newest."""
         self.share("chosen", NORA)
-        self.store.con.execute("ALTER TABLE chats ADD COLUMN last_id TEXT")
-        self.store.con.execute("UPDATE chats SET last_message_time = '2026-12-24 10:41:00+00:00'")
+        self.store.con.execute("CREATE TABLE passed_over (chat_jid TEXT, id TEXT, sender TEXT, from_me BOOLEAN, at INTEGER, deleted BOOLEAN DEFAULT 0)")
+        for chat in (NORA, MUM):
+            self.store.con.execute("INSERT INTO passed_over (chat_jid, id, at) VALUES (?, 'M2', ?)", (chat, int(datetime.fromisoformat("2026-12-24T10:41:00+00:00").timestamp())))
         self.store.con.commit()
         ask = {"list_messages": lambda: main.list_messages(chat_jid=NORA), "of a person": lambda: main.list_messages(sender_phone_number="15550103"),
                "searched": lambda: main.list_messages(chat_jid=NORA, query="nowhere"),
@@ -80,18 +82,23 @@ class Sharing(unittest.TestCase):
         without = {"before": lambda: main.list_messages(chat_jid=NORA, before="2026-12-21T00:00:00+00:00"),
                    "read_chat of an earlier day": lambda: read_chat.read_chat("Nora", day="2026-12-20"),
                    "chats only": lambda: main.list_chats(include_last_message=False)}
-        note = "newest message of this chat is not here yet"
+        note = "not here yet. The phone has to be online"
         for name, tool in {**ask, **without}.items():
             with self.subTest(name):
                 self.assertNotIn(note, str(tool()))
         for known, tools, says in (("GONE", ask, self.assertIn), ("GONE", without, self.assertNotIn), ("M2", ask, self.assertNotIn)):
-            self.store.con.execute("UPDATE chats SET last_id = ?", (known,))
+            self.store.con.execute("UPDATE passed_over SET id = ?", (known,))
             self.store.con.commit()
             for name, tool in tools.items():
                 with self.subTest(name, known=known):
                     says(note, str(tool()))
-        self.store.con.execute("UPDATE chats SET last_id = 'GONE'")
+        self.store.con.execute("UPDATE passed_over SET id = 'GONE'")
+        self.store.con.execute("INSERT INTO passed_over (chat_jid, id, at) SELECT chat_jid, 'EARLIER', at - 6 * 86400 FROM passed_over")
         self.store.con.commit()
+        said = str(main.list_messages(chat_jid=NORA))
+        self.assertIn("1 message of this chat, from 2026-12-18", said)
+        self.assertIn(note, said)
+        self.assertNotIn("2026-12-18", str(main.list_chats()))
         for name in ("list_chats", "chat", "contact", "direct"):
             with self.subTest(name, older="in its place"):
                 self.assertNotIn("words of Nora", str(ask[name]()))
@@ -101,6 +108,12 @@ class Sharing(unittest.TestCase):
         for name, tool in ask.items():
             with self.subTest(name, saved=0):
                 self.assertNotIn(note, str(tool()))
+        self.store.message("NEXT", NORA, "2026-12-25 10:00:00+00:00", "x")
+        for deleted, says in ((0, self.assertIn), (1, self.assertNotIn)):  # by its sender
+            self.store.con.execute("UPDATE passed_over SET deleted = ?", (deleted,))
+            self.store.con.commit()
+            says("2 messages of this chat, from 2026-12-18", read_chat.read_chat("Nora", since="2026-12-01"))
+            self.assertEqual("x", main.get_chat(NORA).last_message)
 
     def test_an_empty_answer_says_that_chats_may_not_be_shared(self):
         self.store.con.execute("DELETE FROM messages WHERE chat_jid = ?", (NORA,))

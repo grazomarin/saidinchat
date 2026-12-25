@@ -43,6 +43,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	waStore "go.mau.fi/whatsmeow/store"
@@ -220,6 +221,16 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid, author)
 		);
 
+		CREATE TABLE IF NOT EXISTS passed_over ( -- see passOver
+			chat_jid TEXT NOT NULL,
+			id TEXT NOT NULL,
+			sender TEXT NOT NULL,
+			from_me BOOLEAN NOT NULL,
+			at INTEGER NOT NULL,
+			deleted BOOLEAN NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, id)
+		);
+
 		CREATE TABLE IF NOT EXISTS owner (
 			id INTEGER PRIMARY KEY CHECK (id = 1),
 			account TEXT NOT NULL
@@ -242,8 +253,7 @@ func NewMessageStore() (*MessageStore, error) {
 	// these columns from CREATE TABLE above, so ignore the "duplicate column name"
 	// error that ALTER then returns.
 	for _, column := range []string{"messages ADD COLUMN direct_path TEXT", "messages ADD COLUMN status TEXT",
-		"chats ADD COLUMN shared INTEGER", "chats ADD COLUMN catch_up INTEGER", // see sharing.go
-		"chats ADD COLUMN last_id TEXT", "chats ADD COLUMN last_sender TEXT", "chats ADD COLUMN last_from_me INTEGER"} {
+		"chats ADD COLUMN shared INTEGER", "chats ADD COLUMN catch_up INTEGER", "chats ADD COLUMN since INTEGER"} { // see sharing.go
 		if _, err := db.Exec("ALTER TABLE " + column); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()
 			return nil, fmt.Errorf("failed to change the table %s: %v", column, err)
@@ -855,7 +865,11 @@ func deliverMessage(sender messageSender, store *MessageStore, to types.JID, rec
 		logger.Warnf("Sent message %s to %s but failed to store it: %v", resp.ID, resp.Chat, err)
 		return true, fmt.Sprintf("Message sent to %s, but it was not saved to the local history: %v", recipient, err)
 	}
-	if _, err := store.closeGap(resp.Chat, twin, resp.ID, resp.Sender.ToNonAD().String(), true); err != nil {
+	at := resp.Timestamp
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if _, err := store.closeGap(resp.Chat, twin, passedOver{resp.ID, resp.Sender.ToNonAD().String(), true, at}); err != nil {
 		logger.Warnf("Failed to look for messages that are missing: %v", err)
 	}
 	return true, fmt.Sprintf("Message sent to %s (saved in chat %s as %s)", recipient, resp.Chat, resp.ID)
@@ -896,7 +910,7 @@ func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *wa
 		return err
 	}
 	if !shared { // somebody has taken the chat out while the message was on its way
-		return store.passOver(chatJID, resp.ID, resp.Sender.ToNonAD().String(), true, timestamp)
+		return store.passOver(chatJID, passedOver{resp.ID, resp.Sender.ToNonAD().String(), true, timestamp})
 	}
 	if err := store.markShared(chatJID); err != nil {
 		return err
@@ -1255,11 +1269,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 	// Never the text, and nobody's name or number, here and everywhere else: a service
 	// manager keeps this output outside the store.
-	say("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
+	asked := msg.UnavailableRequestID != "" // for by catchUp, and there may be 50 of them
+	if !asked {
+		say("[%s] %s %s %s\n", timestamp, direction, kind, printable(msg.Info.ID))
+	}
 
-	if kind != "edit" && kind != "deletion" {
+	if !asked && kind != "edit" && kind != "deletion" {
 		stored := storedChat(client, messageStore, msg.Info.ID, chat)
-		gap, err := messageStore.closeGap(stored, client.Store.GetAltJID, readable(msg.Info.ID), msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe)
+		gap, err := messageStore.closeGap(stored, client.Store.GetAltJID,
+			passedOver{readable(msg.Info.ID), msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp})
 		if err != nil {
 			logger.Warnf("Failed to look for messages that are missing: %v", err)
 		} else if gap {
@@ -1281,7 +1299,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 // kind of message it was, "" if there was nothing to store, and the declared size
 // of a newly stored file.
 //
-// Of a message in a chat that is not shared, only the chat's name and time are kept.
+// Of a message in a chat that is not shared, only passOver keeps something.
 func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chat types.JID, makeChat func(types.JID) error) (kind string, mediaBytes uint64, err error) {
 	messageStore.sharing.mu.RLock()
 	defer messageStore.sharing.mu.RUnlock()
@@ -1291,9 +1309,6 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 	}
 	// REVOKE is the zero value, so a message without this part would match too.
 	if revoke := msg.Message.GetProtocolMessage(); revoke.GetKey() != nil && revoke.GetType() == waProto.ProtocolMessage_REVOKE {
-		if !shared {
-			return "", 0, nil
-		}
 		author := msg.Info.Sender
 		if msg.Info.IsGroup && msg.Info.Edit == types.EditAttributeAdminRevoke {
 			if author, err = types.ParseJID(revoke.GetKey().GetParticipant()); err != nil {
@@ -1301,6 +1316,9 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 			}
 		}
 		id := readable(revoke.GetKey().GetID()) // as write stores it
+		if err := messageStore.forget(chat, client.Store.GetAltJID, id, author); err != nil || !shared {
+			return "", 0, err
+		}
 		chatJID := storedChat(client, messageStore, id, chat).String()
 		// Noted first, because a history may be storing the message at this moment.
 		_, err = messageStore.write("INSERT INTO pending_deletions (id, chat_jid, author) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -1333,7 +1351,7 @@ func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *even
 		if err := makeChat(chat); err != nil || edited {
 			return "", 0, err
 		}
-		return "", 0, messageStore.passOver(chatJID, id, msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp)
+		return "", 0, messageStore.passOver(chatJID, passedOver{id, msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, msg.Info.Timestamp})
 	}
 
 	sender := storedSender(client, messageStore, id, chatJID, msg.Info.Sender, msg.Info.IsFromMe)
@@ -2226,8 +2244,11 @@ func newLogger(module string) waLog.Logger {
 
 func (l safeLogger) Errorf(msg string, args ...any) { l.Logger.Errorf("%s", printableLines(msg, args)) }
 func (l safeLogger) Warnf(msg string, args ...any) {
-	if msg == "Error sending close to websocket: %v" {
-		return // WhatsApp hung up first, and the connection is closing either way
+	switch msg {
+	case "Error sending close to websocket: %v": // WhatsApp hung up first, and the connection is closing either way
+		return
+	case "Missing response in item #%d of response to %s": // catchUp expects that, and the agent says what is missing
+		return
 	}
 	l.Logger.Warnf("%s", withoutPeople(msg, args))
 }
@@ -2924,6 +2945,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 		jid = historySyncChat(context.Background(), client.Store.LIDs, jid)
 		chatJID = jid.String()
+		since := int64(0)
+		if historySync.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+			if err := messageStore.db.QueryRow("SELECT COALESCE(since, 0) FROM chats WHERE jid = ?", chatJID).Scan(&since); ignoreNoRows(err) != nil {
+				return err
+			}
+		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "")
@@ -2954,7 +2981,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 			// Store messages, skipping only the individual malformed ones.
 			for _, msg := range messages {
-				if msg == nil || msg.Message == nil || msg.Message.GetMessageTimestamp() == 0 {
+				if msg == nil || msg.Message == nil || msg.Message.GetMessageTimestamp() == 0 || int64(msg.Message.GetMessageTimestamp()) < since {
 					continue
 				}
 				if err := messageStore.life.Err(); err != nil {
@@ -3041,6 +3068,9 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore, co
 		}
 	}
 
+	if err := messageStore.wantOlder(chatJID); err != nil {
+		return err
+	}
 	historyMsg := client.BuildHistorySyncRequest(&anchor, count)
 	if historyMsg == nil {
 		return fmt.Errorf("failed to build history sync request")

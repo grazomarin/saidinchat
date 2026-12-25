@@ -139,33 +139,51 @@ def nothing(answer: str, jid: Optional[str] = None) -> str:
     return f"{answer} {note}"
 
 
-def _newest_missing(conn) -> Dict[str, datetime]:
-    """The chats whose newest message the bridge knows of but does not have, and when they were last active.
-
-    A phone keeps the newest message of a chat to itself when the chat is added. See closeGap in the bridge."""
-    if "last_id" not in {row[1] for row in conn.execute("PRAGMA main.table_info(chats)")}:
+def _missing(conn) -> Dict[str, List[Tuple[datetime, bool]]]:
+    """What the bridge asked the phone for after a chat was added and does not have: when each message was
+    written, and whether it is the newest of the chat. See catchUp in the bridge."""
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'passed_over'").fetchone():
         return {}  # an older bridge
-    return {jid: _when(at) for jid, at in conn.execute(
-        "SELECT jid, last_message_time FROM chats WHERE last_id IS NOT NULL AND last_message_time IS NOT NULL "
-        "AND NOT EXISTS (SELECT 1 FROM messages WHERE id = last_id) "
-        "AND EXISTS (SELECT 1 FROM messages WHERE chat_jid = jid)")}  # without any, they are all on their way
+    missing: Dict[str, List[Tuple[datetime, bool]]] = {}
+    for jid, at, newest in conn.execute(
+            "SELECT chat_jid, at, at >= (SELECT MAX(CAST(strftime('%s', timestamp) AS INTEGER)) FROM messages WHERE chat_jid = p.chat_jid) "
+            "FROM main.passed_over p WHERE NOT deleted AND chat_jid IN (SELECT jid FROM chats) "
+            "AND NOT EXISTS (SELECT 1 FROM messages WHERE id = p.id) "
+            "AND EXISTS (SELECT 1 FROM messages WHERE chat_jid = p.chat_jid) ORDER BY at"):  # without any, they are all on their way
+        missing.setdefault(jid, []).append((datetime.fromtimestamp(at).astimezone(), bool(newest)))
+    return missing
 
 
-def _newest_note(at: datetime) -> str:
-    return (f"The newest message of this chat is not here yet. The chat was last active at {at:%Y-%m-%d %H:%M}. "
-            "The phone sends that message only once something new is written in the chat, by the user or somebody else. "
-            "Tell the user, and do not take an older message for the newest.")
+def _newest_missing(conn) -> Dict[str, List[Tuple[datetime, bool]]]:
+    """Only these make the message that the bridge has a wrong answer to what the last one is."""
+    return {jid: [m for m in found if m[1]] for jid, found in _missing(conn).items() if found[-1][1]}
 
 
-def newest_note(jid: str, after: float = 0, before: float = float("inf")) -> Optional[str]:
-    """What an answer about this chat has to add if its newest message is missing, and would be in that time."""
+def _missing_note(found: List[Tuple[datetime, bool]]) -> str:
+    said = []
+    for newest in (False, True):
+        times = [at for at, is_newest in found if is_newest == newest]
+        if not times:
+            continue
+        when = f"from {times[0]:%Y-%m-%d %H:%M}" + (f" to {times[-1]:%Y-%m-%d %H:%M}" if len(times) > 1 else "")
+        if newest:
+            what, are = ("The newest message", "is") if len(times) == 1 else (f"The newest {len(times)} messages", "are")
+            said.append(f"{what} of this chat, {when}, {are} not here yet. The phone has to be online for that, and sometimes somebody "
+                        "has to write in the chat again. Tell the user, and do not take an older message for the newest.")
+        else:
+            said.append(f"{len(times)} {'message' if len(times) == 1 else 'messages'} of this chat, {when}, did not come from the phone.")
+    return " ".join(said)
+
+
+def missing_note(jid: str, after: float = 0, before: float = float("inf")) -> Optional[str]:
+    """What an answer about this chat has to add if messages of that time are missing."""
     conn = connect()
     try:
-        missing = _newest_missing(conn)
+        missing = _missing(conn)
     finally:
         conn.close()
-    at = max((missing[j] for j in person_jids(jid) if j in missing), default=None) if missing else None
-    return _newest_note(at) if at and after <= at.timestamp() < before else None
+    found = sorted(m for j in person_jids(jid) for m in missing.get(j, []) if after <= m[0].timestamp() < before) if missing else []
+    return _missing_note(found) if found else None
 
 
 CHOOSE = r".\whatsapp-bridge chats" if os.name == "nt" else "./whatsapp-bridge chats"
@@ -587,7 +605,7 @@ def list_messages(
             result.append(message)
             
         of = chat_jid or sender_phone_number
-        note = newest_note(of, after_dt.timestamp() if after else 0, before_dt.timestamp() if before else float("inf")) if of and not page else None
+        note = missing_note(of, after_dt.timestamp() if after else 0, before_dt.timestamp() if before else float("inf")) if of and not page else None
         if not result:
             return "\n".join(filter(None, (nothing("No messages to display.", chat_jid), note)))
 
@@ -844,12 +862,12 @@ def list_chats(
             conn.close()
 
 
-def _fitting_chats(rows, limit: int, offset: int, missing: Dict[str, datetime]) -> List[Union[Chat, str]]:
+def _fitting_chats(rows, limit: int, offset: int, missing: Dict[str, List[Tuple[datetime, bool]]]) -> List[Union[Chat, str]]:
     """The chats that fit in one answer, and a last line on how to get the rest."""
     chats, used = [], 0
     for chat_data in rows[:min(limit, MAX_ROWS)]:
         if chat_data[0] in missing:
-            chat_data = (*chat_data[:3], _newest_note(missing[chat_data[0]]), None, None, None, None, None)
+            chat_data = (*chat_data[:3], _missing_note(missing[chat_data[0]]), None, None, None, None, None)
         last_message = _brief(*chat_data[3:7])
         used += 200 + len(chat_data[1] or "") + len(last_message or "")
         if chats and used > ANSWER_LIMIT:
@@ -1006,7 +1024,7 @@ def get_last_interaction(jid: str) -> str:
             status=msg_data[8]
         )
 
-        return format_message(message) + (newest_note(jid, message.timestamp.timestamp()) or "")
+        return format_message(message) + (missing_note(jid, message.timestamp.timestamp()) or "")
 
     except sqlite3.Error as e:
         # Surface DB errors instead of masquerading as "no interaction found".
@@ -1042,7 +1060,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
             """, jids)
             last, missing = cursor.fetchone(), _newest_missing(conn)
             if missing.keys() & set(jids):
-                chat.last_message = _newest_note(max(missing[j] for j in jids if j in missing))
+                chat.last_message = _missing_note(max((missing[j] for j in jids if j in missing), key=lambda found: found[-1]))
             elif last:
                 chat.last_message, chat.last_sender, chat.last_is_from_me = _brief(*last[:4]), last[4], last[5]
                 chat.last_sender_name = _name_of(*last[4:6])

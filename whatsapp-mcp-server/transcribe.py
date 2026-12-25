@@ -181,6 +181,6 @@ def transcribe_chat(chat_jid, limit=50, language=None):
     answer = {"success": True, "pending_found": len(keys), **transcribe_messages(keys, language)}
     if not _query(f"SELECT 1 FROM messages WHERE chat_jid IN ({','.join('?' * len(jids))}) LIMIT 1", jids):
         answer["notes"] = [*answer["notes"], whatsapp.nothing("No messages of this chat.", chat_jid)]
-    elif note := whatsapp.newest_note(chat_jid):  # it may be a voice note
+    elif note := whatsapp.missing_note(chat_jid):  # it may be a voice note
         answer["notes"] = [*answer["notes"], note]
     return answer

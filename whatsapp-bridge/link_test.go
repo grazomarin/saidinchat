@@ -349,13 +349,14 @@ func TestTheTerminalIsQuietWhileLinking(t *testing.T) {
 }
 
 // WhatsApp often hangs up first, for example right after a phone has agreed.
-func TestAConnectionThatIsClosingAnywayIsNotWorthAWarning(t *testing.T) {
+func TestWhatNobodyHasToKnowIsNotWorthAWarning(t *testing.T) {
 	said := captureStdout(t, func() {
 		logger := safeLogger{consoleLogger{waLog.Stdout("Client", "INFO", false)}}.Sub("Socket")
 		logger.Warnf("Error sending close to websocket: %v", errors.New("failed to close WebSocket: EOF"))
+		logger.Warnf("Missing response in item #%d of response to %s", 1, "ID")
 		logger.Warnf("Something else: %v", errors.New("synthetic"))
 	})
-	if strings.Contains(said, "websocket") || !strings.Contains(said, "Something else: synthetic") {
+	if strings.Contains(said, "websocket") || strings.Contains(said, "Missing") || !strings.Contains(said, "Something else: synthetic") {
 		t.Errorf("said %q", said)
 	}
 }

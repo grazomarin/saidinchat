@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,8 +20,11 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -321,7 +325,8 @@ func TestAChatThatIsAddedLaterAsksThePhoneForItsMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	share(t, store, clientChat, teamChat)
-	want := []string{"SECOND in " + teamChat.String() + " by " + clientChat.String(), "50 before SECOND in " + teamChat.String()}
+	want := []string{"SECOND in " + teamChat.String() + " by " + clientChat.String(), "FIRST in " + teamChat.String() + " by " + clientChat.String(), "FIRST in " + teamChat.String() + " by " + clientChat.User + "@s.whatsapp.net",
+		"50 before SECOND in " + teamChat.String()}
 	if ask(); !slices.Equal(asked, want) {
 		t.Errorf("asked for %q, want %q", asked, want)
 	}
@@ -342,13 +347,227 @@ func TestAChatThatIsAddedLaterAsksThePhoneForItsMessages(t *testing.T) {
 	if err := catchUp(context.Background(), client, store, func(context.Context, *waE2E.Message) error { return offline }); !errors.Is(err, offline) {
 		t.Errorf("catchUp: %v", err)
 	}
-	if ask(); len(asked) != 2 {
+	if ask(); !slices.Equal(asked, want) {
 		t.Errorf("asked for %q after the failure", asked)
 	}
 }
 
-// The phone sends what came before a message, and not the message itself. So the newest one from
-// before a chat was added comes only when there is a newer one to ask with.
+// thePhone answers like a real one. Tried on 25 December 2026: the history holds what is older than
+// the link and came before the given message, and only newer messages are sent again one by one.
+type thePhone struct {
+	t      *testing.T
+	client *whatsmeow.Client
+	store  *MessageStore
+	linked int // the minute, like those of the messages
+	chat   map[string]int
+	asleep bool
+}
+
+func (p *thePhone) history(kind waHistorySync.HistorySync_HistorySyncType, ids ...string) {
+	p.t.Helper()
+	var items []*waHistorySync.HistorySyncMsg
+	for _, id := range ids {
+		item := historyItem(id, clientChat, text("words of "+id))
+		item.Message.MessageTimestamp = proto.Uint64(uint64(p.when(id).Unix()))
+		items = append(items, item)
+	}
+	if err := handleHistorySync(p.client, p.store, &events.HistorySync{Data: &waHistorySync.HistorySync{SyncType: kind.Enum(),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(teamChat.String()), Messages: items}}}}, waLog.Noop); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p *thePhone) when(id string) time.Time {
+	return sentAt.Add(time.Duration(p.chat[id]) * time.Minute)
+}
+
+func (p *thePhone) live(id, resent string) {
+	p.t.Helper()
+	m := liveEvent(id, teamChat, clientChat, text("words of "+id))
+	m.Info.Timestamp, m.UnavailableRequestID = p.when(id), resent
+	if err := handleMessage(p.client, p.store, m, waLog.Noop); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// write is somebody who writes in the group n times, once a minute.
+func (p *thePhone) write(n int) (ids []string) {
+	for range n {
+		id := fmt.Sprintf("M%03d", len(p.chat))
+		p.chat[id] = len(p.chat)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (p *thePhone) answer(_ context.Context, m *waE2E.Message) error {
+	request := m.GetProtocolMessage().GetPeerDataOperationRequestMessage()
+	if p.asleep {
+		return nil
+	}
+	for _, one := range request.GetPlaceholderMessageResendRequest() {
+		if id := one.GetMessageKey().GetID(); p.chat[id] >= p.linked && one.GetMessageKey().GetParticipant() == clientChat.String() {
+			p.live(id, "REQUEST")
+		}
+	}
+	if before := request.GetHistorySyncOnDemandRequest(); before != nil {
+		var ids []string
+		for id, at := range p.chat {
+			if at < p.linked && at < p.chat[before.GetOldestMsgID()] {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		p.history(waHistorySync.HistorySync_ON_DEMAND, ids[max(0, len(ids)-int(before.GetOnDemandMsgCount())):]...)
+	}
+	return nil
+}
+
+func (p *thePhone) catchUp() {
+	p.t.Helper()
+	if err := catchUp(p.t.Context(), p.client, p.store, p.answer); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p *thePhone) stored() (ids []string) {
+	p.t.Helper()
+	rows, err := p.store.db.Query("SELECT id FROM messages WHERE chat_jid = ? AND content = 'words of ' || id ORDER BY id", teamChat.String())
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			p.t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestWhatComesOfAChatThatIsAddedLater(t *testing.T) {
+	for name, tc := range map[string]struct {
+		before, after int // how many messages there were before the link, and since
+		want          int // the last ones
+		next          int // and once somebody has written again
+	}{
+		"nothing new since the link":  {before: 10, want: 9, next: 11},
+		"some before, some since":     {before: 80, after: 20, want: 50, next: 51},
+		"few before, some since":      {before: 10, after: 20, want: 30, next: 31},
+		"only since the link":         {after: 20, want: 20, next: 21},
+		"more since than are noted":   {before: 80, after: 70, want: 50, next: 51},
+		"exactly as many as noted":    {before: 80, after: 50, want: 50, next: 51},
+		"nobody has ever written":     {next: 1},
+		"one since the link and none": {after: 1, want: 1, next: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: tc.before}
+			if err := p.store.decideLater(); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.store.StoreChat(teamChat.String(), "Team", sentAt.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			receive(t, p.client, p.store, "C", clientChat, text("x"))
+			if ids := p.write(tc.before); len(ids) > 0 {
+				p.history(waHistorySync.HistorySync_RECENT, ids...)
+			}
+			share(t, p.store, clientChat)
+			for _, id := range p.write(tc.after) {
+				p.live(id, "")
+			}
+			check := func(what string, want int) {
+				t.Helper()
+				all := slices.Sorted(maps.Keys(p.chat))
+				if got := p.stored(); !slices.Equal(got, all[len(all)-want:]) {
+					t.Errorf("%s: %d messages, %q to %q, want the last %d of %d", what, len(got), slices.Concat(got, []string{""})[0], slices.Concat([]string{""}, got)[len(got)], want, len(all))
+				}
+			}
+			if n := countRows(t, p.store, "SELECT COUNT(*) FROM passed_over"); n > noted {
+				t.Errorf("%d messages are noted", n)
+			}
+			share(t, p.store, clientChat, teamChat)
+			p.catchUp()
+			if tc.after == 0 && tc.before > 0 { // the newest one is missing
+				if got := p.stored(); len(got) != tc.want || got[tc.want-1] != fmt.Sprintf("M%03d", tc.want-1) {
+					t.Errorf("without the newest one: %q", got)
+				}
+			} else {
+				check("after the choice", tc.want)
+			}
+			p.live(p.write(1)[0], "")
+			p.catchUp()
+			check("after the next message", tc.next)
+		})
+	}
+}
+
+func TestAChatThatIsTakenOutAndAddedAgain(t *testing.T) {
+	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: 5}
+	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	p.history(waHistorySync.HistorySync_RECENT, p.write(5)...)
+	come := func(n int) {
+		for _, id := range p.write(n) {
+			p.live(id, "")
+		}
+	}
+	come(55)
+	share(t, p.store, clientChat, teamChat)
+	come(20)
+	share(t, p.store, clientChat)
+	come(5)
+	// The sender deletes two, and somebody else tries to delete one.
+	for id, by := range map[string]types.JID{"M082": clientChat, "M083": familyChat, "M070": clientChat} {
+		if err := handleMessage(p.client, p.store, liveEvent("DELETE"+id, teamChat, by, &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: &waCommon.MessageKey{ID: proto.String(id)}}}), waLog.Noop); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share(t, p.store, clientChat, teamChat)
+	p.asleep = true
+	p.catchUp()
+	come(1) // before the phone has answered
+	p.asleep = false
+	p.catchUp()
+	var want []string
+	for i := 36; i < 86; i++ {
+		if i != 82 && i != 70 {
+			want = append(want, fmt.Sprintf("M%03d", i))
+		}
+	}
+	if got := p.stored(); !slices.Equal(got, want) {
+		t.Errorf("stored %q\nwant %q", got, want)
+	}
+	if n := countRows(t, p.store, "SELECT COUNT(*) FROM passed_over WHERE NOT deleted AND id NOT IN (SELECT id FROM messages)"); n != 0 {
+		t.Errorf("%d messages count as missing", n)
+	}
+}
+
+func TestOlderMessagesOnRequest(t *testing.T) {
+	p := &thePhone{t: t, client: newTestClient(t), store: newTestStore(t), chat: map[string]int{}, linked: 10}
+	receive(t, p.client, p.store, "C", clientChat, text("x"))
+	old := p.write(10)
+	share(t, p.store, clientChat)
+	for _, id := range p.write(60) {
+		p.live(id, "")
+	}
+	share(t, p.store, clientChat, teamChat)
+	p.catchUp()
+	if got := p.stored(); len(got) != noted || got[0] != "M020" {
+		t.Fatalf("stored %q", got)
+	}
+	if err := p.store.wantOlder(teamChat.String()); err != nil {
+		t.Fatal(err)
+	}
+	p.history(waHistorySync.HistorySync_ON_DEMAND, old...)
+	if got := p.stored(); len(got) != noted+len(old) {
+		t.Errorf("%d messages after somebody asked for older ones", len(got))
+	}
+}
+
+// The newest message comes only when there is a newer one to ask with, see catchUp.
 func TestTheNewestMessageComesWithTheNextOne(t *testing.T) {
 	store, client := newTestStore(t), newTestClient(t)
 	receive(t, client, store, "C", clientChat, text("x"))
@@ -382,7 +601,7 @@ func TestTheNewestMessageComesWithTheNextOne(t *testing.T) {
 		t.Errorf("a reaction cannot be asked with: %q", got)
 	}
 	arrives("NEXT", 2, text("y"))
-	if got := asked(); !slices.Equal(got, []string{"NEXT"}) {
+	if got := asked(); !slices.Equal(got, []string{"itself", "NEXT"}) {
 		t.Errorf("after the next message: %q", got)
 	}
 	arrives("LATER", 3, text("z"))
@@ -417,14 +636,14 @@ func TestTheNewestMessageComesWithTheNextOne(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := asked(); !slices.Equal(got, []string{"SENT"}) {
+	if got := asked(); !slices.Equal(got, []string{"itself", "SENT"}) {
 		t.Errorf("after a message of mine: %q", got)
 	}
 
 	// Somebody may take the chat out just when a message has come.
 	share(t, store, clientChat, familyChat)
 	share(t, store, clientChat)
-	if gap, err := store.closeGap(familyChat, noTwin, "X", familyChat.String(), false); gap || err != nil {
+	if gap, err := store.closeGap(familyChat, noTwin, passedOver{"X", familyChat.String(), false, sentAt.Add(2 * time.Hour)}); gap || err != nil {
 		t.Errorf("asks for a chat that is not shared: %v, %v", gap, err)
 	}
 }
