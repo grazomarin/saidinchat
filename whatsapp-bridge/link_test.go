@@ -2335,7 +2335,7 @@ func TestLinkingInTheTerminal(t *testing.T) {
 		wantSaid(lt.T, lt.since(&mark), "\nLinked, number ending in 2890.\n", clearLine+"1 chat, 1 message so far")
 		sendEvent(lt.client(-1), liveEvent("M", sentChat, sentChat, text("x")))
 		time.Sleep(time.Second)
-		if said := lt.since(&mark); said != clearLine+"1 chat, 2 messages so far" {
+		if said := lt.since(&mark); said != clearLine+"1 chat, 2 messages so far. Leave this running." {
 			lt.Errorf("said %q", said)
 		}
 		syncHistory(lt.client(-1), lt.store, sentChat, historyItem("H", types.EmptyJID, text("a")))

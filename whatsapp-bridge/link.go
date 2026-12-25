@@ -2207,7 +2207,7 @@ func (f *linkFront) showLinked(state, last linkState) {
 		terminal.print("%s is connected.\n", state.Agent)
 	}
 	if state.Messages != nil && *state.Messages > 0 {
-		terminal.progress(counted(*state.ChatCount, "chat") + ", " + counted(*state.Messages, "message") + " so far")
+		terminal.progress(counted(*state.ChatCount, "chat") + ", " + counted(*state.Messages, "message") + " so far. Leave this running.")
 	}
 }
 

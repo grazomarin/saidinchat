@@ -116,7 +116,7 @@ The bridge has to keep running to receive new messages, so you'll probably want 
 
 You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers what each chat is called and which message was the last one, but not what it says, so that you can still add the chat later.
 
-If you change your mind, just tell your agent, for example "share the chat with Nora, too". It opens the same list in your browser with that chat already ticked, and you confirm it there. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands or use your browser could get around that, so keep an eye on what it does.
+If you want to add a chat later, just ask your agent about it, for example "What did Nora write last?". It tells you that it doesn't get that chat and offers to add it. If you say yes, the same list opens in your browser with that chat already ticked, and you confirm it there. You can also say "I want to add another chat to saidinchat", or that you want to take one out. Your agent can only ask, it doesn't get to pick. An agent that's allowed to run commands or use your browser could get around that, so keep an eye on what it does.
 
 You can also open the list yourself. Run this in the `whatsapp-bridge` folder, and the bridge can keep running while you do it:
 
@@ -154,7 +154,7 @@ You don't have to call these yourself. You ask in plain words, and your agent pi
 | `search_contacts` | finds people by name or number. If you share all chats, also those you have no chat with | "Do I have Nora's number?" |
 | `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction` | finds where and when you last talked to someone | "When did I last talk to Nora?" |
 | `get_message_context` | shows what was said before and after a message | "What was that about?" |
-| `choose_chats` | opens the list in your browser where you pick the chats it gets | "Share the chat with Nora, too." |
+| `choose_chats` | opens the list in your browser where you pick the chats it gets | "I want to add another chat to saidinchat." |
 | `transcribe_message`, `transcribe_chat` | transcribes voice notes only | "Transcribe the last voice note from Nora." |
 | `download_media` | saves a photo, video or document and returns its path | "Save the PDF that Nora sent." |
 | `send_message`, `send_file`, `send_audio_message` | sends. They're left out with `WHATSAPP_READ_ONLY=1` | "Tell Nora that the new form is online." |

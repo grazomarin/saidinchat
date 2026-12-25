@@ -235,7 +235,7 @@ let agent = "claude";
 
 function commands() {
   if (!state.commands) return el(`<p class="note">Your agent needs one command. It’s in step 3 of the ${README}.</p>`);
-  const part = el(`<div class="agents"><div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><button class="copy" data-copy>Copy</button></div><div class="cmd"><code></code></div><p class="after">${AGENTS[agent][1](state.commands.shell || "a second terminal")}</p>`);
+  const part = el(`<div class="agents"><div class="tabs" role="group" aria-label="Your agent">${Object.keys(AGENTS).map(k => `<button data-agent="${k}" aria-pressed="${k === agent}">${AGENTS[k][0]}</button>`).join("")}</div><button class="copy" data-copy>Copy</button></div><div class="cmd"><code></code></div><p class="after">${AGENTS[agent][1](state.commands.shell || "a second terminal")} Leave the bridge running in its terminal.</p>`);
   // Lines break between words only, not after the dashes of an option.
   for (const [i, line] of state.commands[agent].split("\n").entries()) {
     if (i) $("code", part).append("\n");
