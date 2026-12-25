@@ -370,7 +370,7 @@ func TestWhichChatsAnAgentMeans(t *testing.T) {
 	}
 	c := &chooser{load: func() (sharingList, error) {
 		list := sharingList{Mode: shareChosen}
-		for i, name := range []string{"Nora ❤", "Nora", "Book club", "Book club", "+4915550110004", "Olá", "2026", "Mia"} {
+		for i, name := range []string{"Nora ❤", "Nora", "Book club", "Book club", "+4915550110004", "Olá", "2026", "Mia", "Nora (bike shop)"} {
 			list.Chats = append(list.Chats, sharedChat{JIDs: []string{fmt.Sprintf("4915550110%03d@s.whatsapp.net", i)}, Name: name, Shared: name == "Olá"})
 		}
 		list.Chats[2].JIDs = []string{"1203630001@g.us"}
@@ -386,7 +386,7 @@ func TestWhichChatsAnAgentMeans(t *testing.T) {
 		"2026":              {Sure: []int{7}},
 		"ola":               {}, // is shared
 		"nora ❤":            {Sure: []int{1}},
-		"nora":              {Fitting: []int{2, 1}, Unclear: 1}, // somebody else may have taken the name
+		"nora":              {Fitting: []int{2, 1, 9}, Unclear: 1}, // somebody else may have taken the name
 		"book club":         {Fitting: []int{3, 4}, Unclear: 1},
 		"nobody":            {Missing: 1},
 		"\u0301":            {},
@@ -401,7 +401,7 @@ func TestWhichChatsAnAgentMeans(t *testing.T) {
 	}
 	c.wishes = wished{}
 	c.wish(askedNames([]string{"mia", "MIA", hidden, "nora", "nora ❤", "nobody", "no one"}), twin)
-	if got, want := c.picks().Wishes, (wished{Sure: []int{8, 1}, Fitting: []int{2, 1}, Unclear: 1, Missing: 2}); !reflect.DeepEqual(got, want) {
+	if got, want := c.picks().Wishes, (wished{Sure: []int{8, 1}, Fitting: []int{2, 1, 9}, Unclear: 1, Missing: 2}); !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v, want %+v", got, want)
 	}
 	c.wishes, c.list.Mode = wished{}, shareAll
