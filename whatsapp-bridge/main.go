@@ -706,7 +706,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, fmt.Sprintf("Not sent: %v", err)
 	}
 	if !shared {
-		return false, messageStore.whyNotSent(recipientJID, client.Store.GetAltJID)
+		return false, notShared(runtime.GOOS)
 	}
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
@@ -1913,7 +1913,12 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 			return
 		}
 		defer messageStore.done()
-		if !strings.HasPrefix(r.URL.Path, "/api/sharing") && client.Store.ID != nil && messageStore.sharingMode() == shareAsking {
+		sharing := strings.HasPrefix(r.URL.Path, "/api/sharing")
+		if sharing && client.Store.ID == nil {
+			http.Error(w, "The bridge is not linked to WhatsApp. Link it first", http.StatusServiceUnavailable)
+			return
+		}
+		if !sharing && client.Store.ID != nil && messageStore.sharingMode() == shareAsking {
 			http.Error(w, "No chats are shared yet. "+offerTheList(runtime.GOOS), http.StatusForbidden)
 			return
 		}

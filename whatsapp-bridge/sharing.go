@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -560,16 +559,10 @@ func catchUpNow(client *whatsmeow.Client, store *MessageStore) {
 	})
 }
 
-// whyNotSent is for the agent, which tells the user.
-func (store *MessageStore) whyNotSent(chat types.JID, twin twinOf) string {
-	other, _ := otherID(chat.String(), twin)
-	var known bool
-	store.db.QueryRow("SELECT EXISTS (SELECT 1 FROM chats WHERE jid IN (?, ?))", chat.String(), other).Scan(&known)
-	if !known {
-		return "Not sent. The user has chosen which chats you get, and there is no chat with this recipient yet. " +
-			"The user has to write the first message on the phone, and can then add the chat. " + offerTheList(runtime.GOOS)
-	}
-	return "Not sent. The user does not share this chat with you. " + offerTheList(runtime.GOOS)
+// notShared is for the agent, which tells the user. It does not say whether there is such a chat.
+func notShared(goos string) string {
+	return "Not sent. The user does not share a chat with this recipient with you. " + offerTheList(goos) +
+		". If there is no such chat yet, the user has to write the first message on the phone."
 }
 
 // offerTheList is for the agent, as OPEN_LIST in whatsapp.py.

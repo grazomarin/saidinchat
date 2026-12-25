@@ -133,13 +133,16 @@ class Sharing(unittest.TestCase):
     def test_the_agent_can_open_the_list(self):
         for status, said, expected in (
                 (200, {"result": "open"}, "has not chosen yet"),
+                (200, {"result": "open", "unmarked": True}, "not marked in it"),
                 (200, {"result": "closed"}, "nothing has changed"),
+                (200, {"result": "enough"}, "do not ask for it again"),
                 (200, {"result": "no browser"}, "whatsapp-bridge chats"),
                 (200, {"result": "chosen", "shared": 1}, "shares 1 chat with you now."),
                 (200, {"result": "chosen", "shared": 3, "added": True}, "3 chats with you now. The phone sends"),
                 (200, {"result": "chosen"}, "all chats, new ones too"),
                 (404, "404 page not found", "older version"),
                 (401, "Unauthorized", "WHATSAPP_STORE"),
+                (503, "The bridge is being stopped", "did not work: The bridge is being stopped"),
                 (500, "There are no chats yet", "There are no chats yet")):
             answer = requests.Response()
             answer.status_code, answer._content = status, (said if isinstance(said, str) else json.dumps(said)).encode()

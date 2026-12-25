@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -93,6 +94,36 @@ func TestChoosingChatsRightAfterLinking(t *testing.T) {
 			lt.Errorf("after keeping it: %+v", state)
 		}
 	})
+}
+
+// An agent of before may open its own page meanwhile, or somebody runs the command.
+func TestTheLinkingPageFollowsAChoiceMadeElsewhere(t *testing.T) {
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		lt.agree(lt.client(-1), myPhone)
+		sendEvent(lt.client(-1), &events.Connected{})
+		lt.arrives()
+		lt.want(stepChoose)
+		share(lt.T, lt.store, clientChat)
+		time.Sleep(2 * time.Second)
+		if state := lt.want(stepLinked); state.Shared == nil || *state.Shared != 1 {
+			lt.Errorf("%+v", state)
+		}
+	})
+}
+
+func TestTheTerminalFollowsAChoiceMadeElsewhere(t *testing.T) {
+	list := []pick{{ID: 1, On: true}, {ID: 2, On: true}, {ID: 3}, {ID: 4}}
+	front := &linkFront{chats: func() pickList { return pickList{Chats: slices.Clone(list)} }, picked: []int{1, 2}}
+	front.list()
+	front.picked = []int{1, 4} // somebody has typed 2 and 4
+	list[0].On, list[2].On = false, true
+	if front.list(); !slices.Equal(front.picked, []int{4, 3}) {
+		t.Errorf("%v", front.picked)
+	}
+	if front.list(); !slices.Equal(front.picked, []int{4, 3}) {
+		t.Errorf("then %v", front.picked)
+	}
 }
 
 // Linking again after a logout must not ask again.
@@ -206,7 +237,7 @@ func TestThePageGetsTheListWithoutTheIDsOfWhatsApp(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		page.ServeHTTP(w, r)
-		want := `{"asking":true,"all":false,"chats":[{"id":1,"name":"<b>Nora</b>","group":false,"last":5,"on":true,"messages":2}]}` + "\n"
+		want := `{"asking":true,"all":false,"chats":[{"id":1,"name":"<b>Nora</b>","group":false,"last":5,"on":true,"messages":2}],"wishes":{}}` + "\n"
 		if known && w.Body.String() != want || !known && w.Code != 403 {
 			t.Errorf("signed in %v: %d %s", known, w.Code, w.Body)
 		}

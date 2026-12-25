@@ -354,13 +354,6 @@ func (b *linkBoard) unasked() time.Duration {
 	return time.Since(b.lastAsked)
 }
 
-// expectPage counts unasked from now, because the browser has yet to load the page.
-func (b *linkBoard) expectPage() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.lastAsked = time.Now()
-}
-
 func (b *linkBoard) deliver(version int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1847,6 +1840,10 @@ func (v *linkView) update() {
 	if state.Step != stepLinked && state.Step != stepChoose {
 		return // unlinking has begun
 	}
+	if state.Step == stepChoose && !state.CanKeep && v.store.sharingMode() != shareAsking {
+		v.enter(stepLinked) // somebody has chosen on the page of an agent, or with the command
+		return
+	}
 	v.count(&state)
 	if agent := lastAgent.Load(); agent != nil {
 		state.Agent = *agent
@@ -1977,12 +1974,13 @@ type linkFront struct {
 	height int      // in lines, to draw over it
 	last   linkState
 
-	welcomed bool       // it was said which account is linked
-	listed   bool       // the chats
-	picked   []int      // of them
-	every    bool       // all are picked, and new ones
-	gone     func()     // ends the command for choosing chats once nobody can type any more
-	sure     *linkOrder // waits for a yes
+	welcomed bool         // it was said which account is linked
+	listed   bool         // the chats
+	picked   []int        // of them
+	every    bool         // all are picked, and new ones
+	on       map[int]bool // which chats were shared when the list was last read
+	gone     func()       // ends the command for choosing chats once nobody can type any more
+	sure     *linkOrder   // waits for a yes
 }
 
 // greet comes before anything that the linker has to say.

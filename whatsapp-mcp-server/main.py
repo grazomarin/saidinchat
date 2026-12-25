@@ -385,8 +385,8 @@ def choose_chats(add: Optional[List[str]] = None) -> str:
     choose, on the page that opens. This waits up to 45 seconds for that, and then says so.
 
     Args:
-        add: Names or phone numbers of chats that the user wants to add. They come first in the list, and
-            the user still has to confirm them. The answer does not say whether there are such chats.
+        add: Names or phone numbers of all chats that the user wants to add, 20 at most. They come first in
+            the list, and the user still has to confirm them. The answer does not say whether there are such chats.
     """
     return whatsapp_choose_chats(add)
 

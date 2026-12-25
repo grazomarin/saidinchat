@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -637,8 +638,9 @@ func TestTheAgentHearsWhyItCannotSend(t *testing.T) {
 	receive(t, client, store, "C", clientChat, text("x"))
 	receive(t, client, store, "F", familyChat, text("x"))
 	share(t, store, clientChat)
-	for recipient, says := range map[string]string{familyChat.String(): "does not share this chat with you", "15550109999": "write the first message on the phone"} {
-		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || !strings.Contains(said, says) || !strings.Contains(said, "whatsapp-bridge chats") {
+	for _, recipient := range []string{familyChat.String(), "15550109999"} { // it must not hear which of them exists
+		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || said != notShared(runtime.GOOS) ||
+			!strings.Contains(said, "whatsapp-bridge chats") || !strings.Contains(said, "write the first message on the phone") {
 			t.Errorf("%s: %q", recipient, said)
 		}
 	}

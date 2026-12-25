@@ -1094,7 +1094,7 @@ def choose_chats(add: Optional[List[str]] = None, wait: int = 45) -> str:
     if response.status_code == 404:
         return "The list did not open, because the bridge that is running is an older version. The user has to update it and start it again."
     if response.status_code != 200:
-        return f"The list did not open: {response.text.strip()[:300]}"
+        return f"That did not work: {response.text.strip()[:300]}"
     said = response.json()
     if said["result"] == "chosen":
         shared = said.get("shared")
@@ -1102,9 +1102,12 @@ def choose_chats(add: Optional[List[str]] = None, wait: int = 45) -> str:
         return f"The user has chosen, and shares {now} with you now." + (
             " The phone sends the last messages of the added chats, which can take a minute." if said.get("added") else "")
     return {
-        "closed": "The user closed the list, and nothing has changed.",
+        "closed": "The list has been closed, and nothing has changed. Do not open it again unless the user asks for it.",
+        "enough": "The list did not open. It has been closed several times in the last minutes without a change, so do not ask for it again. "
+                  f"The user can open it with this in the whatsapp-bridge folder: {CHOOSE}",
         "no browser": f"The bridge cannot open a browser here. {by_hand}",
-    }.get(said["result"], "The list is open in the user's browser, and the user has not chosen yet. Ask the user to tell you when it is done.")
+    }.get(said["result"], "The list is open in the user's browser, and the user has not chosen yet. Ask the user to tell you when it is done."
+          + (" It was open already, so what you ask for now is not marked in it. The user can find it with the search there." if said.get("unmarked") else ""))
 
 
 def _send(payload, seconds) -> Tuple[bool, str]:

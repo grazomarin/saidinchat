@@ -26,6 +26,7 @@ a { color: inherit; text-underline-offset: 3px }
 h1 { font: 700 clamp(32px, 4.4vw, 60px)/1.08 "Page head", "Page", sans-serif; letter-spacing: -.015em; text-wrap: balance; margin-top: -.12em }
 h1:focus { outline: 0 }
 .lead, .note, .after { text-wrap: pretty }
+.lead b { font-weight: 600; color: var(--ink) }
 .lead { font-size: 19px; margin: 14px 0 24px; color: var(--soft); max-width: 29em }
 .notice { max-width: 33em; margin: 16px 0 0; padding-left: 14px; border-left: 3px solid var(--accent); overflow-wrap: anywhere }
 .steps { list-style: none; padding: 0; margin: 26px 0 30px; display: grid; gap: 14px; font-size: clamp(19px, 1.75vw, 24px); line-height: 1.4; counter-reset: n }
@@ -133,6 +134,7 @@ html:has([data-view=choose]) { scroll-padding-bottom: 110px }
 .foot .bad { color: #a32c05 }
 .sum button { font-size: 15px }
 @media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr auto } .find { width: 100%; margin-top: 18px } .chats { grid-row: 3 } .foot { grid-row: 4 } }
+@media (max-height: 560px) { .app[data-view=choose] .stage { padding-top: 12px } .app[data-view=choose] h1 { font-size: 26px } .app[data-view=choose] .lead { font-size: 17px; margin-top: 4px } .find { margin-top: 10px } .chats { padding: 12px 0 } .foot { padding: 8px 0 10px } .foot .main { padding-block: 8px } }
 
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }
@@ -260,7 +262,7 @@ const day = seconds => { const date = new Date(seconds * 1000), old = date.getFu
 let picks = null; // the list from the bridge: chats by id, what is picked, and whether that is everything
 
 function chooser() {
-  picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), asked: new Set(), all: false, asking: true };
+  picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), all: false, asking: true };
   return el(`<div class="find">${GLASS}<input type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off"></div><div class="foot"><button class="main" data-share></button><button class="quiet" data-every></button><button class="quiet" data-do="keep" hidden>Keep it as it was</button><p role="status"></p></div><ul class="chats"></ul>`);
 }
 
@@ -277,8 +279,9 @@ async function listChats() {
     return setTimeout(() => mine === picks && state.step === "choose" && listChats(), 1000);
   }
   mine.asking = answer.asking;
-  if (first) mine.all = answer.all;
+  if (mine.given !== answer.all) mine.given = mine.all = answer.all;
   const fresh = [];
+  let elsewhere = false; // somebody has chosen on another page or in the terminal
   for (const chat of answer.chats) {
     for (const old of chat.also || []) { // two rows turned out to be one person
       if (mine.on.delete(old)) mine.on.add(chat.id);
@@ -287,6 +290,10 @@ async function listChats() {
       mine.chats.delete(old);
     }
     const known = mine.rows.get(chat.id);
+    if (known && mine.chats.get(chat.id).on !== chat.on && !mine.all) {
+      elsewhere = true;
+      chat.on ? mine.on.add(chat.id) : mine.on.delete(chat.id);
+    }
     if (known) $("input", known).checked = mine.on.has(chat.id);
     if (!known) {
       if (chat.on && !answer.asking || mine.all) mine.on.add(chat.id);
@@ -301,27 +308,28 @@ async function listChats() {
     $("i", mine.rows.get(chat.id)).textContent = day(chat.last);
   }
   $(".chats").append(...fresh);
-  suggest(mine, answer.asked || []);
+  if (first) suggest(mine, answer.wishes);
+  if (elsewhere) $("dialog[open] [data-share]")?.closest("dialog").close(); // it asks about another choice
   sift();
   countPicks();
 }
 
-// What an agent asks for comes first. It is ticked if only one chat can be meant, and somebody
-// who takes the tick away again has decided.
 const inWords = names => new Intl.ListFormat("en-GB").format(names);
-function suggest(mine, asked) {
-  const fresh = asked.filter(({ name }) => !mine.asked.has(name));
-  if (!fresh.length) return;
-  for (const { name, ids } of fresh) {
-    mine.asked.add(name);
-    if (ids.length === 1) mine.on.add(ids[0]), $("input", mine.rows.get(ids[0])).checked = true;
-  }
-  $(".chats").prepend(...new Set(fresh.flatMap(({ ids }) => ids.map(id => mine.rows.get(id)))));
-  scrollTo(0, 0);
-  const names = hit => asked.filter(({ ids }) => hit(ids)).map(({ name, ids }) => ids.length === 1 ? mine.chats.get(ids[0]).name : `“${name}”`);
-  const one = names(ids => ids.length === 1 && !mine.chats.get(ids[0]).on), several = names(ids => ids.length > 1), none = names(ids => !ids.length);
-  const said = [one.length && `Your agent asks for ${inWords(one)}.`, several.length && `More than one chat matches ${inWords(several)}.`, none.length && `No chat matches ${inWords(none)}.`].filter(Boolean).join(" ");
-  if (said) $(".lead").textContent = said;
+const upToThree = names => names.length > 4 ? [...names.slice(0, 3), `${names.length - 3} more`] : names;
+
+// What an agent asks for comes first, and is ticked if only one chat can be meant. This happens
+// once, before anybody sees the list, and the agent's own words are never on the page.
+function suggest(mine, { sure = [], fitting = [], unclear = 0, missing = 0 }) {
+  for (const id of sure) mine.on.add(id), $("input", mine.rows.get(id)).checked = true;
+  $(".chats").prepend(...new Set([...sure, ...fitting].map(id => mine.rows.get(id))));
+  const names = [...new Set(sure.map(id => mine.chats.get(id).name))].map(name => [...name].length > 28 ? [...name].slice(0, 27).join("").trimEnd() + "…" : name);
+  const said = [], shown = upToThree(names);
+  if (names.length) said.push("Your agent asks for ", ...new Intl.ListFormat("en-GB").formatToParts(shown).map(({ type, value }) => names.includes(value) && type === "element" ? el(`<b dir="auto" data-t="name"></b>`, { name: value }) : value), shown.at(-1).endsWith("…") ? "" : ".");
+  if (unclear) said.push(names.length ? unclear === 1 ? " Another name fits several chats." : ` ${unclear} other names fit several chats.` : unclear === 1 ? "Your agent asks for a chat, but the name fits several." : `Your agent asks for ${unclear} chats, but each name fits several.`);
+  if (missing) said.push(said.length ? missing === 1 ? " One more isn’t in the list." : ` ${missing} more aren’t in the list.` : missing === 1 ? "The chat your agent asks for isn’t in the list." : `The ${missing} chats your agent asks for aren’t in the list.`);
+  if (!said.length) return;
+  if (mine.asking) $(".lead").append(" ", ...said);
+  else $(".lead").replaceChildren(...said);
 }
 
 function sift() {
@@ -387,6 +395,7 @@ function side() {
     case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
     case "gone":
       if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, ask your agent or run ./whatsapp-bridge chats.", ""];
+      if (s.was === "choose" && $(".app").dataset.step === "choose") return ["gonechoose", "This page has ended", "No chats are shared yet. To open the list again, ask your agent or run ./whatsapp-bridge chats.", ""];
       if (s.was === "choose") return ["gonechoose", s.over ? "This page has ended" : "The bridge has stopped", "Your account is linked, but no chats are shared yet. Go back to the terminal to choose them.", ""];
       if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
       if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
@@ -663,7 +672,7 @@ document.addEventListener("click", async event => {
   const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
   if (!button) return event.target === box && box.close();
   if ("share" in data) {
-    if (data.share !== "sure" && losing().messages) { const { names } = losing(), more = names.length - 3; box.replaceChildren(el(INFO.wipe(), { title: `Stop sharing ${names.length > 4 ? inWords([...names.slice(0, 3), `${more} more`]) : inWords(names)}?` })); return box.showModal() }
+    if (data.share !== "sure" && losing().messages) { const { names } = losing(); box.replaceChildren(el(INFO.wipe(), { title: `Stop sharing ${inWords(upToThree(names))}?` })); return box.showModal() }
     box.close();
     share();
   }

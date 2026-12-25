@@ -40,7 +40,7 @@ type chooser struct {
 	numbers map[string]int // by every id of a chat
 	merged  map[int]int    // the number of a chat that turned out to be the same person's, and the one it has now
 	version int
-	asked   []string // for by an agent, see suggest
+	wishes  wished // of an agent, see wish
 }
 
 // pickList is what the page gets.
@@ -48,8 +48,7 @@ type pickList struct {
 	Asking bool   `json:"asking"` // nobody has chosen yet
 	All    bool   `json:"all"`    // the agent gets all of them, and new ones
 	Chats  []pick `json:"chats"`
-
-	Asked []askedFor `json:"asked,omitempty"`
+	Wishes wished `json:"wishes"`
 }
 
 type pick struct {
@@ -116,10 +115,23 @@ func (c *chooser) picks() pickList {
 		slices.Sort(also)
 		picks.Chats = append(picks.Chats, pick{number, chat.Name, chat.Group, chat.Last.Unix(), chat.Shared, chat.Messages, also})
 	}
-	for _, name := range c.asked {
-		picks.Asked = append(picks.Asked, askedFor{name, c.meant(name)})
+	now := func(numbers []int) (list []int) {
+		for _, number := range numbers {
+			if number = cmp.Or(c.merged[number], number); !slices.Contains(list, number) {
+				list = append(list, number)
+			}
+		}
+		return list
 	}
+	picks.Wishes = wished{now(c.wishes.Sure), now(c.wishes.Fitting), c.wishes.Unclear, c.wishes.Missing}
 	return picks
+}
+
+// asking reports whether nobody has chosen yet.
+func (c *chooser) asking() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.list.Mode == shareAsking
 }
 
 // chosenNow is what a choice has led to.
@@ -239,10 +251,20 @@ func (f *linkFront) list() pickList {
 	if f.every {
 		f.picked = nil
 	}
+	before := f.on
+	f.on = map[int]bool{}
 	for _, chat := range list.Chats {
+		f.on[chat.ID] = chat.On
 		if f.every {
 			f.picked = append(f.picked, chat.ID)
 			continue
+		}
+		if was, known := before[chat.ID]; known && was != chat.On { // somebody has chosen on a page
+			if at := slices.Index(f.picked, chat.ID); at < 0 && chat.On {
+				f.picked = append(f.picked, chat.ID)
+			} else if at >= 0 && !chat.On {
+				f.picked = slices.Delete(f.picked, at, at+1)
+			}
 		}
 		for _, old := range chat.Also {
 			if at := slices.Index(f.picked, old); at >= 0 {
@@ -602,7 +624,7 @@ func noteVersion(board *linkBoard, choose *chooser) {
 	if version, err := choose.refresh(); err == nil {
 		board.change(func(s *linkState) {
 			if s.Step == stepChoose {
-				s.Picks = version
+				s.Picks, s.CanKeep = version, !choose.asking() // somebody may have chosen elsewhere
 			}
 		})
 	}

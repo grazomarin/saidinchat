@@ -255,6 +255,18 @@ func TestAStoreThatEndsWaitsForWhatStillUsesIt(t *testing.T) {
 	}
 }
 
+// After a logout the store still has its chats, while the bridge waits to be linked again.
+func TestNobodyChoosesChatsWithoutALink(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	receive(t, client, store, "C", clientChat, text("x"))
+	api := restHandler(newTestClientIn(t), store, testToken)
+	for _, path := range []string{"/api/sharing", "/api/sharing/page"} {
+		if code, said := postTo(t, api, path, `{"all":true,"add":["+4915550110004"]}`); code != http.StatusServiceUnavailable || !strings.Contains(said, "not linked") {
+			t.Errorf("%s: %d %s", path, code, said)
+		}
+	}
+}
+
 func TestTheAgentSaysItsName(t *testing.T) {
 	api := restHandler(newTestClient(t), newTestStore(t), testToken)
 	t.Cleanup(func() { lastAgent.Store(nil) })
