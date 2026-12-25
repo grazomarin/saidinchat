@@ -1,6 +1,6 @@
 # saidinchat
 
-Let your AI agent read your WhatsApp chats, including the voice notes, which get turned into text on your own computer.
+Let your AI agent read the WhatsApp chats you pick, including the voice notes, which get turned into text on your own computer.
 
 > [!WARNING]
 > **Heads up: this is an unofficial tool, and WhatsApp can ban accounts for using one.** WhatsApp and Meta didn't make it and have nothing to do with it. It links to your account the way WhatsApp Web does, but their rules don't allow unofficial clients. Please read [what to know first](#before-you-link-your-account) before you link yours.
@@ -32,7 +32,7 @@ This prints the chat from the picture and transcribes its three voice notes on y
 
 ## How it works
 
-There are two parts, and both run on your computer. The **bridge** connects to WhatsApp as a linked device, like WhatsApp Web, and saves your messages in a folder. The **MCP server** is the part your agent talks to. When you ask about a chat, it reads the messages from that folder and gives them to your agent in order, with the voice notes as text. It works with Claude, Codex, Cursor and other agents that support MCP, which is the common way to give an agent tools.
+There are two parts, and both run on your computer. The **bridge** connects to WhatsApp as a linked device, like WhatsApp Web, and saves the messages of the chats you pick in a folder. The **MCP server** is the part your agent talks to. When you ask about a chat, it reads the messages from that folder and gives them to your agent in order, with the voice notes as text. It works with Claude, Codex, Cursor and other agents that support MCP, which is the common way to give an agent tools.
 
 A voice note is transcribed the first time your agent reads it. The text is then saved next to the message, so it only has to be done once, and you can search for something that was only ever said out loud.
 
@@ -52,7 +52,7 @@ go build -o whatsapp-bridge .
 
 On Windows it's `go build -o whatsapp-bridge.exe .` and then `.\whatsapp-bridge.exe`. If you only want your agent to read, start the bridge with sending turned off. That's explained at the end of step 3.
 
-**2. Link your account.** A page with a QR code opens in your browser. On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan it. The page then shows whose account it is, and your chats as they come in. WhatsApp only sends part of your history, and that can take a few minutes, but you don't have to wait for it.
+**2. Link your account.** A page with a QR code opens in your browser. On your phone, open WhatsApp > **Linked devices** > **Link a device** and scan it. The page then shows whose account it is and asks which of your chats your agent can read. Only those stay on your computer. WhatsApp only sends part of your history, and that can take a few minutes, but you don't have to wait for it.
 
 If the computer has no browser, like a server, the bridge asks for your phone number in the terminal and gives you a code to type on your phone.
 
@@ -112,11 +112,25 @@ In PowerShell, run `$env:WHATSAPP_READ_ONLY = "1"` before you start the bridge. 
 
 The bridge has to keep running to receive new messages, so you'll probably want to [start it with your computer](docs/keep-it-running.md).
 
+## Choose what your agent can read
+
+You pick the chats once, right after linking. Your agent can only read those and only send to those. The messages of all other chats get deleted from your computer, and what comes in there later isn't saved either. The bridge just remembers the name of each chat and when it was last active, so that you can still find it in the list.
+
+If you change your mind, run this in the `whatsapp-bridge` folder. It opens the same list again, and the bridge can keep running while you do it:
+
+```bash
+./whatsapp-bridge chats
+```
+
+On Windows it's `.\whatsapp-bridge.exe chats`. When you add a chat, the bridge asks your phone for its last messages, so your phone has to be online for that. When you take one out, its messages get deleted from your computer, but they stay on your phone.
+
+You can also share everything, including the chats that start later. That's what **Pick all** does.
+
 ## Before you link your account
 
 WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. Most of the bans that people report came after bulk messages, messages to strangers or automation on a new number, but some people say they got locked out after only linking. So don't link a number you can't afford to lose.
 
-Your agent sees the messages it reads, and so does the company behind its model. That includes what other people wrote to you.
+Your agent sees the messages it reads, and so does the company behind its model. That includes what other people wrote to you, so only [pick the chats](#choose-what-your-agent-can-read) where you're fine with that.
 
 Anyone who can message you could also try to put instructions for your agent into a message, and nobody has fully solved that yet. If you only want to read, turn every kind of sending off, which is one of the options under [step 3](#install). If you do want to send, have your agent ask you before it does.
 
@@ -132,8 +146,8 @@ You don't have to call these yourself. You ask in plain words, and your agent pi
 |---|---|---|
 | `read_chat` | reads one chat for a day or a time range, oldest first, with voice notes as text | "What did we decide in the backend group this week?" |
 | `list_messages` | searches messages, captions and transcripts by person, chat and time | "Find the voice note where Nora talked about the booking form." |
-| `list_chats`, `get_chat` | lists your chats with their last message | "Which chats had something new today?" |
-| `search_contacts` | finds people by name or number, also those you have no chat with | "Do I have Nora's number?" |
+| `list_chats`, `get_chat` | lists the chats you picked with their last message | "Which chats had something new today?" |
+| `search_contacts` | finds people by name or number. If you share all chats, also those you have no chat with | "Do I have Nora's number?" |
 | `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction` | finds where and when you last talked to someone | "When did I last talk to Nora?" |
 | `get_message_context` | shows what was said before and after a message | "What was that about?" |
 | `transcribe_message`, `transcribe_chat` | transcribes voice notes only | "Transcribe the last voice note from Nora." |
@@ -170,7 +184,8 @@ If you try it on a Mac or on Windows, [tell me how it goes](https://github.com/g
 |---|---|
 | `read_chat` says the bridge is DOWN | Start it in a terminal. It says there what's wrong |
 | "WhatsApp rejected this build as outdated" | [Update the bridge](docs/keep-it-running.md#update) |
-| WhatsApp logged the device out | Start the bridge in a terminal and link it again. Your stored messages stay |
+| Your agent can't find a chat, or can't send to it | You may not have picked it. Run `./whatsapp-bridge chats` in the `whatsapp-bridge` folder |
+| WhatsApp logged the device out | Start the bridge in a terminal and link it again. Your stored messages and the chats you picked stay |
 | "The bridge and this server do not share the same store folder" | Set `WHATSAPP_STORE` to the same full path for both, or for neither. After an update, restart both |
 | "No audio available" for a voice note | The reason is in the same answer. Either the bridge isn't running, or the voice note is no longer on WhatsApp's servers |
 
