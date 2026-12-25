@@ -129,7 +129,12 @@ func storeDSN(file string) string {
 // openSession opens the login of the linked device. Its transactions read before they
 // write, and without _txlock two of them at a time fail with "database is locked".
 func openSession(log waLog.Logger) (*sqlstore.Container, error) {
-	return sqlstore.New(context.Background(), "sqlite", storeDSN("whatsapp.db")+"&_txlock=immediate", log)
+	return sqlstore.New(context.Background(), "sqlite", sessionDSN(), log)
+}
+
+// sessionDSN overwrites what is deleted, see tidySession.
+func sessionDSN() string {
+	return storeDSN("whatsapp.db") + "&_txlock=immediate&_pragma=secure_delete(1)"
 }
 
 // apiToken returns the token that every call to the API must carry, and makes one
@@ -222,7 +227,8 @@ func NewMessageStore() (*MessageStore, error) {
 
 		CREATE TABLE IF NOT EXISTS sharing (
 			id INTEGER PRIMARY KEY CHECK (id = 1),
-			mode TEXT NOT NULL
+			mode TEXT NOT NULL,
+			wipe BOOLEAN NOT NULL DEFAULT 0
 		);
 
 		PRAGMA secure_delete = ON; -- so that nobody can read what was deleted
@@ -254,11 +260,12 @@ func NewMessageStore() (*MessageStore, error) {
 
 	store := &MessageStore{db: db}
 	store.life, store.end = context.WithCancel(context.Background())
-	// The last run may have ended before the files of the other chats were gone.
-	if err := errors.Join(store.loadSharing(), store.wipeOthers()); err != nil {
+	if err := store.loadSharing(); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("failed to prepare the shared chats: %v", err)
+		return nil, fmt.Errorf("failed to read which chats are shared: %v", err)
 	}
+	store.wipe() // The last run may have ended before everything was gone.
+	store.keepClean()
 	return store, nil
 }
 
@@ -286,8 +293,9 @@ func (store *MessageStore) BelongsTo(account string) error {
 		return err
 	}
 	if owner != "" {
-		for _, table := range []string{"pending_history", "pending_deletions", "chats", "sharing"} {
-			if _, err := store.write("DELETE FROM " + table + " WHERE NOT EXISTS (SELECT 1 FROM messages)"); err != nil {
+		for _, change := range []string{"DELETE FROM pending_history", "DELETE FROM pending_deletions", "DELETE FROM chats",
+			"UPDATE sharing SET mode = 'asking', wipe = 0"} {
+			if _, err := store.write(change + " WHERE NOT EXISTS (SELECT 1 FROM messages)"); err != nil {
 				return err
 			}
 		}
@@ -689,10 +697,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 
 	messageStore.sharing.mu.RLock()
-	shared := messageStore.shares(recipientJID, client.Store.GetAltJID)
+	shared, err := messageStore.shares(recipientJID, client.Store.GetAltJID)
 	messageStore.sharing.mu.RUnlock()
+	if err != nil {
+		return false, fmt.Sprintf("Not sent: %v", err)
+	}
 	if !shared {
-		return false, "This chat is not shared with the agent. To share it, run this in the folder of the bridge: " + chooseCommand(runtime.GOOS)
+		return false, messageStore.whyNotSent(recipientJID, client.Store.GetAltJID)
 	}
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
@@ -817,7 +828,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		msg.Conversation = proto.String(message)
 	}
 
-	return deliverMessage(client, messageStore, recipientJID, recipient, msg, sentChatName(client, messageStore), client.Log)
+	return deliverMessage(client, messageStore, recipientJID, recipient, msg, sentChatName(client, messageStore), client.Store.GetAltJID, client.Log)
 }
 
 type messageSender interface {
@@ -829,13 +840,13 @@ type messageSender interface {
 // A failed write still reports success: the message is already delivered, and a
 // failure would invite a resend.
 func deliverMessage(sender messageSender, store *MessageStore, to types.JID, recipient string, msg *waProto.Message,
-	chatName func(types.JID) string, logger waLog.Logger) (bool, string) {
+	chatName func(types.JID) string, twin twinOf, logger waLog.Logger) (bool, string) {
 	resp, err := sender.SendMessage(store.life, to, msg)
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
-	if err := recordSentMessage(store, resp, msg, chatName); err != nil {
+	if err := recordSentMessage(store, resp, msg, chatName, twin); err != nil {
 		logger.Warnf("Sent message %s to %s but failed to store it: %v", resp.ID, resp.Chat, err)
 		return true, fmt.Sprintf("Message sent to %s, but it was not saved to the local history: %v", recipient, err)
 	}
@@ -853,7 +864,7 @@ func sentChatName(client *whatsmeow.Client, store *MessageStore) func(types.JID)
 	}
 }
 
-func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *waProto.Message, chatName func(types.JID) string) error {
+func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *waProto.Message, chatName func(types.JID) string, twin twinOf) error {
 	// Zero when the server's ack carries no timestamp.
 	timestamp := resp.Timestamp
 	if timestamp.IsZero() {
@@ -866,8 +877,20 @@ func recordSentMessage(store *MessageStore, resp whatsmeow.SendResponse, msg *wa
 		filename = uniqueMediaFilename(resp.ID, filename)
 	}
 
-	chatJID := resp.Chat.String()
-	if err := store.StoreChat(chatJID, chatName(resp.Chat), timestamp); err != nil {
+	chatJID, name := resp.Chat.String(), chatName(resp.Chat)
+	store.sharing.mu.RLock()
+	defer store.sharing.mu.RUnlock()
+	shared, err := store.shares(resp.Chat, twin)
+	if err != nil {
+		return err
+	}
+	if err := store.StoreChat(chatJID, name, timestamp); err != nil {
+		return err
+	}
+	if !shared { // somebody has taken the chat out while the message was on its way
+		return store.passOver(chatJID, resp.ID, resp.Sender.ToNonAD().String(), true, timestamp)
+	}
+	if err := store.markShared(chatJID); err != nil {
 		return err
 	}
 	return store.StoreMessage(resp.ID, chatJID, resp.Sender.User, content, timestamp, true,
@@ -1244,7 +1267,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 func fileMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chat types.JID, makeChat func(types.JID) error) (kind string, mediaBytes uint64, err error) {
 	messageStore.sharing.mu.RLock()
 	defer messageStore.sharing.mu.RUnlock()
-	shared := messageStore.shares(chat, client.Store.GetAltJID)
+	shared, err := messageStore.shares(chat, client.Store.GetAltJID)
+	if err != nil {
+		return "", 0, err
+	}
 	// REVOKE is the zero value, so a message without this part would match too.
 	if revoke := msg.Message.GetProtocolMessage(); revoke.GetKey() != nil && revoke.GetType() == waProto.ProtocolMessage_REVOKE {
 		if !shared {
@@ -1884,7 +1910,7 @@ func restHandler(client *whatsmeow.Client, messageStore *MessageStore, token str
 			return
 		}
 		defer messageStore.done()
-		if r.URL.Path != "/api/sharing" && messageStore.sharingMode() == shareAsking {
+		if r.URL.Path != "/api/sharing" && client.Store.ID != nil && messageStore.sharingMode() == shareAsking {
 			http.Error(w, "No chats are shared yet. To choose them, run this in the folder of the bridge: "+chooseCommand(runtime.GOOS), http.StatusForbidden)
 			return
 		}
@@ -2478,7 +2504,7 @@ func eventHandler(client *whatsmeow.Client, messageStore *MessageStore, containe
 			defer importing.Unlock()
 			waiting.Store(false)
 			err := importHistories(client, client, messageStore, logger)
-			messageStore.forgetLog()                                   // the history was in it with all chats, also those that are not shared
+			emptyLog(messageStore.db)                                  // the history was in it with all chats, also those that are not shared
 			nameChats(messageStore.life, messageStore, client, logger) // some names come with a history, after the chats
 			if saved(err, endings) && err != nil {
 				if again != nil {
@@ -2750,18 +2776,23 @@ func (store *MessageStore) AnnounceHistory(id string, history *waE2E.HistorySync
 // all of the history is stored: after an interruption the next start goes on with it. One
 // that cannot be downloaded now keeps its place, and the others go on without it.
 func importHistories(client *whatsmeow.Client, media mediaServer, messageStore *MessageStore, logger waLog.Logger) error {
-	var last int64
+	tried := []string{}
 	var failed error
 	for {
 		var id string
 		var notification []byte
-		err := messageStore.db.QueryRow("SELECT rowid, id, notification FROM pending_history WHERE rowid > ? ORDER BY rowid LIMIT 1", last).
-			Scan(&last, &id, &notification)
+		before, err := json.Marshal(tried)
+		if err != nil {
+			return err
+		}
+		err = messageStore.db.QueryRow("SELECT id, notification FROM pending_history WHERE id NOT IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1", string(before)).
+			Scan(&id, &notification)
 		if errors.Is(err, sql.ErrNoRows) {
 			return failed
 		} else if err != nil {
 			return fmt.Errorf("%w: %w", errNotSaved, err)
 		}
+		tried = append(tried, id)
 		if err := importHistory(client, media, messageStore, notification, logger); errors.Is(err, errNotSaved) {
 			return err
 		} else if err != nil {

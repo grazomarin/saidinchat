@@ -109,6 +109,10 @@ b { font-weight: 600 }
 .find svg { position: absolute; left: 13px; top: 13px; width: 18px; height: 18px; color: var(--soft); pointer-events: none }
 .find input { font: inherit; color: inherit; width: 100%; height: 44px; border: 1px solid var(--line); border-radius: 11px; background: #fff; padding: 0 14px 0 40px }
 .chats, .foot { grid-column: 1 / -1 }
+.chats { grid-row: 2 }
+.foot { grid-row: 3 }
+.chats li { scroll-margin-bottom: 110px }
+html:has([data-view=choose]) { scroll-padding-bottom: 110px }
 .chats { list-style: none; padding: 24px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 8px; align-self: start }
 .chats label { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border-radius: 11px; background: #fff; cursor: pointer }
 .chats label:hover { background: #f6f8fb }
@@ -127,11 +131,11 @@ b { font-weight: 600 }
 .foot p { color: var(--soft); font-size: 16px }
 .foot .bad { color: #a32c05 }
 .sum button { font-size: 15px }
-@media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr auto } .find { width: 100%; margin-top: 18px } }
+@media (max-width: 760px) { .app[data-view=choose] .side { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr auto } .find { width: 100%; margin-top: 18px } .chats { grid-row: 3 } .foot { grid-row: 4 } }
 
 dialog { border: 0; border-radius: 20px; padding: 28px 30px; max-width: min(34em, 92vw); margin: auto; color: var(--ink) }
 dialog::backdrop { background: rgba(20, 16, 14, .55) }
-dialog h2 { font: 700 25px/1.2 "Page head", "Page", sans-serif; margin-bottom: 12px }
+dialog h2 { font: 700 25px/1.2 "Page head", "Page", sans-serif; margin-bottom: 12px; overflow-wrap: anywhere }
 dialog p { margin-bottom: 12px }
 dialog .do { background: var(--ink); color: #fff; border: 0; border-radius: 10px; padding: 10px 18px; font-weight: 600; margin: 6px 12px 0 0 }
 
@@ -178,7 +182,7 @@ async function call(path, options = {}) {
 
 async function act(what, more = {}) {
   const answer = await call("/do", { method: "POST", body: JSON.stringify({ do: what, ...more }) });
-  return answer.status === 400 ? (await answer.json()).error : "";
+  return answer.ok ? "" : answer.status === 400 ? (await answer.json()).error : "That didn’t work. Look into the bridge’s terminal.";
 }
 
 // So that the page survives being loaded again. Some browsers forbid it.
@@ -247,12 +251,16 @@ const canRead = () => state.shared == null ? "Your agent can read all your chats
 
 const KIND = { person: `<svg viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Person"><circle cx="12" cy="8" r="4.2"/><path d="M4 20.2a8 8 0 0 1 16 0z"/></svg>`, group: `<svg viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Group"><circle cx="8.6" cy="8.6" r="3.6"/><path d="M1.8 19.4a6.8 6.8 0 0 1 13.6 0z"/><path d="M14.4 12a3.4 3.4 0 1 0-1.2-6.4 5.6 5.6 0 0 1 0 5.8c.4.3.8.5 1.2.6zM17.4 19.4h4.8a6 6 0 0 0-6.6-6 8.8 8.8 0 0 1 1.8 6z"/></svg>` };
 const GLASS = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L18 18"/></svg>`;
+const folded = text => text.normalize("NFD").replace(/\p{Mn}/gu, "").toLocaleLowerCase("en");
+const digits = text => text.replace(/\D/g, "");
+// Accents do not matter, nor how a phone number is written.
+const finds = (wanted, name) => folded(name).includes(folded(wanted)) || /^\+?[\d\s()./-]{5,}$/.test(wanted) && name.startsWith("+") && digits(wanted).replace(/^0+/, "").length > 3 && digits(name).includes(digits(wanted).replace(/^0+/, ""));
 const day = seconds => { const date = new Date(seconds * 1000), old = date.getFullYear() !== new Date().getFullYear(); return seconds ? date.toLocaleDateString("en", { month: "short", ...old ? { year: "numeric" } : { day: "numeric" } }) : "" };
 let picks = null; // the list from the bridge: chats by id, what is picked, and whether that is everything
 
 function chooser() {
   picks = { version: 0, chats: new Map(), rows: new Map(), on: new Set(), all: false, asking: true };
-  return el(`<div class="find">${GLASS}<input type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off"></div><ul class="chats"></ul><div class="foot"><button class="main" data-share></button><button class="quiet" data-every></button><button class="quiet" data-do="keep" hidden>Keep it as it was</button><p role="status"></p></div>`);
+  return el(`<div class="find">${GLASS}<input type="search" placeholder="Find a chat" aria-label="Find a chat" autocomplete="off"></div><div class="foot"><button class="main" data-share></button><button class="quiet" data-every></button><button class="quiet" data-do="keep" hidden>Keep it as it was</button><p role="status"></p></div><ul class="chats"></ul>`);
 }
 
 // Rows keep their place while more chats arrive, and only new ones come below.
@@ -261,10 +269,14 @@ async function listChats() {
   if (mine.version === state.picks) return;
   const first = !mine.version;
   mine.version = state.picks;
-  const answer = await call("/chats").then(a => a.json()).catch(() => null);
-  if (!answer || mine !== picks) return;
+  const answer = await call("/chats").then(a => a.ok ? a.json() : null).catch(() => null);
+  if (mine !== picks) return;
+  if (!answer) {
+    mine.version = 0;
+    return setTimeout(() => mine === picks && state.step === "choose" && listChats(), 1000);
+  }
   mine.asking = answer.asking;
-  if (first && !answer.asking) mine.all = answer.chats.every(chat => chat.on);
+  if (first) mine.all = answer.all;
   const fresh = [];
   for (const chat of answer.chats) {
     for (const old of chat.also || []) { // two rows turned out to be one person
@@ -293,14 +305,15 @@ async function listChats() {
 }
 
 function sift() {
-  const wanted = $(".find input").value.trim(), low = wanted.toLocaleLowerCase();
+  const wanted = $(".find input").value.trim();
   let seen = 0;
   for (const [id, chat] of picks.chats) {
-    const hit = chat.name.toLocaleLowerCase().includes(low);
+    const hit = finds(wanted, chat.name);
     picks.rows.get(id).hidden = !hit;
     seen += hit;
   }
   $(".none")?.remove();
+  $("[data-every]").style.visibility = wanted ? "hidden" : ""; // it would also pick what the search hides
   if (!seen && picks.chats.size) $(".chats").append(el(`<li class="none" data-t="none"></li>`, { none: `No chat called “${wanted}”` }));
 }
 
@@ -308,7 +321,7 @@ function countPicks() {
   const n = picks.on.size, button = $("[data-share]");
   button.disabled = !n || picks.busy;
   button.textContent = !n ? "Pick a chat" : picks.all ? "Share all chats" : `Share ${words.count(n, "chat", "chats")}`;
-  $("[data-every]").textContent = n ? "Pick none" : "Pick all";
+  $("[data-every]").textContent = picks.all ? "Pick none" : "Pick all";
   $(".foot p").className = "";
   $(".foot p").textContent = picks.all ? "New chats, too" : "";
 }
@@ -316,7 +329,7 @@ function countPicks() {
 // What goes from this computer if the choice is saved. Before the first choice nobody counts on it.
 function losing() {
   const others = picks.asking || picks.all ? [] : [...picks.chats.values()].filter(chat => !picks.on.has(chat.id) && chat.messages);
-  return { chats: others.length, messages: others.reduce((sum, chat) => sum + chat.messages, 0) };
+  return { names: others.map(chat => chat.name), messages: others.reduce((sum, chat) => sum + chat.messages, 0) };
 }
 
 async function share() {
@@ -326,7 +339,8 @@ async function share() {
   const failed = await act("share", picks.all ? { all: true } : { chats: [...picks.on] }).catch(() => "The bridge doesn’t answer. Look into its terminal.");
   picks.busy = false;
   if (state.step !== "choose") return;
-  if (failed) countPicks(), $(".foot p").className = "bad", $(".foot p").textContent = failed;
+  countPicks();
+  if (failed) $(".foot p").className = "bad", $(".foot p").textContent = failed;
 }
 
 const sentence = text => /[.!?]$/.test(text) ? text : text + "."; // the terminal's lines end without one
@@ -343,7 +357,7 @@ function side() {
   switch (s.step) {
     case "linking": return ["linking", "Almost there", "Keep WhatsApp open on your phone.", ""];
     case "choose": return ["choose", "Which chats can your agent read?", "Only the ones you pick stay on this computer.", chooser];
-    case "chosen": return ["chosen", canRead(), s.added ? "Your phone sends the last messages of the chats you added, so keep it online. You can close this page." : "You can close this page.", ""];
+    case "chosen": return ["chosen", canRead(), [s.added && (s.idle ? "Start the bridge to get the last messages of the chats you added." : "Your phone sends the last messages of the chats you added, so keep it online."), s.left && "Some files of the other chats could not be deleted yet. The bridge tries again while it runs.", "You can close this page."].filter(Boolean).join(" "), ""];
     case "linked":
       if (s.agent) return ["agent" + s.agent, `${s.agent} is connected`, "Now ask it something.", `<div class="ask"><span>Which of my chats had something new today?</span><button class="copy" data-copy>Copy</button></div><p class="after">You can close this page now. Leave the bridge running in your terminal.</p>`];
       return ["linked" + agent, "You’re linked", !s.commands ? "" : s.again ? "If your agent was connected before, it works again. If not, connect it now." : "Now connect your agent.", commands];
@@ -352,6 +366,7 @@ function side() {
     case "problem": return ["problem" + s.problem.text, s.problem.retry ? "That didn’t work" : "The bridge can’t go on", sentence(s.problem.text), ""];
     case "used": return ["used", "This page has been opened before", "Go back to the tab where it first opened. If that’s gone, press Enter in the terminal and link there.", `<p class="note">Linked already? Then your agent needs one command. It’s in step 3 of the ${README}.</p>`];
     case "gone":
+      if (s.was === "choose" && s.can_keep) return ["gonechoose", "This page has ended", "Your choice hasn’t changed. To open the list again, run whatsapp-bridge chats.", ""];
       if (s.was === "choose") return ["gonechoose", s.over ? "This page has ended" : "The bridge has stopped", "Your account is linked, but no chats are shared yet. Go back to the terminal to choose them.", ""];
       if (s.over) return ["over", "You can close this page", "Your account is linked, and the bridge goes on in your terminal.", ""];
       if (s.was === "linked") return ["gone" + (s.agent || agent), "The bridge doesn’t answer", "Your account stays linked. If the bridge has stopped, start it again in the terminal.", s.agent ? "" : commands];
@@ -616,7 +631,10 @@ function show(next) {
 }
 
 const INFO = {
-  wipe: () => { const { chats, messages } = losing(); return `<h2>Stop sharing ${words.count(chats, "chat", "chats")}?</h2><p>This deletes ${chats === 1 ? "its" : "their"} ${words.count(messages, "saved message", "saved messages")} from this computer. They stay on your phone.</p><button class="do" data-share="sure">Delete and share ${words.count(picks.on.size, "chat", "chats")}</button> <button class="quiet" data-close>Cancel</button>` },
+  wipe: () => {
+    const { names, messages } = losing(), one = names.length === 1;
+    return `<h2 data-t="title"></h2><p>${words.count(messages, "saved message", "saved messages")} will be deleted from this computer, and you can’t undo it. If you add ${one ? "the chat" : "a chat"} again later, your phone only sends about its last 50 messages.</p><button class="do" data-share="sure">Delete and share ${words.count(picks.on.size, "chat", "chats")}</button> <button class="quiet" data-close autofocus>Cancel</button>`;
+  },
   read: () => `<h2>Before you link</h2><p>WhatsApp can restrict or ban your account, for a while or for good, and it makes no exception for personal or read-only use. So don’t link a number you can’t afford to lose.</p><p>Your messages are saved on this computer, in a folder that isn’t encrypted. Your agent sees the messages it reads, and so does the company behind its model.</p><p>${state.read_only ? "Sending is turned off, so your agent can only read." : "Right now your agent could also send messages. To turn that off, stop the bridge and start it with <b>WHATSAPP_READ_ONLY=1</b>."}</p><button class="do" data-close>Close</button>`,
   wrong: () => `<h2>Not your account?</h2><p>This unlinks the number ending in <span data-t="ending"></span>, and you can scan with the right phone.</p><p>What already came in moves to a separate folder. This page then says where it is, and you can delete it.</p><button class="do" data-do="unlink">Unlink</button> <button class="quiet" data-close>Keep it</button>`,
 };
@@ -625,12 +643,12 @@ document.addEventListener("click", async event => {
   const button = event.target.closest("button"), data = button?.dataset, box = $("dialog");
   if (!button) return event.target === box && box.close();
   if ("share" in data) {
-    if (data.share !== "sure" && losing().messages) { box.replaceChildren(el(INFO.wipe())); return box.showModal() }
+    if (data.share !== "sure" && losing().messages) { const { names } = losing(), more = names.length - 3; box.replaceChildren(el(INFO.wipe(), { title: `Stop sharing ${names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${more} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1")}?` })); return box.showModal() }
     box.close();
     share();
   }
   else if ("every" in data) {
-    picks.all = !picks.on.size;
+    picks.all = !picks.all;
     picks.on = new Set(picks.all ? picks.chats.keys() : []);
     for (const row of picks.rows.values()) $("input", row).checked = picks.all;
     countPicks();

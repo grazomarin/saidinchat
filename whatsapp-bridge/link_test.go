@@ -2416,7 +2416,7 @@ func TestUnlinkingDoesNotWaitForWhatHangs(t *testing.T) {
 		}
 		go func() {
 			defer store.done()
-			deliverMessage(hangingSender{}, store, sentToPN, "1", text("x"), noChatName, waLog.Noop)
+			deliverMessage(hangingSender{}, store, sentToPN, "1", text("x"), noChatName, noTwin, waLog.Noop)
 		}()
 		if err := lt.order("unlink"); err != nil {
 			lt.Fatal(err)

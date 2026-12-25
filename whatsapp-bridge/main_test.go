@@ -611,6 +611,7 @@ var (
 	sentByMe   = types.NewJID("100000000000099", types.HiddenUserServer)
 	sentAt     = time.Unix(1_800_000_000, 0)
 	noChatName = func(jid types.JID) string { return jid.User }
+	noTwin     = func(context.Context, types.JID) (types.JID, error) { return types.EmptyJID, nil }
 )
 
 func sentResponse(id string, ts time.Time) whatsmeow.SendResponse {
@@ -622,7 +623,7 @@ func TestDeliverMessageRecordsSentText(t *testing.T) {
 	msg := &waProto.Message{Conversation: proto.String("synthetic line one\nsynthetic line two")}
 
 	ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTTEXT", sentAt)}, store,
-		sentToPN, sentToPN.String(), msg, func(types.JID) string { return "Synthetic Contact" }, waLog.Noop)
+		sentToPN, sentToPN.String(), msg, func(types.JID) string { return "Synthetic Contact" }, noTwin, waLog.Noop)
 	if want := "Message sent to 14155550001@s.whatsapp.net (saved in chat 100000000000001@lid as 3EB0SENTTEXT)"; !ok || reply != want {
 		t.Fatalf("deliverMessage = %v, %q", ok, reply)
 	}
@@ -662,7 +663,7 @@ func TestDeliverMessageRecordsSentMedia(t *testing.T) {
 	}}
 
 	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTAUDIO", sentAt)}, store,
-		sentChat, sentChat.String(), msg, noChatName, waLog.Noop); !ok {
+		sentChat, sentChat.String(), msg, noChatName, noTwin, waLog.Noop); !ok {
 		t.Fatalf("deliverMessage failed: %s", reply)
 	}
 
@@ -683,7 +684,7 @@ func TestDeliverMessageWithoutServerTimestampUsesNow(t *testing.T) {
 	store := newTestStore(t)
 	before := time.Now().Add(-time.Second)
 	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0NOTS", time.Time{})}, store,
-		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop); !ok {
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, noTwin, waLog.Noop); !ok {
 		t.Fatalf("deliverMessage failed: %s", reply)
 	}
 	var ts time.Time
@@ -705,7 +706,7 @@ func TestDeliverMessageReportsStoreFailure(t *testing.T) {
 	store.db.Close()
 
 	ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0LOST", sentAt)}, store,
-		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop)
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, noTwin, waLog.Noop)
 	if !ok {
 		t.Errorf("success = false after a delivered send")
 	}
@@ -717,7 +718,7 @@ func TestDeliverMessageReportsStoreFailure(t *testing.T) {
 func TestDeliverMessageSendFailureStoresNothing(t *testing.T) {
 	store := newTestStore(t)
 	ok, reply := deliverMessage(fakeSender{err: errors.New("synthetic failure")}, store,
-		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, waLog.Noop)
+		sentChat, sentChat.String(), &waProto.Message{Conversation: proto.String("x")}, noChatName, noTwin, waLog.Noop)
 	if ok || !strings.HasPrefix(reply, "Error sending message") {
 		t.Errorf("deliverMessage = %v, %q, want a failure", ok, reply)
 	}
@@ -1099,7 +1100,7 @@ func TestDeliverMessageRecordsSentCaption(t *testing.T) {
 	store := newTestStore(t)
 	msg := &waProto.Message{ImageMessage: &waProto.ImageMessage{Caption: proto.String("synthetic caption"), DirectPath: proto.String("/v/i")}}
 	if ok, reply := deliverMessage(fakeSender{resp: sentResponse("3EB0SENTIMAGE", sentAt)}, store,
-		sentChat, sentChat.String(), msg, noChatName, waLog.Noop); !ok {
+		sentChat, sentChat.String(), msg, noChatName, noTwin, waLog.Noop); !ok {
 		t.Fatalf("deliverMessage failed: %s", reply)
 	}
 	var content, mediaType string
@@ -2498,7 +2499,7 @@ func TestCutOffTextIsStoredReadable(t *testing.T) {
 	handleMessage(client, store, liveEvent("E2", sentChat, sentChat, editOf("NEVER SEEN \xf0\x9f", text(cut))), waLog.Noop)
 	handleMessage(client, store, liveEvent("E3", sentChat, sentChat, revokeOf("NEVER SEEN \xf0\x9f", sentChat)), waLog.Noop)
 	syncHistory(client, store, sentChat, historyItem("OLD", types.EmptyJID, text(cut)), historyItem("OLDFILE", types.EmptyJID, file("b\xf0\x9f.pdf")))
-	if ok, said := deliverMessage(fakeSender{resp: sentResponse("SENT", sentAt)}, store, sentToPN, "1", text(cut), noChatName, waLog.Noop); !ok {
+	if ok, said := deliverMessage(fakeSender{resp: sentResponse("SENT", sentAt)}, store, sentToPN, "1", text(cut), noChatName, noTwin, waLog.Noop); !ok {
 		t.Fatal(said)
 	}
 	wantStored(t, store, "LIVE", sentChat.User+"|"+whole+"||")

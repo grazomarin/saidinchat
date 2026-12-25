@@ -22,13 +22,18 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+
+	waStore "go.mau.fi/whatsmeow/store"
+	"golang.org/x/text/unicode/norm"
 )
 
 // chooser is the list of chats that the page and the terminal show. Every chat has a number
 // there that stays the same while the list grows.
 type chooser struct {
 	load func() (sharingList, error)
-	save func(sharingChoice) error
+	save func(sharingChoice) (left bool, err error)
+	idle bool // no bridge runs that could ask the phone for messages
 
 	mu      sync.Mutex
 	list    sharingList
@@ -40,6 +45,7 @@ type chooser struct {
 // pickList is what the page gets.
 type pickList struct {
 	Asking bool   `json:"asking"` // nobody has chosen yet
+	All    bool   `json:"all"`    // the agent gets all of them, and new ones
 	Chats  []pick `json:"chats"`
 }
 
@@ -96,7 +102,7 @@ func (c *chooser) refresh() (version int, err error) {
 func (c *chooser) picks() pickList {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	picks := pickList{Asking: c.list.Mode == shareAsking, Chats: []pick{}}
+	picks := pickList{Asking: c.list.Mode == shareAsking, All: c.list.Mode == shareAll, Chats: []pick{}}
 	for _, chat := range c.list.Chats {
 		number, also := c.numbers[chat.JIDs[0]], []int(nil)
 		for old, now := range c.merged {
@@ -110,47 +116,105 @@ func (c *chooser) picks() pickList {
 	return picks
 }
 
-// share saves the choice. added reports whether a chat came to those that were shared before.
-func (c *chooser) share(all bool, numbers []int) (added bool, err error) {
+// chosenNow is what a choice has led to.
+type chosenNow struct {
+	added bool // a chat came to those that were shared before
+	left  bool // see MessageStore.share
+}
+
+func (c *chooser) share(all bool, numbers []int) (done chosenNow, err error) {
 	c.mu.Lock()
-	choice := sharingChoice{All: all}
+	choice := sharingChoice{All: all, Seen: map[string]bool{}}
 	numbers = slices.Clone(numbers)
 	for i, number := range numbers {
 		numbers[i] = cmp.Or(c.merged[number], number)
 	}
 	for _, chat := range c.list.Chats {
+		for _, jid := range chat.JIDs {
+			choice.Seen[jid] = chat.Shared
+		}
 		if all || slices.Contains(numbers, c.numbers[chat.JIDs[0]]) {
 			choice.JIDs = append(choice.JIDs, chat.JIDs...)
-			added = added || c.list.Mode == shareChosen && !chat.Shared
+			done.added = done.added || c.list.Mode == shareChosen && !chat.Shared
 		}
 	}
 	c.mu.Unlock()
 	if !all && len(choice.JIDs) == 0 {
-		return false, advice("Pick at least one chat.")
+		return chosenNow{}, advice("Pick at least one chat.")
 	}
-	if err := c.save(choice); err != nil {
-		return false, advice(fmt.Sprintf("The choice could not be saved: %v.", err))
+	done.left, err = c.save(choice)
+	if errors.Is(err, errListChanged) {
+		c.refresh()
+		return chosenNow{}, advice("Your chats have changed in the meantime. Look at the list once more, then share them.")
+	} else if err != nil {
+		return chosenNow{}, advice(fmt.Sprintf("The choice could not be saved: %v.", err))
 	}
-	return added, nil
+	return done, nil
+}
+
+// afterwards is what somebody has to know about it.
+func (s linkState) afterwards() (lines []string) {
+	if s.Added && s.Idle {
+		lines = append(lines, "Start the bridge to get the last messages of the chats you added. Your phone has to be online for that.")
+	} else if s.Added {
+		lines = append(lines, "Your phone sends the last messages of the chats you added. Keep it online.")
+	}
+	if s.Left {
+		lines = append(lines, "Some files of the other chats could not be deleted yet. The bridge tries again while it runs.")
+	}
+	return lines
 }
 
 // ---- in the terminal ----
 
 const listedAtOnce = 20
 
-var numbersOnly = regexp.MustCompile(`^[\d\s,]+$`)
+var (
+	numbersOnly = regexp.MustCompile(`^[\d\s,]+$`)
+	likeAPhone  = regexp.MustCompile(`^\+?[\d\s()./-]{5,}$`)
+)
+
+// finds reports whether somebody who types this means the chat with this name. Accents do not
+// matter, nor how a phone number is written.
+func finds(wanted, name string) bool {
+	if strings.Contains(folded(name), folded(wanted)) {
+		return true
+	}
+	if !likeAPhone.MatchString(strings.TrimSpace(wanted)) {
+		return false
+	}
+	digits := func(text string) string {
+		return strings.Map(func(r rune) rune {
+			if r < '0' || r > '9' {
+				return -1
+			}
+			return r
+		}, text)
+	}
+	number := strings.TrimLeft(digits(wanted), "0")
+	return len(number) >= 4 && strings.HasPrefix(name, "+") && strings.Contains(digits(name), number)
+}
+
+func folded(text string) string {
+	return strings.ToLower(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		return r
+	}, norm.NFD.String(text)))
+}
 
 // showChoose is the step in which somebody chooses the chats, on the page or here.
 func (f *linkFront) showChoose(state, last linkState) {
 	f.welcome(state)
 	switch {
-	case f.alone && !f.browser:
-		if last.Step != stepChoose {
-			terminal.print("Your agent gets no chats until you choose them. To do that, run this in a second terminal: %s\n", chooseCommand(runtime.GOOS))
-		}
 	case f.browser && !state.Over:
 		if last.Step != stepChoose {
 			terminal.print("Choose on the page which chats your agent can read. Press Enter to do it here instead.\n\n")
+		}
+	case f.alone:
+		if last.Step != stepChoose && !state.CanKeep {
+			terminal.print("Your agent gets no chats until you choose them. To do that, run this in a second terminal: %s\n", chooseCommand(runtime.GOOS))
 		}
 	case state.Picks == 0:
 		if last.Step != stepChoose || last.Over != state.Over {
@@ -165,7 +229,14 @@ func (f *linkFront) showChoose(state, last linkState) {
 // list is what can be chosen. Numbers that were typed stay picked if their chat has another one now.
 func (f *linkFront) list() pickList {
 	list := f.chats()
+	if f.every {
+		f.picked = nil
+	}
 	for _, chat := range list.Chats {
+		if f.every {
+			f.picked = append(f.picked, chat.ID)
+			continue
+		}
 		for _, old := range chat.Also {
 			if at := slices.Index(f.picked, old); at >= 0 {
 				f.picked = slices.Delete(f.picked, at, at+1)
@@ -183,9 +254,10 @@ func (f *linkFront) listChats(wanted string) {
 	list := f.list()
 	if !f.listed {
 		f.listed = true
-		terminal.print("Which chats can your agent read? Messages of all others are deleted from this computer. They stay on your phone.\n")
-		if !list.Asking && !slices.ContainsFunc(list.Chats, func(chat pick) bool { return !chat.On }) {
-			terminal.print("Right now it can read all of them.\n")
+		terminal.print("Which chats can your agent read? Messages of the others get deleted from this computer.\n")
+		if list.All {
+			f.every = true
+			list = f.list()
 		} else if !list.Asking {
 			for _, chat := range list.Chats {
 				if chat.On {
@@ -196,7 +268,7 @@ func (f *linkFront) listChats(wanted string) {
 	}
 	shown, left := 0, 0
 	for _, chat := range list.Chats {
-		if !strings.Contains(strings.ToLower(chat.Name), strings.ToLower(wanted)) {
+		if !finds(wanted, chat.Name) {
 			continue
 		}
 		if shown == listedAtOnce {
@@ -221,7 +293,15 @@ func (f *linkFront) listChats(wanted string) {
 	f.askChats()
 }
 
+// notAllComeBack is what adding a chat again can do, see catchUp.
+const notAllComeBack = "If you add a chat again later, your phone only sends about its last 50 messages."
+
 func (f *linkFront) askChats() {
+	if f.every {
+		terminal.print("\nYour agent can read all of them now, and new ones. Type the numbers of chats to take out, part of a name to find one, " +
+			"none to start from nothing, or just Enter to keep it as it is: ")
+		return
+	}
 	if len(f.picked) == 0 {
 		terminal.print("\nType the numbers of the chats, part of a name to find one, or all for every chat, new ones too: ")
 		return
@@ -260,7 +340,10 @@ func (f *linkFront) typedChoice(line string, state linkState) {
 	case state.Picks == 0:
 	case strings.EqualFold(line, "all"):
 		f.shareNow(linkOrder{do: "share", all: true})
-	case line == "" && len(f.picked) == 0:
+	case strings.EqualFold(line, "none"):
+		f.picked, f.every = nil, false
+		f.askChats()
+	case line == "" && (len(f.picked) == 0 || f.every):
 		if !state.CanKeep || f.order(linkOrder{do: "keep"}) != nil {
 			f.listChats("")
 		}
@@ -277,17 +360,21 @@ func (f *linkFront) typedChoice(line string, state linkState) {
 			return
 		}
 		f.sure = &order
-		terminal.print("This deletes %s in %s from this computer. They stay on your phone. Type yes to go on: ", counted(messages, "message"), counted(chats, "other chat"))
+		terminal.print("This deletes %s in %s from this computer, and you can't undo it. %s Type yes to go on: ",
+			counted(messages, "saved message"), counted(chats, "other chat"), notAllComeBack)
 	case numbersOnly.MatchString(line):
-		for _, word := range strings.FieldsFunc(line, func(r rune) bool { return r < '0' || r > '9' }) {
+		words := strings.FieldsFunc(line, func(r rune) bool { return r < '0' || r > '9' })
+		if slices.ContainsFunc(words, func(word string) bool { return word[0] == '0' || len(word) > 4 }) {
+			f.listChats(line) // the phone number of somebody who has no name
+			return
+		}
+		f.every = false
+		for _, word := range words {
 			number, err := strconv.Atoi(word)
 			if at := slices.Index(f.picked, number); at >= 0 {
 				f.picked = slices.Delete(f.picked, at, at+1)
 			} else if err == nil && slices.ContainsFunc(list.Chats, func(chat pick) bool { return chat.ID == number }) {
 				f.picked = append(f.picked, number)
-			} else if len(word) > 4 {
-				f.listChats(word) // of somebody who has no name
-				return
 			} else {
 				terminal.print("There is no chat with the number %s.\n", word)
 			}
@@ -346,6 +433,8 @@ func (b otherBridge) call(method string, body, answer any) error {
 	switch response.StatusCode {
 	case http.StatusOK:
 		return json.NewDecoder(response.Body).Decode(answer)
+	case http.StatusConflict:
+		return errListChanged
 	case http.StatusNotFound:
 		return errors.New("the bridge that is running is an older version. Stop it and start it again")
 	case http.StatusUnauthorized:
@@ -371,7 +460,11 @@ func openChooser() (choose *chooser, end func(), err error) {
 	running := otherBridge{listenAddr(port), strings.TrimSpace(string(token))}
 	choose = &chooser{
 		load: func() (list sharingList, err error) { return list, running.call(http.MethodGet, nil, &list) },
-		save: func(choice sharingChoice) error { return running.call(http.MethodPost, choice, &struct{}{}) },
+		save: func(choice sharingChoice) (bool, error) {
+			var done sharingDone
+			err := running.call(http.MethodPost, choice, &done)
+			return done.Left, err
+		},
 	}
 	if _, err := choose.refresh(); !errors.Is(err, errNoBridge) {
 		return choose, func() {}, err
@@ -416,7 +509,9 @@ func openChooser() (choose *chooser, end func(), err error) {
 		mode, chats, err := store.chatsToShare(session.LIDMap)
 		return sharingList{mode, chats}, err
 	}
-	choose.save = func(choice sharingChoice) error { return store.share(choice.All, choice.JIDs) }
+	twin := (&waStore.Device{LIDs: session.LIDMap}).GetAltJID
+	choose.save = func(choice sharingChoice) (bool, error) { return store.share(choice, twin) }
+	choose.idle = true
 	_, err = choose.refresh()
 	return choose, end, err
 }
@@ -440,14 +535,14 @@ func chooseChats() int {
 	terminal.start(movesCursor(os.Stdout))
 	defer terminal.finish()
 
-	board, chosen := newLinkBoard(), make(chan struct{})
+	board, chosen, gone := newLinkBoard(), make(chan struct{}), make(chan struct{})
 	board.step(stepChoose, func(s *linkState) { s.Picks, s.CanKeep = 1, !choose.picks().Asking })
 	do := chooseOrders(board, choose, sync.OnceFunc(func() { close(chosen) }))
-	front := &linkFront{board: board, do: do, chats: choose.picks, alone: !typing, welcomed: true}
-	closePage, opened := func() {}, make(chan error, 1)
+	front := &linkFront{board: board, do: do, chats: choose.picks, alone: !typing, welcomed: true, gone: sync.OnceFunc(func() { close(gone) })}
+	closePage, opened, served := func() {}, make(chan error, 1), false
 	if command := browserCommand(runtime.GOOS, os.Getenv, exec.LookPath, typing); command != nil {
 		if newAddress, end, err := servePage(board, do, choose.picks); err == nil {
-			front.browser, front.last.Step, closePage = true, stepChoose, end
+			front.browser, front.last.Step, closePage, served = true, stepChoose, end, true
 			terminal.print("Your browser opens with your chats. If it doesn't, press Enter and choose here instead.\n")
 			go func() { opened <- openBrowser(command, newAddress()) }()
 		}
@@ -461,17 +556,17 @@ func chooseChats() int {
 	}
 	var showing sync.WaitGroup
 	showing.Go(func() { front.run(opened, over) })
+	showing.Go(func() { keepFresh(board, choose, over) })
 	code := 0
 	select {
 	case <-chosen:
 		state := board.now()
-		for start := time.Now(); !board.upToDate() && board.unasked() < pollTime && time.Since(start) < 3*time.Second; {
+		for start := time.Now(); served && !board.upToDate() && board.unasked() < pollTime && time.Since(start) < 3*time.Second; {
 			time.Sleep(20 * time.Millisecond)
 		}
-		terminal.last("\n" + canRead(state.Shared) + "\n")
-		if state.Added {
-			fmt.Println("Your phone sends the last messages of the chats you added. Keep it online.")
-		}
+		terminal.last("\n" + strings.Join(append([]string{canRead(state.Shared)}, state.afterwards()...), "\n") + "\n")
+	case <-gone: // the terminal has closed, or somebody has pressed Ctrl+D
+		terminal.last("\nNothing has changed.\n")
 	case <-stop:
 		terminal.last("\nNothing has changed.\n")
 		code = 130
@@ -482,8 +577,32 @@ func chooseChats() int {
 	return code
 }
 
+// keepFresh shows chats and messages that come in while somebody chooses.
+func keepFresh(board *linkBoard, choose *chooser, over <-chan struct{}) {
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-over:
+			return
+		case <-tick.C:
+			noteVersion(board, choose)
+		}
+	}
+}
+
+func noteVersion(board *linkBoard, choose *chooser) {
+	if version, err := choose.refresh(); err == nil {
+		board.change(func(s *linkState) {
+			if s.Step == stepChoose {
+				s.Picks = version
+			}
+		})
+	}
+}
+
 // chooseOrders answers the page and the terminal while the command runs.
-func chooseOrders(board *linkBoard, choose *chooser, chosen func()) func(context.Context, linkOrder) error {
+func chooseOrders(board *linkBoard, choose *chooser, ended func()) func(context.Context, linkOrder) error {
 	var mu sync.Mutex
 	return func(_ context.Context, order linkOrder) error {
 		mu.Lock()
@@ -491,11 +610,12 @@ func chooseOrders(board *linkBoard, choose *chooser, chosen func()) func(context
 		if board.now().Step != stepChoose {
 			return errNotNow
 		}
-		added := false
+		var done chosenNow
 		switch order.do {
 		case "share":
 			var err error
-			if added, err = choose.share(order.all, order.ids); err != nil {
+			if done, err = choose.share(order.all, order.ids); err != nil {
+				noteVersion(board, choose)
 				return err
 			}
 			if _, err := choose.refresh(); err != nil {
@@ -508,8 +628,10 @@ func chooseOrders(board *linkBoard, choose *chooser, chosen func()) func(context
 		default:
 			return errNotNow
 		}
-		board.step(stepChosen, func(s *linkState) { s.Shared, s.Added, s.Over = choose.shared(), added, true })
-		chosen()
+		board.step(stepChosen, func(s *linkState) {
+			s.Shared, s.Added, s.Idle, s.Left, s.Over = choose.shared(), done.added, choose.idle, done.left, true
+		})
+		ended()
 		return nil
 	}
 }

@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -31,12 +34,15 @@ type sharing struct {
 	// Held for reading while a message is stored, so that none slips in behind a choice.
 	mu    sync.RWMutex
 	mode  string   // "" is an earlier version's store, which shares everything
+	wipe  bool     // something may still be left of the other chats, see wipe
 	chats sync.Map // the ids of the shared ones
+
+	asking sync.Mutex // one catchUp at a time
 }
 
 func (store *MessageStore) loadSharing() error {
-	mode := ""
-	if err := store.db.QueryRow("SELECT mode FROM sharing").Scan(&mode); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	mode, wipe := "", false
+	if err := store.db.QueryRow("SELECT mode, wipe FROM sharing").Scan(&mode, &wipe); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	rows, err := store.db.Query("SELECT jid FROM chats WHERE shared")
@@ -44,7 +50,7 @@ func (store *MessageStore) loadSharing() error {
 		return err
 	}
 	defer rows.Close()
-	store.sharing.mode = mode
+	store.sharing.mode, store.sharing.wipe = mode, wipe
 	store.sharing.chats.Clear()
 	for rows.Next() {
 		var jid string
@@ -88,21 +94,40 @@ func (store *MessageStore) noteSharing(mode string) error {
 	return nil
 }
 
-// shares reports whether messages of this chat are kept. twin gives the other id of a person,
-// who may have been chosen under that one. The caller holds sharing.mu.
-func (store *MessageStore) shares(chat types.JID, twin func(context.Context, types.JID) (types.JID, error)) bool {
+// twinOf gives the other id of a person, the hidden one for a phone number and the other way
+// round. It is empty for groups and as long as whatsmeow does not know it.
+type twinOf func(context.Context, types.JID) (types.JID, error)
+
+func otherID(chat string, twin twinOf) (string, error) {
+	jid, err := types.ParseJID(chat)
+	if err != nil {
+		return "", nil
+	}
+	other, err := twin(context.Background(), jid)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errNotSaved, err)
+	}
+	if other.IsEmpty() {
+		return "", nil
+	}
+	return other.ToNonAD().String(), nil
+}
+
+// shares reports whether messages of this chat are kept. The person may have been chosen under
+// the other id. The caller holds sharing.mu.
+func (store *MessageStore) shares(chat types.JID, twin twinOf) (bool, error) {
 	if store.sharing.mode != shareChosen {
-		return true
+		return true, nil
 	}
 	if _, shared := store.sharing.chats.Load(chat.String()); shared {
-		return true
+		return true, nil
 	}
-	other, err := twin(context.Background(), chat)
-	if err != nil || other.IsEmpty() {
-		return false
+	other, err := otherID(chat.String(), twin)
+	if err != nil {
+		return false, err
 	}
-	_, shared := store.sharing.chats.Load(other.String())
-	return shared
+	_, shared := store.sharing.chats.Load(other)
+	return shared, nil
 }
 
 // markShared is for a chat that is shared because of the person's other id.
@@ -124,22 +149,49 @@ func (store *MessageStore) markShared(chatJID string) error {
 // says. See catchUp.
 func (store *MessageStore) passOver(chatJID, id, sender string, fromMe bool, at time.Time) error {
 	_, err := store.write(`UPDATE chats SET last_id = ?, last_sender = ?, last_from_me = ? WHERE jid = ?
-		AND CAST(strftime('%s', ?) AS INTEGER) >= CAST(strftime('%s', last_message_time) AS INTEGER)`, id, sender, fromMe, chatJID, at)
+		AND (last_id IS NULL OR CAST(strftime('%s', ?) AS INTEGER) >= CAST(strftime('%s', last_message_time) AS INTEGER))`, id, sender, fromMe, chatJID, at)
 	return err
 }
 
-// share gives the agent all chats or those with these ids, and deletes what the store holds of
-// the others. A chat that is added gets its last messages from the phone, see catchUp.
-func (store *MessageStore) share(all bool, jids []string) error {
-	chosen, err := json.Marshal(append([]string{}, jids...))
-	if err != nil {
-		return err
+var (
+	errNothingChosen = errors.New("no chat is chosen")
+	errListChanged   = errors.New("the chats have changed in the meantime")
+)
+
+// share gives the agent all chats or the chosen ones, and deletes what the store holds of the
+// others. A chat that is added gets its last messages from the phone, see catchUp.
+//
+// Nothing is deleted that the list did not show: a chat that is new since then, or that somebody
+// else has added. left reports whether something could not be deleted yet, see wipe.
+func (store *MessageStore) share(choice sharingChoice, twin twinOf) (left bool, err error) {
+	if !choice.All && len(choice.JIDs) == 0 {
+		return false, errNothingChosen
 	}
 	store.sharing.mu.Lock()
 	defer store.sharing.mu.Unlock()
+	chosen := map[string]bool{}
+	for _, jid := range choice.JIDs {
+		other, err := otherID(jid, twin)
+		if err != nil {
+			return false, err
+		}
+		chosen[jid] = true
+		if other != "" {
+			chosen[other] = true
+		}
+	}
+	if !choice.All && store.sharing.mode != shareAsking { // until then, everything goes that is not chosen
+		if err := store.compare(choice.Seen, chosen, twin); err != nil {
+			return false, err
+		}
+	}
+	picked, err := json.Marshal(slices.Collect(maps.Keys(chosen)))
+	if err != nil {
+		return false, err
+	}
 	tx, err := store.db.Begin()
 	if err != nil {
-		return fmt.Errorf("%w: %w", errNotSaved, err)
+		return false, fmt.Errorf("%w: %w", errNotSaved, err)
 	}
 	defer tx.Rollback()
 	const these = "(SELECT value FROM json_each(?))"
@@ -149,39 +201,82 @@ func (store *MessageStore) share(all bool, jids []string) error {
 		args  []any
 	}
 	var steps []step
-	if all {
+	if choice.All {
 		mode = shareAll
 		steps = []step{{"UPDATE chats SET catch_up = COALESCE(catch_up, 0) OR (? AND NOT COALESCE(shared, 0)), shared = 1", []any{wasChosen}}}
 	} else {
 		steps = []step{
-			{"UPDATE chats SET catch_up = COALESCE(catch_up, 0) OR (? AND NOT COALESCE(shared, 0)), shared = 1 WHERE jid IN " + these, []any{wasChosen, string(chosen)}},
-			{"UPDATE chats SET shared = 0, catch_up = 0 WHERE jid NOT IN " + these, []any{string(chosen)}},
+			{"UPDATE chats SET catch_up = COALESCE(catch_up, 0) OR (? AND NOT COALESCE(shared, 0)), shared = 1 WHERE jid IN " + these, []any{wasChosen, string(picked)}},
+			{"UPDATE chats SET shared = 0, catch_up = 0 WHERE jid NOT IN " + these, []any{string(picked)}},
 			{`UPDATE chats SET (last_id, last_sender, last_from_me) = (SELECT id, sender, is_from_me FROM messages WHERE chat_jid = chats.jid
 				ORDER BY CAST(strftime('%s', timestamp) AS INTEGER) DESC LIMIT 1)
 				WHERE NOT shared AND EXISTS (SELECT 1 FROM messages WHERE chat_jid = chats.jid)`, nil},
 			{"DELETE FROM messages WHERE chat_jid IN (SELECT jid FROM chats WHERE NOT shared)", nil},
-			{"DELETE FROM pending_deletions WHERE chat_jid NOT IN " + these, []any{string(chosen)}},
+			{"DELETE FROM pending_deletions WHERE chat_jid NOT IN " + these, []any{string(picked)}},
 		}
 	}
-	steps = append(steps, step{"INSERT INTO sharing (id, mode) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET mode = excluded.mode", []any{mode}})
+	steps = append(steps, step{"INSERT INTO sharing (id, mode, wipe) VALUES (1, ?1, ?1 = 'chosen') ON CONFLICT (id) DO UPDATE SET mode = excluded.mode, wipe = excluded.wipe", []any{mode}})
 	for _, step := range steps {
 		if _, err := tx.Exec(step.query, step.args...); err != nil {
-			return fmt.Errorf("%w: %w", errNotSaved, err)
+			return false, fmt.Errorf("%w: %w", errNotSaved, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%w: %w", errNotSaved, err)
+		return false, fmt.Errorf("%w: %w", errNotSaved, err)
 	}
 	store.writes.Add(1)
 	if err := store.loadSharing(); err != nil {
-		return err
+		return false, err
 	}
-	return store.wipeOthers()
+	return store.wipe() != nil, nil
 }
 
-// wipeOthers removes the files of chats that are not shared, and what the database's log still
-// has of their messages.
-func (store *MessageStore) wipeOthers() error {
+// compare looks for chats that would lose something without having been in the list as they are now.
+func (store *MessageStore) compare(seen map[string]bool, chosen map[string]bool, twin twinOf) error {
+	rows, err := store.db.Query("SELECT jid, COALESCE(shared, 0), EXISTS (SELECT 1 FROM messages WHERE chat_jid = jid) FROM chats")
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotSaved, err)
+	}
+	type row struct {
+		jid           string
+		shared, holds bool
+	}
+	var chats []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.jid, &r.shared, &r.holds); err != nil {
+			rows.Close()
+			return fmt.Errorf("%w: %w", errNotSaved, err)
+		}
+		if !chosen[r.jid] {
+			chats = append(chats, r)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errNotSaved, err)
+	}
+	for _, chat := range chats {
+		wasShared, known := seen[chat.jid]
+		if !known {
+			other, err := otherID(chat.jid, twin)
+			if err != nil {
+				return err
+			}
+			wasShared, known = seen[other]
+		}
+		if !known && chat.holds || known && !wasShared && (chat.shared || store.sharing.mode != shareChosen) {
+			return errListChanged
+		}
+	}
+	return nil
+}
+
+// wipe removes the files of chats that are not shared. After a choice it also takes what was
+// deleted out of the free space and the logs of the databases, where it stays readable. What
+// does not work now is tried again, see keepClean. The caller holds sharing.mu, or nobody else
+// has the store yet.
+func (store *MessageStore) wipe() error {
 	if store.sharing.mode != shareChosen {
 		return nil
 	}
@@ -205,13 +300,75 @@ func (store *MessageStore) wipeOthers() error {
 	for _, folder := range folders {
 		failed = errors.Join(failed, os.RemoveAll(folder))
 	}
-	store.forgetLog()
-	return failed
+	if !store.sharing.wipe {
+		return failed
+	}
+	// Earlier versions and the MCP server's transcripts have left copies there.
+	if _, err := store.db.Exec("VACUUM"); err != nil {
+		failed = errors.Join(failed, err)
+	}
+	if failed = errors.Join(failed, emptyLog(store.db), tidySession(true)); failed != nil {
+		return failed
+	}
+	if _, err := store.db.Exec("UPDATE sharing SET wipe = 0"); err != nil {
+		return err
+	}
+	store.sharing.wipe = false
+	return nil
 }
 
-// forgetLog empties the database's log, where deleted text stays readable for a while. It does
-// nothing while the MCP server reads; the log is overwritten later then.
-func (store *MessageStore) forgetLog() { store.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)") }
+// emptyLog empties a database's log. That does not work while another program reads.
+func emptyLog(db *sql.DB) error {
+	var busy, pages, moved int
+	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("another program is reading the database")
+	}
+	return nil
+}
+
+// tidySession empties the log of the login's database. whatsmeow keeps every message in there
+// until it has been dealt with, also those of chats that are not shared.
+func tidySession(thoroughly bool) error {
+	if _, err := os.Stat(filepath.Join(storeDir(), "whatsapp.db")); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", sessionDSN())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if thoroughly {
+		if _, err := db.Exec("VACUUM"); err != nil {
+			return err
+		}
+	}
+	return emptyLog(db)
+}
+
+const tidyPause = time.Minute
+
+// keepClean finishes what wipe could not do, and empties the logs, every minute for as long as
+// the store is open.
+func (store *MessageStore) keepClean() {
+	time.AfterFunc(tidyPause, func() {
+		if !store.begin() {
+			return
+		}
+		defer store.done()
+		if store.sharingMode() == shareChosen {
+			store.sharing.mu.Lock()
+			if store.sharing.wipe {
+				store.wipe()
+			}
+			store.sharing.mu.Unlock()
+			tidySession(false)
+		}
+		store.keepClean()
+	})
+}
 
 // sharedChat is a chat in the list to choose from. Somebody with two ids is in it once.
 type sharedChat struct {
@@ -276,9 +433,12 @@ func (store *MessageStore) chatsToShare(lids lidMapper) (mode string, chats []sh
 	return mode, chats, nil
 }
 
+var onlyNumber = regexp.MustCompile(`^\+?\d{7,}$`)
+
 // labelForChat is the name of a chat, or the number of the person like the phone shows it.
 func labelForChat(lids lidMapper, jid types.JID, name string) string {
-	if name = strings.TrimSpace(printable(readable(name))); isRealName(name) {
+	// Anything is a name, also an emoji or a year, except for the numbers that stand in for one.
+	if name = strings.TrimSpace(printable(readable(name))); name != "" && strings.TrimPrefix(name, "Group ") != jid.User && !onlyNumber.MatchString(name) {
 		return name
 	}
 	if jid.Server == types.GroupServer {
@@ -299,7 +459,7 @@ func labelForChat(lids lidMapper, jid types.JID, name string) string {
 // very last, and the 50 before it. They arrive like any others, once the phone is online.
 func catchUp(ctx context.Context, client *whatsmeow.Client, store *MessageStore, send func(context.Context, *waE2E.Message) error) error {
 	rows, err := store.db.Query(`SELECT jid, last_id, COALESCE(last_sender, ''), COALESCE(last_from_me, 0), COALESCE(CAST(strftime('%s', last_message_time) AS INTEGER), 0)
-		FROM chats WHERE catch_up AND last_id IS NOT NULL`)
+		FROM chats WHERE catch_up AND last_id IS NOT NULL ORDER BY 5 DESC LIMIT 50`) // the rest with the next connection
 	if err != nil {
 		return err
 	}
@@ -358,13 +518,32 @@ func catchUpNow(client *whatsmeow.Client, store *MessageStore) {
 		return
 	}
 	defer store.done()
+	store.sharing.asking.Lock()
+	defer store.sharing.asking.Unlock()
 	err := catchUp(store.life, client, store, func(ctx context.Context, request *waE2E.Message) error {
+		select { // not all at once
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 		_, err := client.SendPeerMessage(ctx, request)
 		return err
 	})
 	if err != nil && store.life.Err() == nil {
 		client.Log.Warnf("%v", err)
 	}
+}
+
+// whyNotSent is for the agent, which tells the user.
+func (store *MessageStore) whyNotSent(chat types.JID, twin twinOf) string {
+	other, _ := otherID(chat.String(), twin)
+	var known bool
+	store.db.QueryRow("SELECT EXISTS (SELECT 1 FROM chats WHERE jid IN (?, ?))", chat.String(), other).Scan(&known)
+	if !known {
+		return "Not sent. The user has chosen which chats you get, and there is no chat with this recipient yet. " +
+			"The user has to write the first message on the phone, and can then add the chat by running this in the whatsapp-bridge folder: " + chooseCommand(runtime.GOOS)
+	}
+	return "Not sent. The user does not share this chat with you. To add it, the user can run this in the whatsapp-bridge folder: " + chooseCommand(runtime.GOOS)
 }
 
 // chooseCommand is how somebody opens the list again.
@@ -392,13 +571,21 @@ func sharingHandler(client *whatsmeow.Client, store *MessageStore) http.HandlerF
 				http.Error(w, "Invalid request format", http.StatusBadRequest)
 				return
 			}
-			if err := store.share(choice.All, choice.JIDs); err != nil {
+			left, err := store.share(choice, client.Store.GetAltJID)
+			switch {
+			case errors.Is(err, errNothingChosen):
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			case errors.Is(err, errListChanged):
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			case err != nil:
 				client.Log.Errorf("Failed to change which chats are shared: %v", err)
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			go catchUpNow(client, store)
-			answerJSON(w, http.StatusOK, struct{}{})
+			answerJSON(w, http.StatusOK, sharingDone{left})
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -411,6 +598,11 @@ type sharingList struct {
 }
 
 type sharingChoice struct {
-	All  bool     `json:"all"`
-	JIDs []string `json:"jids"`
+	All  bool            `json:"all"`
+	JIDs []string        `json:"jids"`
+	Seen map[string]bool `json:"seen"` // the chats that were in the list, and which of them were shared
+}
+
+type sharingDone struct {
+	Left bool `json:"left"` // see MessageStore.share
 }

@@ -154,7 +154,7 @@ func TestAPickSurvivesWhenTwoChatsBecomeOne(t *testing.T) {
 		{chat("Nora", "pn", "lid"), chat("A", "a"), chat("B", "b")},
 	}
 	var saved []string
-	choose := &chooser{save: func(choice sharingChoice) error { saved = choice.JIDs; return nil }}
+	choose := &chooser{save: func(choice sharingChoice) (bool, error) { saved = choice.JIDs; return false, nil }}
 	for i, list := range lists {
 		choose.load = func() (sharingList, error) { return sharingList{shareAsking, list}, nil }
 		if _, err := choose.refresh(); err != nil {
@@ -206,7 +206,7 @@ func TestThePageGetsTheListWithoutTheIDsOfWhatsApp(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		page.ServeHTTP(w, r)
-		want := `{"asking":true,"chats":[{"id":1,"name":"<b>Nora</b>","group":false,"last":5,"on":true,"messages":2}]}` + "\n"
+		want := `{"asking":true,"all":false,"chats":[{"id":1,"name":"<b>Nora</b>","group":false,"last":5,"on":true,"messages":2}]}` + "\n"
 		if known && w.Body.String() != want || !known && w.Code != 403 {
 			t.Errorf("signed in %v: %d %s", known, w.Code, w.Body)
 		}
@@ -321,7 +321,7 @@ func TestTheTerminalAsksBeforeItDeletes(t *testing.T) {
 			mode, chats, err := store.chatsToShare(newTestClient(t).Store.LIDs)
 			return sharingList{mode, chats}, err
 		},
-		save: func(choice sharingChoice) error { return store.share(choice.All, choice.JIDs) },
+		save: func(choice sharingChoice) (bool, error) { return store.share(choice, noTwin) },
 	}
 	if _, err := choose.refresh(); err != nil {
 		t.Fatal(err)
@@ -343,7 +343,8 @@ func TestTheTerminalAsksBeforeItDeletes(t *testing.T) {
 			front.typed(line)
 		}
 	})
-	wantSaid(t, said, "Right now it can read all of them.", "This deletes 1 message in 1 other chat from this computer. They stay on your phone. Type yes to go on: ",
+	wantSaid(t, said, "*    1", "Your agent can read all of them now, and new ones.", "Picked: Chat 3\nPress Enter to share it",
+		"This deletes 1 saved message in 1 other chat from this computer, and you can't undo it. If you add a chat again later, your phone only sends about its last 50 messages. Type yes to go on: ",
 		"Nothing has changed.")
 	if n, _ := store.Count(); n != 1 || board.now().Step != stepChosen {
 		t.Errorf("%d messages are left, step %s", n, board.now().Step)

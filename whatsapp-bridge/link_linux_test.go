@@ -296,7 +296,7 @@ func TestTheCommandForChatsInATerminal(t *testing.T) {
 
 	// On a computer without a browser.
 	p := runInTerminal(t, "exit 1", "chats", dir, "DISPLAY=", "WAYLAND_DISPLAY=")
-	p.wait("new ones too: ")
+	p.wait("keep it as it is: ")
 	if said := p.output(); !strings.HasPrefix(said, "Which chats can your agent read?") {
 		t.Errorf("said\n%s", said)
 	}

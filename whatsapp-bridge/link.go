@@ -195,6 +195,8 @@ type linkState struct {
 	Picks     int            `json:"picks,omitempty"`    // the version of the list to choose from, 0 while there is none
 	CanKeep   bool           `json:"can_keep,omitempty"` // the choice from before can stay
 	Shared    *int           `json:"shared,omitempty"`   // how many chats the agent gets, nil for all
+	Idle      bool           `json:"idle,omitempty"`     // no bridge runs, which could ask the phone for messages
+	Left      bool           `json:"left,omitempty"`     // see MessageStore.share
 	Added     bool           `json:"added,omitempty"`    // chats came to those that were shared before
 	Settled   bool           `json:"settled"`            // no more of the history has come for a minute
 	Over      bool           `json:"over,omitempty"`     // the page's server ends, and the bridge goes on
@@ -1174,6 +1176,10 @@ func (l *linker) look() error {
 	if err != nil {
 		return err
 	}
+	// Before somebody can link: if that is cut short, nobody has chosen what to share.
+	if err := l.store.decideLater(); err != nil {
+		return err
+	}
 	l.before = storeBefore{messages: messages, names: map[string]bool{}}
 	for _, entry := range entries {
 		l.before.names[entry.Name()] = true
@@ -1704,7 +1710,7 @@ func (l *linker) follow(a *attempt, connected chan<- struct{}, endings chan<- en
 			mode, chats, err := store.chatsToShare(lids)
 			return sharingList{mode, chats}, err
 		},
-		save: func(choice sharingChoice) error { return store.share(choice.All, choice.JIDs) },
+		save: func(choice sharingChoice) (bool, error) { return store.share(choice, a.client.Store.GetAltJID) },
 	})
 	over := func(end ending) {
 		ends.Store(true)
@@ -1800,6 +1806,8 @@ func (v *linkView) obey(order linkOrder, endings chan<- ending) error {
 		tell(endings, ending{code: startOver})
 	case order.do == "share" && choosing:
 		if _, err := v.choose.Load().share(order.all, order.ids); err != nil {
+			v.writes = -1
+			v.update() // the list may be another one now
 			return err
 		}
 		go catchUpNow(v.a.client, v.store)
@@ -1964,6 +1972,8 @@ type linkFront struct {
 	welcomed bool       // it was said which account is linked
 	listed   bool       // the chats
 	picked   []int      // of them
+	every    bool       // all are picked, and new ones
+	gone     func()     // ends the command for choosing chats once nobody can type any more
 	sure     *linkOrder // waits for a yes
 }
 
@@ -1988,7 +1998,14 @@ func (f *linkFront) run(opened <-chan error, over <-chan struct{}) {
 		case line, open := <-f.lines:
 			if open {
 				f.typed(line)
-			} else if f.lines = nil; !f.browser && state.Step != stepLinked && state.Step != stepChoose && state.Step != stepChosen {
+			} else if f.lines = nil; f.gone != nil && !f.browser {
+				f.gone()
+			} else if choosing := state.Step == stepChoose; choosing || state.Step == stepLinked || state.Step == stepChosen {
+				f.alone = true
+				if choosing && !f.browser {
+					f.showChoose(state, linkState{})
+				}
+			} else if !f.browser {
 				f.leftAlone()
 			}
 		case err := <-opened:
@@ -2099,7 +2116,7 @@ func (f *linkFront) show(state linkState) {
 	case stepChosen:
 		return
 	}
-	f.welcomed, f.listed, f.picked, f.sure = false, false, nil, nil
+	f.welcomed, f.listed, f.picked, f.every, f.sure = false, false, nil, false, nil
 	if last.Step == stepLinked {
 		terminal.progress("")
 	}
@@ -2171,7 +2188,7 @@ func (f *linkFront) showLinked(state, last linkState) {
 		if state.Shared != nil {
 			terminal.print("\n%s\n", canRead(state.Shared))
 		}
-		f.listed, f.picked, f.sure = false, nil, nil
+		f.listed, f.picked, f.every, f.sure = false, nil, false, nil
 		if f.browser && state.Commands != nil && !f.alone {
 			terminal.print("The page has the command for your agent. Press Enter to see it here.\n")
 		}

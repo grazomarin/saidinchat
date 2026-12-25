@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -33,14 +37,29 @@ func receive(t *testing.T, client *whatsmeow.Client, store *MessageStore, id str
 	}
 }
 
+// noPairs knows of nobody which phone number and hidden id belong together.
+type noPairs struct{}
+
+func (noPairs) GetPNForLID(context.Context, types.JID) (types.JID, error) { return types.EmptyJID, nil }
+func (noPairs) GetLIDForPN(context.Context, types.JID) (types.JID, error) { return types.EmptyJID, nil }
+
 func share(t *testing.T, store *MessageStore, chats ...types.JID) {
 	t.Helper()
-	var ids []string
-	for _, chat := range chats {
-		ids = append(ids, chat.String())
-	}
-	if err := store.share(false, ids); err != nil {
+	choice := sharingChoice{Seen: map[string]bool{}}
+	_, list, err := store.chatsToShare(noPairs{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, chat := range list {
+		for _, jid := range chat.JIDs {
+			choice.Seen[jid] = chat.Shared
+		}
+	}
+	for _, chat := range chats {
+		choice.JIDs = append(choice.JIDs, chat.String())
+	}
+	if left, err := store.share(choice, noTwin); err != nil || left {
+		t.Fatal(left, err)
 	}
 }
 
@@ -145,7 +164,7 @@ func TestChoosingWipesTheRest(t *testing.T) {
 // A file name of a chat must never lead out of the store.
 func TestChoosingDeletesOnlyFoldersOfChats(t *testing.T) {
 	store := newTestStore(t)
-	for _, name := range []string{"..", ".", "", "odd"} {
+	for _, name := range []string{"..", ".", "", "odd", clientChat.String()} {
 		if err := store.StoreChat(name, "x", sentAt); err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +175,7 @@ func TestChoosingDeletesOnlyFoldersOfChats(t *testing.T) {
 	if err := os.WriteFile("beside", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	share(t, store)
+	share(t, store, clientChat)
 	for _, path := range []string{"beside", filepath.Join(storeDir(), "messages.db"), filepath.Join(storeDir(), "odd")} {
 		if _, err := os.Stat(path); err != nil {
 			t.Error(err)
@@ -332,8 +351,9 @@ func TestSharingEverythingAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(t, client, store, "F", familyChat, text("x"))
-	share(t, store)
-	if err := store.share(true, nil); err != nil {
+	receive(t, client, store, "C", clientChat, text("x"))
+	share(t, store, clientChat)
+	if _, err := store.share(sharingChoice{All: true}, noTwin); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, client, store, "NEW", teamChat, text("x"))
@@ -360,7 +380,7 @@ func TestSharingOverTheAPI(t *testing.T) {
 		t.Error("the choice has no effect")
 	}
 	for _, recipient := range []string{familyChat.String(), "15550100"} {
-		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || !strings.Contains(said, "not shared") {
+		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || !strings.Contains(said, "The user") {
 			t.Errorf("sending to %s, which is not shared: %s", recipient, said)
 		}
 	}
@@ -395,5 +415,229 @@ func TestFilesThatWereLeftGoAtTheNextStart(t *testing.T) {
 	}
 	if _, err := os.Stat(mediaPath(clientChat.String(), "photo.jpg")); err != nil {
 		t.Error("the photo of a shared chat is gone")
+	}
+}
+
+// chooserFor is what the command does with a store.
+func chooserFor(t *testing.T, client *whatsmeow.Client, store *MessageStore) *chooser {
+	t.Helper()
+	choose := &chooser{
+		load: func() (sharingList, error) {
+			mode, chats, err := store.chatsToShare(client.Store.LIDs)
+			return sharingList{mode, chats}, err
+		},
+		save: func(choice sharingChoice) (bool, error) { return store.share(choice, client.Store.GetAltJID) },
+	}
+	if _, err := choose.refresh(); err != nil {
+		t.Fatal(err)
+	}
+	return choose
+}
+
+func TestWhatComesInWhileSomebodyChooses(t *testing.T) {
+	number := func(c *chooser, chat types.JID) int { return c.numbers[chat.String()] }
+	t.Run("a picked person writes under the other id", func(t *testing.T) {
+		store, client := newTestStore(t), newTestClient(t)
+		if err := errors.Join(store.noteSharing(shareAll), store.StoreChat(sentToPN.String(), "Nora", sentAt), store.StoreChat(familyChat.String(), "Mum", sentAt)); err != nil {
+			t.Fatal(err)
+		}
+		choose := chooserFor(t, client, store)
+		receive(t, client, store, "NEW", sentChat, text("new words"))
+		if _, err := choose.share(false, []int{number(choose, sentToPN)}); err != nil {
+			t.Fatal(err)
+		}
+		if storedMessage(t, store, "NEW") == "" || countRows(t, store, "SELECT COUNT(*) FROM chats WHERE shared") != 2 {
+			t.Error("the message is lost")
+		}
+	})
+	t.Run("a new chat", func(t *testing.T) {
+		store, client := newTestStore(t), newTestClient(t)
+		receive(t, client, store, "C", clientChat, text("x"))
+		if err := store.noteSharing(shareAll); err != nil {
+			t.Fatal(err)
+		}
+		choose := chooserFor(t, client, store)
+		receive(t, client, store, "F", familyChat, text("x"))
+		_, err := choose.share(false, []int{number(choose, clientChat)})
+		if err == nil || !strings.Contains(err.Error(), "changed in the meantime") || storedMessage(t, store, "F") == "" || store.sharingMode() != shareAll {
+			t.Errorf("a chat that was not in the list: %v, %q", err, storedMessage(t, store, "F"))
+		}
+		if _, err := choose.share(false, []int{number(choose, clientChat)}); err != nil || storedMessage(t, store, "F") != "" {
+			t.Errorf("after another look: %v", err)
+		}
+	})
+	t.Run("two lists at once", func(t *testing.T) {
+		store, client := newTestStore(t), newTestClient(t)
+		for id, chat := range map[string]types.JID{"C": clientChat, "F": familyChat, "T": teamChat} {
+			receive(t, client, store, id, chat, text("x"))
+		}
+		share(t, store, clientChat)
+		one, two := chooserFor(t, client, store), chooserFor(t, client, store)
+		if _, err := one.share(false, []int{number(one, clientChat), number(one, familyChat)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := two.share(false, []int{number(two, clientChat), number(two, teamChat)}); err == nil || countRows(t, store, "SELECT COUNT(*) FROM chats WHERE shared") != 2 {
+			t.Errorf("the older list took back what the newer one added: %v", err)
+		}
+	})
+}
+
+func TestAnInterruptedLinkSharesNothing(t *testing.T) {
+	inLinkTest(t, true, nil, func(lt *linkTest) {
+		lt.want(stepScan)
+		if mode := lt.store.sharingMode(); mode != shareAsking {
+			lt.Errorf("the mode before anybody has linked is %s", mode)
+		}
+	})
+}
+
+func TestWhatWasDeletedCannotBeReadInTheFiles(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	holds := func(word string) (files []string) {
+		t.Helper()
+		err := filepath.WalkDir(storeDir(), func(path string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if strings.Contains(string(data), word) {
+				files = append(files, filepath.Base(path))
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	for i := range 60 {
+		receive(t, client, store, "F"+strconv.Itoa(i), familyChat, text("quetzalcoatlus "+strings.Repeat("x", 300)))
+	}
+	receive(t, client, store, "C", clientChat, text("x"))
+	// The MCP server and earlier bridges write without clearing what they replace.
+	for _, query := range []string{"PRAGMA secure_delete = OFF", "UPDATE messages SET status = content || content", "UPDATE messages SET status = NULL", "PRAGMA secure_delete = ON"} {
+		if _, err := store.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := sql.Open("sqlite", storeDSN("messages.db")) // an agent asks something at that moment
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	reading, err := reader.Query("SELECT id FROM messages")
+	if err != nil || !reading.Next() {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec("PRAGMA busy_timeout = 50"); err != nil {
+		t.Fatal(err)
+	}
+	left, err := store.share(sharingChoice{JIDs: []string{clientChat.String()}, Seen: map[string]bool{familyChat.String(): true}}, noTwin)
+	if err != nil || !left || !store.sharing.wipe {
+		t.Fatalf("while somebody reads: left %v, %v", left, err)
+	}
+	reading.Close()
+	store.sharing.mu.Lock()
+	err = store.wipe()
+	store.sharing.mu.Unlock()
+	if files := holds("quetzalcoatlus"); err != nil || len(files) != 0 || store.sharing.wipe {
+		t.Errorf("still readable in %v, %v", files, err)
+	}
+}
+
+func TestTheLibraryKeepsNoTextOfOtherChats(t *testing.T) {
+	t.Chdir(t.TempDir())
+	session, err := openSession(waLog.Noop)
+	if os.IsNotExist(err) || err != nil {
+		if err = makeStoreDir(); err == nil {
+			session, err = openSession(waLog.Noop)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	client := newTestClient(t)
+	device := session.NewDevice()
+	(&linkTest{T: t}).save(&whatsmeow.Client{Store: device}, *client.Store.ID)
+	ctx := t.Context()
+	for i := range 80 {
+		hash := sha256.Sum256([]byte(strconv.Itoa(i)))
+		if err := errors.Join(device.EventBuffer.PutBufferedEvent(ctx, hash, []byte("quetzalcoatlus "+strings.Repeat("x", 300)), time.Now()),
+			device.EventBuffer.ClearBufferedEventPlaintext(ctx, hash)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tidySession(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"whatsapp.db", "whatsapp.db-wal"} {
+		if data, _ := os.ReadFile(filepath.Join(storeDir(), name)); strings.Contains(string(data), "quetzalcoatlus") {
+			t.Errorf("still readable in %s", name)
+		}
+	}
+}
+
+func TestAnAddedChatIsAskedForWhateverItsLastMessageWas(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	receive(t, client, store, "C", clientChat, text("x"))
+	share(t, store, clientChat)
+	reaction := historyItem("REACTION", clientChat, &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: proto.String("+"), Key: client.BuildMessageKey(teamChat, clientChat, "T1")}})
+	reaction.Message.MessageTimestamp = proto.Uint64(uint64(sentAt.Unix() + 60))
+	syncHistory(client, store, teamChat, reaction, historyItem("T1", clientChat, text("words")))
+	share(t, store, clientChat, teamChat)
+	asked := 0
+	if err := catchUp(t.Context(), client, store, func(context.Context, *waE2E.Message) error { asked++; return nil }); err != nil || asked != 2 {
+		t.Errorf("asked the phone %d times, %v", asked, err)
+	}
+}
+
+func TestSentMessagesFollowTheChoice(t *testing.T) {
+	for shared, chat := range map[bool]types.JID{true: sentToPN, false: clientChat} {
+		store, client := newTestStore(t), newTestClient(t)
+		if err := errors.Join(store.StoreChat(sentToPN.String(), "Nora", sentAt), store.StoreChat(clientChat.String(), "x", sentAt)); err != nil {
+			t.Fatal(err)
+		}
+		share(t, store, chat) // for the second one, this happens while the message is on its way
+		if ok, said := deliverMessage(fakeSender{resp: sentResponse("SENT", sentAt)}, store, sentToPN, "x", text("x"), noChatName, client.Store.GetAltJID, waLog.Noop); !ok {
+			t.Fatal(said)
+		}
+		if n := countRows(t, store, "SELECT COUNT(*) FROM messages JOIN chats ON jid = chat_jid WHERE shared"); (n == 1) != shared || !shared && storedMessage(t, store, "SENT") != "" {
+			t.Errorf("shared %v: the agent sees %d messages", shared, n)
+		}
+	}
+}
+
+func TestAMessageWaitsIfNobodyKnowsWhoseItIs(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	if err := store.StoreChat(sentToPN.String(), "Nora", sentAt); err != nil {
+		t.Fatal(err)
+	}
+	share(t, store, sentToPN)
+	store.sharing.mu.RLock()
+	defer store.sharing.mu.RUnlock()
+	if shared, err := store.shares(sentChat, func(context.Context, types.JID) (types.JID, error) { return types.EmptyJID, errors.New("locked") }); shared || !errors.Is(err, errNotSaved) {
+		t.Errorf("%v, %v", shared, err)
+	}
+	_ = client
+}
+
+func TestAnEmptyChoiceIsRefused(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	receive(t, client, store, "C", clientChat, text("x"))
+	if code, _ := postTo(t, restHandler(client, store, testToken), "/api/sharing", `{}`); code != http.StatusBadRequest || storedMessage(t, store, "C") == "" {
+		t.Errorf("status %d", code)
+	}
+}
+
+func TestTheAgentHearsWhyItCannotSend(t *testing.T) {
+	store, client := newTestStore(t), newTestClient(t)
+	receive(t, client, store, "C", clientChat, text("x"))
+	receive(t, client, store, "F", familyChat, text("x"))
+	share(t, store, clientChat)
+	for recipient, says := range map[string]string{familyChat.String(): "does not share this chat with you", "15550109999": "write the first message on the phone"} {
+		if ok, said := sendWhatsAppMessage(client, store, recipient, "x", ""); ok || !strings.Contains(said, says) || !strings.Contains(said, "whatsapp-bridge chats") {
+			t.Errorf("%s: %q", recipient, said)
+		}
 	}
 }
