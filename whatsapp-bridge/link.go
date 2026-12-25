@@ -48,6 +48,7 @@ type console struct {
 	cursor bool      // whether a line can be written over
 	line   string    // the one at the bottom, "" for none
 	shown  time.Time // when it was last printed, without a cursor
+	over   bool      // the bridge ends, and nothing is updated any more
 }
 
 var terminal console
@@ -83,6 +84,17 @@ func (c *console) print(format string, args ...any) {
 	c.above(func() { fmt.Printf(format, args...) })
 }
 
+// last leaves the line at the bottom where it is, and prints what the bridge ends with.
+func (c *console) last(line string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.line != "" && c.cursor {
+		fmt.Println()
+	}
+	c.line, c.over = "", true
+	fmt.Print(line)
+}
+
 // above has write print whole lines above the one at the bottom.
 func (c *console) above(write func()) {
 	c.mu.Lock()
@@ -100,7 +112,7 @@ func (c *console) above(write func()) {
 func (c *console) progress(line string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.quiet || line == c.line {
+	if !c.quiet || c.over || line == c.line {
 		return
 	}
 	if c.cursor {
@@ -1391,7 +1403,7 @@ func (l *linker) link(atOnce bool) (*attempt, int) {
 		case order := <-l.orders:
 			order.reply <- t.obey(order)
 		case <-l.stop:
-			terminal.print("Disconnecting...\n")
+			terminal.last("Disconnecting...\n")
 			a.close()
 			return nil, 0
 		}

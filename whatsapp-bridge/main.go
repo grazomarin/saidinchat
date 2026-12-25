@@ -2121,7 +2121,12 @@ func newLogger(module string) waLog.Logger {
 }
 
 func (l safeLogger) Errorf(msg string, args ...any) { l.Logger.Errorf("%s", printableLines(msg, args)) }
-func (l safeLogger) Warnf(msg string, args ...any)  { l.Logger.Warnf("%s", withoutPeople(msg, args)) }
+func (l safeLogger) Warnf(msg string, args ...any) {
+	if msg == "Error sending close to websocket: %v" {
+		return // WhatsApp hung up first, and the connection is closing either way
+	}
+	l.Logger.Warnf("%s", withoutPeople(msg, args))
+}
 func (l safeLogger) Infof(msg string, args ...any)  { l.Logger.Infof("%s", withoutPeople(msg, args)) }
 func (l safeLogger) Sub(module string) waLog.Logger { return safeLogger{l.Logger.Sub(module)} }
 
@@ -2561,7 +2566,7 @@ func waitForEnd(logger waLog.Logger, client interface{ Disconnect() }, offline, 
 			check = time.After(left)
 
 		case <-stop:
-			terminal.print("Disconnecting...\n")
+			terminal.last("Disconnecting...\n")
 			return 0
 		}
 	}

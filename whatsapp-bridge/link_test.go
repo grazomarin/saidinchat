@@ -334,6 +334,32 @@ func TestTheTerminalIsQuietWhileLinking(t *testing.T) {
 	}
 }
 
+// WhatsApp often hangs up first, for example right after a phone has agreed.
+func TestAConnectionThatIsClosingAnywayIsNotWorthAWarning(t *testing.T) {
+	said := captureStdout(t, func() {
+		logger := safeLogger{consoleLogger{waLog.Stdout("Client", "INFO", false)}}.Sub("Socket")
+		logger.Warnf("Error sending close to websocket: %v", errors.New("failed to close WebSocket: EOF"))
+		logger.Warnf("Something else: %v", errors.New("synthetic"))
+	})
+	if strings.Contains(said, "websocket") || !strings.Contains(said, "Something else: synthetic") {
+		t.Errorf("said %q", said)
+	}
+}
+
+func TestNothingComesAfterTheLastLine(t *testing.T) {
+	said := captureStdout(t, func() {
+		defer func() { terminal = console{} }()
+		terminal.start(true)
+		terminal.progress("2 chats so far")
+		terminal.last("Disconnecting...\n")
+		terminal.progress("3 chats so far")
+		terminal.finish()
+	})
+	if said != clearLine+"2 chats so far\nDisconnecting...\n" {
+		t.Errorf("said %q", said)
+	}
+}
+
 func quoteJSON(text string) string {
 	quoted, _ := json.Marshal(text)
 	return string(quoted)
@@ -1182,7 +1208,7 @@ func inLinkTest(t *testing.T, atOnce bool, prepare func(*MessageStore), test fun
 	if err != nil {
 		t.Fatal(err)
 	}
-	folders := strings.NewReplacer(filepath.Dir(filepath.Dir(program)), "", filepath.Dir(storeDir()), "", "store-other-account-2000", "") // their names can have long numbers
+	folders := strings.NewReplacer(filepath.Dir(filepath.Dir(program)), "", os.TempDir(), "", filepath.Dir(storeDir()), "", "store-other-account-2000", "") // their names can have long numbers
 	for _, line := range strings.Split(folders.Replace(said), "\n") {
 		if phoneNumber.MatchString(line) || strings.Contains(line, "Nora") || strings.Contains(line, "Alex") {
 			t.Errorf("somebody is named in the output: %s", line)
