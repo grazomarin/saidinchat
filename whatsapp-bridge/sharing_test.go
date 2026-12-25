@@ -368,3 +368,32 @@ func TestSharingOverTheAPI(t *testing.T) {
 		t.Errorf("sending to the shared chat: %s", said)
 	}
 }
+
+// The computer may go off after the choice is saved and before the files are gone.
+func TestFilesThatWereLeftGoAtTheNextStart(t *testing.T) {
+	store := newTestStore(t)
+	for _, chat := range []types.JID{clientChat, familyChat} {
+		if err := store.StoreChat(chat.String(), "x", sentAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share(t, store, clientChat)
+	store.Close()
+	for _, chat := range []types.JID{clientChat, familyChat} {
+		path := mediaPath(chat.String(), "photo.jpg")
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte("x"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if _, err := os.Stat(mediaPath(familyChat.String(), "photo.jpg")); !os.IsNotExist(err) {
+		t.Error("the photo of a chat that is not shared is still there")
+	}
+	if _, err := os.Stat(mediaPath(clientChat.String(), "photo.jpg")); err != nil {
+		t.Error("the photo of a shared chat is gone")
+	}
+}

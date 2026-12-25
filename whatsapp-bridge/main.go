@@ -254,9 +254,10 @@ func NewMessageStore() (*MessageStore, error) {
 
 	store := &MessageStore{db: db}
 	store.life, store.end = context.WithCancel(context.Background())
-	if err := store.loadSharing(); err != nil {
+	// The last run may have ended before the files of the other chats were gone.
+	if err := errors.Join(store.loadSharing(), store.wipeOthers()); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("failed to read which chats are shared: %v", err)
+		return nil, fmt.Errorf("failed to prepare the shared chats: %v", err)
 	}
 	return store, nil
 }
